@@ -55,7 +55,7 @@ export default class GorillaPlayer extends Component {
     cameraDistance: { type: 'number', default: 2.4, min: 0.5, max: 10, step: 0.1 },
 
     snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
-    playerScale: { type: 'number', default: 1.3, min: 0.3, max: 3, step: 0.05, tooltip: 'VR: the size of the whole player (camera, eyes, hands, colliders, avatar) compared to the world. Bigger = the world looks smaller and you feel bigger. Your arms stay in proportion to you' },
+    playerScale: { type: 'number', default: 1.5, min: 0.3, max: 3, step: 0.05, tooltip: 'VR: the size of the whole player (camera, eyes, hands, colliders, avatar) compared to the world. Bigger = the world looks smaller and you feel bigger. Your arms stay in proportion to you' },
     vrHeadHeight: { type: 'number', default: 0.75, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag), before Player Scale. Lower = the ground is easier to reach' },
     tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
     tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
@@ -164,12 +164,21 @@ export default class GorillaPlayer extends Component {
     const grip = this.vr ? this.gripFor(i) : null;
     if (grip) {
       const offset = new THREE.Vector3().fromArray(i === 0 ? this.leftHandOffset : this.rightHandOffset);
-      grip.updateWorldMatrix(true, false);
-      const q = grip.getWorldQuaternion(new THREE.Quaternion());
-      p = grip.getWorldPosition(new THREE.Vector3()).add(offset.applyQuaternion(q));
-      this.handQuat[i]?.copy(q);
-      // the scaled rig: tracked positions are scaled about the play-space origin
-      if (this.rigScale !== 1) p.sub(this.object.position).multiplyScalar(this.rigScale).add(this.object.position);
+      if (grip.parent === this.object) {
+        // From the controller's pose in the play space and where the rig is right now (the world
+        // matrices lag a step behind when the body has just moved, which made a planted hand
+        // push the body the wrong way and shake). Tracked positions scale with the rig.
+        const rig = this.object, s = this.rigScale;
+        const q = rig.quaternion.clone().multiply(grip.quaternion);
+        p = grip.position.clone().add(offset.applyQuaternion(grip.quaternion)).multiplyScalar(s).applyQuaternion(rig.quaternion).add(rig.position);
+        this.handQuat[i]?.copy(q);
+      } else {
+        grip.updateWorldMatrix(true, false);
+        const q = grip.getWorldQuaternion(new THREE.Quaternion());
+        p = grip.getWorldPosition(new THREE.Vector3()).add(offset.applyQuaternion(q));
+        this.handQuat[i]?.copy(q);
+        if (this.rigScale !== 1) p.sub(this.object.position).multiplyScalar(this.rigScale).add(this.object.position);
+      }
     } else {
       const pose = this.pose[i];
       p = head.clone()
