@@ -6,9 +6,10 @@
 // body moves by however far the real hand moved away from that point. Letting go
 // while the body is moving keeps that velocity, which is how you jump and swing.
 //
-// VR works like Gorilla Tag: you have no legs. Your head is held a gorilla height off the ground
-// and your arms reach further than your real ones (VR Arm Scale), so your hands reach the ground
-// and you run on your knuckles. The avatar is sized so its arms match yours. Hands tap the ground with a thump and a buzz in the controller.
+// VR works like Gorilla Tag: you have no legs. Your head is held a gorilla height off the ground,
+// so your hands reach the ground and you run on your knuckles. Player Scale makes the whole player
+// bigger (camera and eyes, head and hand movement, colliders, avatar) like scaling the rig, so you
+// don't feel tiny; your arms stay in proportion to you. Hands tap the ground with a thump and a buzz in the controller.
 //
 // Input:
 //   VR (standalone player → Enter VR): your real head and controllers.
@@ -54,8 +55,8 @@ export default class GorillaPlayer extends Component {
     cameraDistance: { type: 'number', default: 2.4, min: 0.5, max: 10, step: 0.1 },
 
     snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
-    vrArmScale: { type: 'number', default: 1.5, min: 1, max: 2.5, step: 0.05, tooltip: 'Your real hand movements are this much bigger in the game (measured from your head): long gorilla arms. The avatar is sized so its arms are that long, so body and camera match' },
-    vrHeadHeight: { type: 'number', default: 0, min: 0, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag). 0 = automatic: the height of an avatar whose arms match yours, standing on the ground' },
+    playerScale: { type: 'number', default: 1.3, min: 0.3, max: 3, step: 0.05, tooltip: 'VR: the size of the whole player (camera, eyes, hands, colliders, avatar) compared to the world. Bigger = the world looks smaller and you feel bigger. Your arms stay in proportion to you' },
+    vrHeadHeight: { type: 'number', default: 0.75, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag), before Player Scale. Lower = the ground is easier to reach' },
     tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
     tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
     tapVolume: { type: 'number', default: 0.5, min: 0, max: 2, step: 0.05 },
@@ -167,8 +168,8 @@ export default class GorillaPlayer extends Component {
       const q = grip.getWorldQuaternion(new THREE.Quaternion());
       p = grip.getWorldPosition(new THREE.Vector3()).add(offset.applyQuaternion(q));
       this.handQuat[i]?.copy(q);
-      // longer gorilla arms: the hand's distance from the head is scaled up
-      if (this.vrArmScale !== 1) p.sub(head).multiplyScalar(this.vrArmScale).add(head);
+      // the scaled rig: tracked positions are scaled about the play-space origin
+      if (this.rigScale !== 1) p.sub(this.object.position).multiplyScalar(this.rigScale).add(this.object.position);
     } else {
       const pose = this.pose[i];
       p = head.clone()
@@ -225,6 +226,7 @@ export default class GorillaPlayer extends Component {
 
     if (input.getKeyDown('KeyV')) this.firstPerson = !this.firstPerson;
     if (this.vr !== this.vrActive) this.onVRChanged(this.vr);
+    this.applyRigScale();
     const headReady = this.vr ? this.readVRHead(dt) : (this.readDesktop(dt), true);
 
     // Hold still until the world's colliders have loaded (a big level model can take a few
@@ -271,12 +273,14 @@ export default class GorillaPlayer extends Component {
     // The XR system draws from the camera; keep its entity at the rig origin (the play-space floor).
     this.camComp.entity.object.position.set(0, 0, 0);
     this.camComp.entity.object.quaternion.identity();
+    // the headset's eyes (and how far apart they are) scale with the rig
+    this.camComp.entity.object.scale.setScalar(this.rigScale);
     const xr = this.engine.renderer.xr;
     const pose = xr.getFrame?.()?.getViewerPose(xr.getReferenceSpace());
     if (!pose) return false;
     const { position: p, orientation: o } = pose.transform;
     const local = new THREE.Vector3(p.x, p.y, p.z);
-    this.headOffset.copy(local).applyQuaternion(this.object.quaternion);
+    this.headOffset.copy(local).multiplyScalar(this.rigScale).applyQuaternion(this.object.quaternion);
     this.headQuat.copy(this.object.quaternion).multiply(new THREE.Quaternion(o.x, o.y, o.z, o.w));
     const e = new THREE.Euler().setFromQuaternion(this.headQuat, 'YXZ');
     this.yaw = e.y;
@@ -315,13 +319,18 @@ export default class GorillaPlayer extends Component {
     this.velocity.set(0, 0, 0);
   }
 
-  // VR: how high the head is held off the ground. Automatic: an avatar whose arms are as long as
-  // your (scaled) arms, standing on the ground, has its eyes this high. Arm length is estimated
-  // from your measured standing eye height.
-  get headHeight() {
-    if (this.vrHeadHeight > 0) return this.vrHeadHeight;
-    const reach = 0.4 * this.standHeight * this.vrArmScale;
-    return THREE.MathUtils.clamp(reach * (this.avatarEyePerArm || 0.79), 0.3, 2);
+  // VR: how big the player is (1 on desktop), and how high the head is held off the ground.
+  get rigScale() { return this.vr ? this.playerScale : 1; }
+  get headHeight() { return this.vrHeadHeight * this.rigScale; }
+
+  // Sizes that grow with the player (colliders, reach), from their values at start.
+  applyRigScale() {
+    const s = this.rigScale;
+    if (s === this._appliedScale) return;
+    this._appliedScale = s;
+    this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit'].map((k) => [k, this[k]]));
+    for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s;
+    if (!this.vr && this.camComp) this.camComp.entity.object.scale.setScalar(1);
   }
 
   // How far below the head the body sphere sits: in VR, so that its bottom is VR Head Height down.
