@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>No Wi-Fi</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b1520; color: #fff; font-family: system-ui, sans-serif; }
+    main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; box-sizing: border-box; }
+    img { width: 96px; height: 96px; border-radius: 22px; }
+    h1 { font-size: 34px; margin: 20px 0 10px; }
+    p { color: #b8c7d6; font-size: 18px; line-height: 1.5; max-width: 30em; margin: 0; }
+    button { margin-top: 28px; font: 700 18px system-ui, sans-serif; color: #0b1520; background: #3ccf4e; border: 0; border-radius: 14px; padding: 16px 36px; cursor: pointer; }
+    #status { margin-top: 14px; min-height: 1.5em; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="icon-512.png" alt="">
+    <h1>No Wi-Fi connection</h1>
+    <p>This game needs the internet to play. Connect to Wi-Fi and it will start by itself.</p>
+    <button id="retry">Try again</button>
+    <p id="status"></p>
+  </main>
+  <script type="module">
+    const status = document.getElementById('status');
+    let checking = false;
+    // Back online? Reload the game (the page the player was trying to open).
+    async function check(manual) {
+      if (checking) return;
+      checking = true;
+      try {
+        const r = await fetch('tree.json?ping=' + Date.now(), { cache: 'no-store' });
+        if (r.ok) { status.textContent = 'Connected! Starting…'; location.reload(); return; }
+      } catch { /* still offline */ }
+      finally { checking = false; }
+      if (manual) status.textContent = 'Still no connection. Check that Wi-Fi is on and connected.';
+    }
+    document.getElementById('retry').onclick = () => check(true);
+    addEventListener('online', () => check(false));
+    setInterval(() => check(false), 3000);
+
+    // Installed Quest app: show the same message inside VR.
+    if (window.getDigitalGoodsService !== undefined && navigator.xr?.isSessionSupported) {
+      navigator.xr.isSessionSupported('immersive-vr').then(async (ok) => {
+        if (!ok) return;
+        try {
+          const THREE = await import('./three/build/three.module.js');
+          const renderer = new THREE.WebGLRenderer({ antialias: true });
+          renderer.xr.enabled = true;
+          renderer.xr.setReferenceSpaceType('local-floor');
+          const scene = new THREE.Scene();
+          scene.background = new THREE.Color('#0b1520');
+          const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 50);
+
+          const canvas = document.createElement('canvas');
+          canvas.width = 1024; canvas.height = 512;
+          const ctx = canvas.getContext('2d');
+          const draw = (line) => {
+            ctx.fillStyle = '#132232'; ctx.fillRect(0, 0, 1024, 512);
+            ctx.strokeStyle = '#3fb8ff'; ctx.lineWidth = 10; ctx.strokeRect(5, 5, 1014, 502);
+            ctx.textAlign = 'center'; ctx.fillStyle = '#ffffff';
+            ctx.font = '800 76px system-ui, sans-serif'; ctx.fillText('No Wi-Fi connection', 512, 170);
+            ctx.fillStyle = '#b8c7d6'; ctx.font = '500 38px system-ui, sans-serif';
+            ctx.fillText('This game needs the internet to play.', 512, 270);
+            ctx.fillText('Connect to Wi-Fi and it will start by itself.', 512, 325);
+            ctx.fillStyle = '#3ccf4e'; ctx.font = '700 34px system-ui, sans-serif';
+            ctx.fillText(line, 512, 425);
+          };
+          draw('Pull the trigger to try again');
+          const tex = new THREE.CanvasTexture(canvas);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          const panel = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.8), new THREE.MeshBasicMaterial({ map: tex }));
+          panel.position.set(0, 1.5, -1.8);
+          scene.add(panel);
+
+          const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
+          session.addEventListener('select', () => { draw('Checking…'); tex.needsUpdate = true; check(true).then(() => { draw('Still no connection. Pull the trigger to try again'); tex.needsUpdate = true; }); });
+          await renderer.xr.setSession(session);
+          renderer.setAnimationLoop(() => renderer.render(scene, camera));
+        } catch (err) { console.warn('VR offline screen unavailable:', err); }
+      });
+    }
+  </script>
+</body>
+</html>

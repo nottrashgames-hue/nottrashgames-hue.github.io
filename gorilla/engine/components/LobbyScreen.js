@@ -34,6 +34,11 @@ export class LobbyScreen extends TouchPanel {
     super.start();
     const net = this.engine.network;
     this._off = ['status', 'lobby', 'lobbies', 'error', 'peer-join', 'peer-leave'].map((ev) => net.on(ev, () => { this.layout(); this.draw(); }));
+    // Redraw straight away when the device loses or regains its internet connection.
+    const redraw = () => { this.layout(); this.draw(); };
+    window.addEventListener('online', redraw);
+    window.addEventListener('offline', redraw);
+    this._off.push(() => { window.removeEventListener('online', redraw); window.removeEventListener('offline', redraw); });
     net.connect(this.serverUrl);
     if (this.autoJoinPublic && !net.lobby && !net._wantLobby) net.joinPublic();
     this._listTimer = 0;
@@ -100,7 +105,8 @@ export class LobbyScreen extends TouchPanel {
     const net = this.net;
     // status line
     let status;
-    if (!net || net.status === 'offline') status = net?.lastError || 'Not connected';
+    if (navigator.onLine === false && !net?.connected) status = 'No Wi-Fi: connect to the internet to play';
+    else if (!net || net.status === 'offline') status = net?.lastError || 'Not connected';
     else if (net.status === 'connecting') status = 'Connecting…';
     else if (!net.lobby) status = net._wantLobby ? 'Joining…' : 'Online: pick a lobby';
     else status = `${net.lobby.public ? 'Public' : 'Private'} lobby ${net.lobby.code}  ·  ${net.lobby.count}/${net.lobby.max} players`;
