@@ -32,7 +32,8 @@ export default class GorillaPlayer extends Component {
   static props = {
     maxArmLength: { type: 'number', default: 1.5, min: 0.2, max: 3, step: 0.01, header: 'Locomotion', tooltip: 'Hands are kept within this distance of the head' },
     unStickDistance: { type: 'number', default: 1, min: 0.1, step: 0.05, tooltip: 'A stuck hand lets go when the real hand is this far from it' },
-    stickMargin: { type: 'number', default: 0.015, min: 0, max: 0.1, step: 0.005, tooltip: 'A hand on a surface stays on it until it is lifted this far off (before Player Scale), so a shaky hand sliding along the ground doesn\'t keep letting go and grabbing again' },
+    stickMargin: { type: 'number', default: 0.015, min: 0, max: 0.1, step: 0.005, tooltip: 'VR: a hand lifted less than this off a surface (before Player Scale) still counts as touching but holds no weight, so a shaky hand sliding along the ground doesn\'t fling you. It never pulls you toward the surface' },
+    liftSpeed: { type: 'number', default: 0.3, min: 0, max: 3, step: 0.05, tooltip: 'VR: a hand moving off a surface faster than this (m/s, before Player Scale) lets go at once' },
     velocityLimit: { type: 'number', default: 0.4, min: 0, step: 0.05, tooltip: 'Below this speed, letting go adds no momentum' },
     maxJumpSpeed: { type: 'number', default: 6.5, min: 0, step: 0.1 },
     jumpMultiplier: { type: 'number', default: 1.1, min: 0, step: 0.05 },
@@ -223,6 +224,7 @@ export default class GorillaPlayer extends Component {
       if (toReal.lengthSq() > 1e-8 && this.physics.raycast(head, toReal, toReal.length(), this.filter)) continue;
       this.lastHand[i].copy(real);
       this.wasTouching[i] = false;
+      if (this.pinned) this.pinned[i] = false;
     }
   }
 
@@ -345,7 +347,7 @@ export default class GorillaPlayer extends Component {
     const s = this.rigScale, b = this.bodyScaleVR;
     if (s === this._appliedScale && b === this._appliedBody) return;
     this._appliedScale = s; this._appliedBody = b;
-    this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit', 'stickMargin'].map((k) => [k, this[k]]));
+    this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit', 'stickMargin', 'liftSpeed'].map((k) => [k, this[k]]));
     const body = new Set(['headRadius', 'bodyRadius', 'minimumRaycastDistance']);
     for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s * (body.has(k) ? b : 1);
     if (!this.vr && this.camComp) this.camComp.entity.object.scale.setScalar(1);
@@ -522,6 +524,9 @@ export default class GorillaPlayer extends Component {
   // ---- the hand locomotion (port of Player.Update from GorillaLocomotion)
   locomotion(dt) {
     const colliding = [false, false];
+    const hover = [false, false];
+    this.pinned ??= [false, false];
+    this.gap ??= [0, 0];
     const firstIteration = [new THREE.Vector3(), new THREE.Vector3()];
     const gravityNudge = new THREE.Vector3(0, -2 * 9.8 * dt * dt, 0);
     // A hand pressing a Menu Screen button passes through walls (and for a moment after),
@@ -534,19 +539,30 @@ export default class GorillaPlayer extends Component {
       if (ghost[i]) continue;
       const current = this.currentHandPosition(i);
       const travel = current.clone().sub(this.lastHand[i]).add(gravityNudge);
-      let final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
-      // A hand that was touching stays touching while it is still within Stick Margin of the surface.
-      if (!final && this.wasTouching[i] && this.stickMargin > 0 &&
-          this.physics.overlapSphere(current, this.minimumRaycastDistance + this.stickMargin, this.filter).length) final = this.lastHand[i];
+      const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
+      if (!final && this.vr && this.wasTouching[i] && this.stickMargin > 0) {
+        // Hovering: just off the surface (within Stick Margin) and not being lifted away quickly. It
+        // still counts as touching, so nothing flings the body, but it holds no weight and never
+        // pulls the body toward the surface.
+        const hits = this.physics.overlapSphere(current, this.minimumRaycastDistance + this.stickMargin, this.filter);
+        if (hits.length) {
+          const gap = Math.max(0, this.stickMargin - Math.max(...hits.map((h) => h.depth)));
+          const rising = (gap - this.gap[i]) / dt;
+          this.gap[i] = gap;
+          // (a quick lift counts once the hand is past half the margin, so tracking jitter doesn't)
+          if (rising < this.liftSpeed || gap < this.stickMargin * 0.5) { hover[i] = true; this.velocity.set(0, 0, 0); }
+        }
+      }
       if (final) {
-        if (this.wasTouching[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
+        this.gap[i] = 0;
+        if (this.pinned[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
         else firstIteration[i].copy(final).sub(current);
         this.velocity.set(0, 0, 0);
         colliding[i] = true;
       }
     }
 
-    const both = (colliding[0] || this.wasTouching[0]) && (colliding[1] || this.wasTouching[1]);
+    const both = (colliding[0] || this.pinned[0]) && (colliding[1] || this.pinned[1]);
     const movement = firstIteration[0].clone().add(firstIteration[1]);
     if (both) movement.multiplyScalar(0.5);
 
@@ -575,16 +591,26 @@ export default class GorillaPlayer extends Component {
     }
 
     this.storeVelocities(dt);
-    this.tapFeedback(colliding, dt);
+    const touchingNow = [0, 1].map((i) => colliding[i] || hover[i]);
+    this.tapFeedback(touchingNow, dt);
 
-    // Letting go while moving throws the body (this is the jump).
+    // Letting go while moving throws the body (this is the jump). VR: the throw is kept until the
+    // hands have really left the surface (not while one hovers just above it), and the body isn't
+    // moved by it while a hand still holds it.
     if (colliding[0] || colliding[1]) {
       const avg = this.denormalizedVelocityAverage;
       const speed = avg.length();
+      let t = null;
       if (speed > this.velocityLimit) {
-        if (speed * this.jumpMultiplier > this.maxJumpSpeed) this.velocity.copy(avg).setLength(this.maxJumpSpeed);
-        else this.velocity.copy(avg).multiplyScalar(this.jumpMultiplier);
+        if (speed * this.jumpMultiplier > this.maxJumpSpeed) t = avg.clone().setLength(this.maxJumpSpeed);
+        else t = avg.clone().multiplyScalar(this.jumpMultiplier);
       }
+      if (this.vr) this.pendingThrow = t;
+      else if (t) this.velocity.copy(t);
+    }
+    if (this.vr && !touchingNow[0] && !touchingNow[1]) {
+      if (this.pendingThrow && (this.wasTouching[0] || this.wasTouching[1])) this.velocity.copy(this.pendingThrow);
+      this.pendingThrow = null;
     }
 
     // Unstick a hand that got left far behind (unless something is between it and the head).
@@ -598,8 +624,9 @@ export default class GorillaPlayer extends Component {
       }
     }
 
-    this.wasTouching = colliding;
-    this.touching = colliding;
+    this.pinned = colliding;
+    this.wasTouching = [0, 1].map((i) => colliding[i] || hover[i]);
+    this.touching = this.wasTouching;
   }
 
   // A hand that just hit something: a thump and a controller buzz, stronger the faster it hit.

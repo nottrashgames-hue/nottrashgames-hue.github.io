@@ -19,6 +19,7 @@ export default class GorillaAvatar extends Component {
     bodyTurnSpeed: { type: 'number', default: 540, min: 0, step: 10, tooltip: 'Degrees/second the body turns toward the head (0 = instant)' },
     headPitchLimit: { type: 'number', default: 60, min: 0, max: 90 },
     hideHeadInFirstPerson: { type: 'bool', default: true },
+    armsOnlyInFirstPerson: { type: 'bool', default: true, tooltip: 'In first person (and always in VR) you see only your own arms; the rest of your body is hidden from you. Other players always see all of it' },
 
     headBone: { type: 'string', default: 'Head', header: 'Bones' },
     leftUpperArm: { type: 'string', default: 'UpperArm.L' },
@@ -160,6 +161,7 @@ export default class GorillaAvatar extends Component {
       this.head.quaternion.copy(this.headRest).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, yawOff, 0, 'YXZ')));
       this.head.scale.setScalar((p.firstPerson || p.uiFirstPerson) && this.hideHeadInFirstPerson ? 1e-4 : 1);
     }
+    if (!this.remoteSource) this.showArmsOnly(this.armsOnlyInFirstPerson && (p.firstPerson || p.uiFirstPerson));
     this.object.updateMatrixWorld(true);
 
     for (let i = 0; i < 2; i++) {
@@ -171,6 +173,46 @@ export default class GorillaAvatar extends Component {
       if (p.vr && p.handQuat) poseWrist(a, p.handQuat[i], this.forearmRoll, this.wristBendLimit * D2R);
     }
   }
+}
+
+// ---------------------------------------------------------------- your own body
+// Your own avatar gets its own copy of the meshes with the arm triangles (upper arm, forearm, hand
+// and anything below them) sorted first, so hiding the body is just drawing fewer triangles.
+// Other players' avatars keep the shared meshes and are always drawn whole.
+GorillaAvatar.prototype.showArmsOnly = function (on) {
+  const root = this.model?.root;
+  if (!root) return;
+  if (this._splitRoot !== root) {
+    const armRoots = (this.arms || []).filter(Boolean).map((a) => a.upper);
+    if (!armRoots.length) return;
+    this._splitRoot = root;
+    this._split = [];
+    root.traverse((o) => { if (o.isSkinnedMesh && o.skeleton) this._split.push(splitArms(o, armRoots)); });
+  }
+  for (const m of this._split) m.geometry.setDrawRange(0, on ? m.armCount : Infinity);
+};
+
+function splitArms(mesh, armRoots) {
+  const isArm = mesh.skeleton.bones.map((b) => { for (let o = b; o; o = o.parent) if (armRoots.includes(o)) return true; return false; });
+  const g = mesh.geometry = mesh.geometry.clone();
+  const n = g.attributes.position.count;
+  const si = g.attributes.skinIndex, sw = g.attributes.skinWeight;
+  const armVert = new Uint8Array(n);
+  for (let v = 0; v < n; v++) {
+    let w = 0;
+    for (let k = 0; k < si.itemSize; k++) if (isArm[si.getComponent(v, k)]) w += sw.getComponent(v, k);
+    armVert[v] = w >= 0.5 ? 1 : 0;
+  }
+  const idx = g.index ? Array.from(g.index.array) : Array.from({ length: n }, (_, i) => i);
+  const arms = [], rest = [];
+  for (let t = 0; t + 2 < idx.length; t += 3) {
+    const tri = [idx[t], idx[t + 1], idx[t + 2]];
+    (armVert[tri[0]] && armVert[tri[1]] && armVert[tri[2]] ? arms : rest).push(...tri);
+  }
+  const all = arms.concat(rest);
+  g.setIndex(n > 65535 ? new THREE.Uint32BufferAttribute(all, 1) : new THREE.Uint16BufferAttribute(all, 1));
+  g.clearGroups();
+  return { geometry: g, armCount: arms.length };
 }
 
 // ---------------------------------------------------------------- size
