@@ -57,7 +57,11 @@ export default class GorillaPlayer extends Component {
 
     snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
     playerScale: { type: 'number', default: 1.5, min: 0.3, max: 3, step: 0.05, tooltip: 'VR: the size of the whole player (camera, eyes, hands, colliders, avatar) compared to the world. Bigger = the world looks smaller and you feel bigger. Your arms stay in proportion to you' },
-    bodyScale: { type: 'number', default: 0.65, min: 0.2, max: 2, step: 0.05, tooltip: 'VR: the size of your gorilla body compared to the rig (Player Scale stays the same). Scales the avatar and the body colliders with it: the head and body spheres, the hands, and how high the head is held' },
+    bodyScale: { type: 'number', default: 0.65, min: 0.2, max: 2, step: 0.05, tooltip: 'VR: the size of your gorilla body compared to the rig (Player Scale stays the same). Scales the avatar and how high the head is held' },
+    vrHeadRadius: { type: 'number', default: 0.15, min: 0.05, max: 0.5, step: 0.01, tooltip: 'VR head collider (before Player Scale). 0.15 = the original Gorilla Tag rig' },
+    vrBodyRadius: { type: 'number', default: 0.15, min: 0.05, max: 0.5, step: 0.01, tooltip: 'VR body collider (before Player Scale), resting on the ground below the head. 0.15 = the original Gorilla Tag rig\'s capsule' },
+    vrFriction: { type: 'number', default: 0.6, min: 0, max: 2, step: 0.05, tooltip: 'VR: friction when the body slides along the ground (like Unity\'s default physics material, 0.6, which the original Gorilla Tag rig uses)' },
+    vrVelocityHistorySize: { type: 'int', default: 8, min: 1, max: 20, tooltip: 'VR: frames averaged for the throw when you let go (8 in the original Gorilla Tag rig)' },
     vrHeadHeight: { type: 'number', default: 0.75, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag), before Player Scale and Body Scale. Lower = the ground is easier to reach' },
     tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
     tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
@@ -272,6 +276,11 @@ export default class GorillaPlayer extends Component {
     this.lastHeadPosition = this.headPosition();
     this.lastPosition.copy(this.object.position);
     this.velocity.set(0, 0, 0);
+    // the throw is averaged over more frames in VR (as in the original rig)
+    const n = Math.max(1, vr ? this.vrVelocityHistorySize : this.velocityHistorySize);
+    this.velocityHistory = Array.from({ length: n }, () => new THREE.Vector3());
+    this.velocityIndex = 0;
+    this.denormalizedVelocityAverage.set(0, 0, 0);
   }
 
   // ---- VR head + snap turn
@@ -338,15 +347,15 @@ export default class GorillaPlayer extends Component {
   // VR: the player's arm (shoulder to hand) in the game, from their measured standing eye height.
   get armLength() { return 0.4 * this.standHeight * this.rigScale; }
 
-  // Sizes that grow with the player, from their values at start: the body's colliders (head, body,
-  // hands) follow the rig and the body scale; reach, jumps and grip follow the rig.
+  // Sizes that grow with the player (colliders, reach, jumps), from their values at start. VR uses the
+  // original Gorilla Tag rig's head and body colliders.
   applyRigScale() {
-    const s = this.rigScale, b = this.bodyScaleVR;
-    if (s === this._appliedScale && b === this._appliedBody) return;
-    this._appliedScale = s; this._appliedBody = b;
+    const s = this.rigScale, vr = !!this.vr;
+    if (s === this._appliedScale && vr === this._appliedVR) return;
+    this._appliedScale = s; this._appliedVR = vr;
     this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit'].map((k) => [k, this[k]]));
-    const body = new Set(['headRadius', 'bodyRadius', 'minimumRaycastDistance']);
-    for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s * (body.has(k) ? b : 1);
+    for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s;
+    if (vr) { this.headRadius = this.vrHeadRadius * s; this.bodyRadius = this.vrBodyRadius * s; }
     if (!this.vr && this.camComp) this.camComp.entity.object.scale.setScalar(1);
   }
 
@@ -495,7 +504,14 @@ export default class GorillaPlayer extends Component {
       this.object.position.add(disp);
       this.resolveBody();
     }
-    if (this.grounded && this.groundFriction > 0) {
+    if (this.grounded && this.vr) {
+      // VR: plain sliding friction, like the original rig on Unity's default material
+      const h = Math.hypot(this.velocity.x, this.velocity.z);
+      const dv = this.vrFriction * Math.abs(this.scene.settings.gravity) * this.rigScale * dt;
+      const k = h > dv ? (h - dv) / h : 0;
+      this.velocity.x *= k;
+      this.velocity.z *= k;
+    } else if (this.grounded && this.groundFriction > 0) {
       const k = Math.max(0, 1 - this.groundFriction * dt);
       this.velocity.x *= k;
       this.velocity.z *= k;
