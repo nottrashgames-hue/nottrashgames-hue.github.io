@@ -104,7 +104,13 @@ export class RealtimeLobbies {
       const b = m.payload;
       if (b?.event === 'signal') {
         const s = b.payload;
-        if (s && s.to === this.id && L.members.has(String(s.from))) this.onMessage({ t: 'signal', from: String(s.from), data: s.data });
+        if (s && s.to === this.id) {
+          // A player's first message can arrive before the lobby says they joined: hold it
+          // until they appear (up to 10 s) instead of dropping it, or the two never connect.
+          const from = String(s.from);
+          if (L.announced && L.members.has(from)) this.onMessage({ t: 'signal', from, data: s.data });
+          else (L.early ||= []).push({ from, data: s.data, at: performance.now() });
+        }
       }
     } else if (m.event === 'phx_error' || m.event === 'phx_close') {
       this._leaveLobby();
@@ -261,6 +267,18 @@ export class RealtimeLobbies {
       if (!L.announced) return;
     }
     this.onMessage({ t: 'lobby', code: L.code, public: L.pub, count: L.members.size + 1, max: MAX_PLAYERS });
+    this._flushEarly();
+  }
+
+  // deliver messages that arrived before their sender was known
+  _flushEarly() {
+    const L = this.lobby;
+    if (!L?.early?.length || !L.announced) return;
+    const now = performance.now();
+    L.early = L.early.filter((e) => {
+      if (L.members.has(e.from)) { this.onMessage({ t: 'signal', from: e.from, data: e.data }); return false; }
+      return now - e.at < 10000;
+    });
   }
 
   _announce() {
@@ -268,5 +286,6 @@ export class RealtimeLobbies {
     L.announced = true;
     this.onMessage({ t: 'joined', code: L.code, public: L.pub, max: MAX_PLAYERS,
       peers: [...L.members].map(([id, m]) => ({ id, name: m.name })) });
+    this._flushEarly();
   }
 }

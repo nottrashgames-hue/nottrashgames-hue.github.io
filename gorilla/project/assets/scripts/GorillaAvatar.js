@@ -14,7 +14,8 @@ export default class GorillaAvatar extends Component {
   static allowMultiple = false;
   static props = {
     player: { type: 'entity', default: '', tooltip: 'The GorillaPlayer to follow (empty = nearest parent with one)' },
-    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized to the player\'s real height instead.' },
+    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized so its arms match the player\'s real arms instead.' },
+    vrArmRatio: { type: 'number', default: 0.4, min: 0.2, max: 0.8, step: 0.01, tooltip: 'VR: the player\'s arm length (shoulder to hand) as a fraction of their eye height. The avatar is sized so its arms are that long.' },
     eyeOffset: { type: 'vec3', default: [0, 1.45, 0.28], tooltip: 'Where the eyes are in model space (unscaled)' },
     bodyTurnSpeed: { type: 'number', default: 540, min: 0, step: 10, tooltip: 'Degrees/second the body turns toward the head (0 = instant)' },
     headPitchLimit: { type: 'number', default: 60, min: 0, max: 90 },
@@ -96,6 +97,15 @@ export default class GorillaAvatar extends Component {
     ];
     this.head = find(this.headBone);
     this.headRest = this.head?.quaternion.clone();
+
+    // Measure the model's arm (shoulder → elbow → hand) in model units, in its bind pose.
+    this.object.updateMatrixWorld(true);
+    const unit = this.object.getWorldScale(new THREE.Vector3()).x || 1;
+    const lens = this.arms.filter(Boolean).map((a) => {
+      const [u, f, h] = [a.upper, a.fore, a.hand].map((b) => b.getWorldPosition(new THREE.Vector3()));
+      return (u.distanceTo(f) + f.distanceTo(h)) / unit;
+    });
+    this.modelArmLength = lens.length ? Math.max(...lens) : 0;
   }
 
   lateUpdate(dt) {
@@ -139,13 +149,14 @@ export default class GorillaAvatar extends Component {
 }
 
 // ---------------------------------------------------------------- size
-// Desktop: Model Scale. VR: sized so the eyes are at the player's real standing eye height
-// (feet on the floor). Other players' avatars use the size their owner sent.
+// Desktop: Model Scale. VR: sized so the avatar's arms are as long as the player's real arms
+// (estimated from their standing eye height), with its eyes on the player's eyes. Like Gorilla
+// Tag, the body hangs below your head; a character with long gorilla arms ends up small.
+// Other players' avatars use the size their owner sent.
 GorillaAvatar.prototype.scaleFor = function (p) {
   if (this.remoteSource) return p.scale > 0 ? p.scale : this.modelScale;
-  const eyeY = this.eyeOffset[1];
-  if (!p.vr || !(p.standHeight > 0) || !(eyeY > 0)) return this.modelScale;
-  return THREE.MathUtils.clamp(p.standHeight / eyeY, 0.2, 3);
+  if (!p.vr || !(p.standHeight > 0) || !(this.modelArmLength > 0)) return this.modelScale;
+  return THREE.MathUtils.clamp((p.standHeight * this.vrArmRatio) / this.modelArmLength, 0.05, 3);
 };
 
 // ---------------------------------------------------------------- two-bone IK

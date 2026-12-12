@@ -33,7 +33,7 @@ export class LobbyScreen extends TouchPanel {
   start() {
     super.start();
     const net = this.engine.network;
-    this._off = ['status', 'lobby', 'lobbies', 'error', 'peer-join', 'peer-leave'].map((ev) => net.on(ev, () => { this.layout(); this.draw(); }));
+    this._off = ['status', 'lobby', 'lobbies', 'error', 'peer-join', 'peer-leave', 'voice-status'].map((ev) => net.on(ev, () => { this.layout(); this.draw(); }));
     // Redraw straight away when the device loses or regains its internet connection.
     const redraw = () => { this.layout(); this.draw(); };
     window.addEventListener('online', redraw);
@@ -94,7 +94,12 @@ export class LobbyScreen extends TouchPanel {
       els.push({ id: l ? 'lobby:' + l.code : 'empty:' + i, lobby: l, here, label: l ? `${l.code}    ${l.count}/${l.max}` : '',
         color: BLUE, rect: [rx, listTop + i * (rh + rowGap), rw, rh], button: !!l, disabled: !l || here });
     }
-    els.push({ id: 'quick', label: 'QUICK JOIN', color: GREEN, rect: [rx, H - pad - qh, rw, qh] });
+    // quick join + microphone (voice chat) toggle
+    const micW = rw * 0.36, qw = rw - micW - rowGap;
+    els.push({ id: 'quick', label: 'QUICK JOIN', color: GREEN, rect: [rx, H - pad - qh, qw, qh] });
+    const v = this.net?.voice || 'off';
+    const mic = { on: ['MIC ON', BLUE], muted: ['MUTED', RED], asking: ['MIC…', GREY], blocked: ['NO MIC', GREY], off: ['MIC OFF', GREY] }[v] || ['MIC', GREY];
+    els.push({ id: 'mic', label: mic[0], color: mic[1], rect: [rx + qw + rowGap, H - pad - qh, micW, qh], disabled: v === 'asking' });
     this.elements = els;
   }
 
@@ -139,7 +144,7 @@ export class LobbyScreen extends TouchPanel {
       } else if (e.lobby) {
         this.drawButton(e, { label: e.here ? `${e.label}   (YOU)` : e.label, size: h * 0.42, disabled: false, selected: e.here });
       } else {
-        this.drawButton(e, { disabled: e.disabled, size: e.id === 'quick' ? h * 0.42 : undefined });
+        this.drawButton(e, { disabled: e.disabled, size: e.id === 'quick' || e.id === 'mic' ? h * 0.36 : undefined });
       }
     }
   }
@@ -154,6 +159,10 @@ export class LobbyScreen extends TouchPanel {
       else if (this.code.length < 6) this.code += k;
     } else if (e.id === 'quick') {
       net.joinPublic();
+    } else if (e.id === 'mic') {
+      if (net.voice === 'on') net.setMuted(true);
+      else if (net.voice === 'muted' || net.voice === 'off') net.setMuted(false);
+      else if (net.voice === 'blocked') { net.voice = 'off'; net.startVoice(); }
     } else if (e.lobby) {
       net.joinCode(e.lobby.code);
     }

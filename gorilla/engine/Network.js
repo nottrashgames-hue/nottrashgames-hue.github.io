@@ -15,6 +15,12 @@
 //   net.on('state', (peerId, buffer) => …)   also: 'message', 'peer-join', 'peer-leave',
 //                                            'status', 'lobby', 'lobbies', 'error'
 //
+// Voice chat rides on the same peer connections (an audio channel is set up with each one):
+//   net.startVoice()           // asks for the microphone, then everyone in the lobby hears you
+//   net.setMuted(true/false)   net.voice → 'off' | 'asking' | 'on' | 'muted' | 'blocked'
+//   net.on('voice', (peerId, mediaStream) => …)   a player's voice arrived (play it, e.g. 3D)
+//   net.on('voice-status', (state) => …)
+//
 // The connection survives scene changes; Stop in the editor disconnects.
 
 import { RealtimeLobbies } from './RealtimeLobbies.js';
@@ -37,7 +43,40 @@ export class Network {
     this._link = null;               // the matchmaking connection (WebSocket or RealtimeLobbies)
     this._wantLobby = null;          // what to (re)join once online
     this.mode = '';                  // 'supabase' | 'local' | 'server'
+    this.voice = 'off';              // off | asking | on | muted | blocked
+    this._mic = null;                // our microphone track (shared by every peer connection)
   }
+
+  // ------------------------------------------------------------------ voice chat
+  // Ask for the microphone once; every current and future peer then gets it.
+  async startVoice() {
+    if (this._mic || this.voice === 'asking' || this.voice === 'blocked') return this.voice;
+    if (!navigator.mediaDevices?.getUserMedia) { this._setVoice('blocked'); return this.voice; }
+    this._setVoice('asking');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      this._mic = stream.getAudioTracks()[0] || null;
+      if (!this._mic) throw new Error('no microphone');
+      this._mic.enabled = !this._muted;
+      for (const p of this.peers.values()) p.audio?.sender.replaceTrack(this._mic).catch(() => {});
+      this._setVoice(this._muted ? 'muted' : 'on');
+    } catch (err) {
+      console.warn('Voice chat: no microphone', err?.message || err);
+      this._setVoice('blocked');
+    }
+    return this.voice;
+  }
+
+  setMuted(muted) {
+    this._muted = !!muted;
+    if (this._mic) { this._mic.enabled = !this._muted; this._setVoice(this._muted ? 'muted' : 'on'); }
+    else if (!this._muted && this.voice !== 'blocked') this.startVoice();
+  }
+
+  _setVoice(v) { this.voice = v; this.emit('voice-status', v); }
+
+  // Voices of other players (peer id -> MediaStream), for players already in the lobby.
+  get voices() { return new Map([...this.peers.values()].filter((p) => p.voiceStream).map((p) => [p.id, p.voiceStream])); }
 
   on(event, fn) {
     if (!this._handlers.has(event)) this._handlers.set(event, new Set());
@@ -172,6 +211,12 @@ export class Network {
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this._dropPeer(id);
     };
+    // voice: their audio arrives here (it may be silent until they allow their microphone)
+    pc.ontrack = (e) => {
+      if (e.track.kind !== 'audio') return;
+      p.voiceStream = e.streams[0] || new MediaStream([e.track]);
+      this.emit('voice', id, p.voiceStream);
+    };
     const setup = (ch) => {
       ch.binaryType = 'arraybuffer';
       if (ch.label === 'fast') p.fast = ch; else p.reliable = ch;
@@ -185,10 +230,22 @@ export class Network {
     if (initiator) {
       setup(pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 }));
       setup(pc.createDataChannel('reliable', { ordered: true }));
+      // an audio channel from the start, so turning the mic on later needs no reconnect
+      p.audio = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      if (this._mic) p.audio.sender.replaceTrack(this._mic).catch(() => {});
       pc.createOffer()
         .then((o) => pc.setLocalDescription(o))
         .then(() => this._gathered(pc))
-        .then(() => { if (this.peers.get(id) === p) this._send({ t: 'signal', to: id, data: { sdp: pc.localDescription.toJSON() } }); })
+        .then(() => {
+          // Send the offer, and again every 3 s until answered (a message can get lost on the way).
+          const offer = () => {
+            if (this.peers.get(id) !== p || pc.signalingState !== 'have-local-offer') return;
+            this._send({ t: 'signal', to: id, data: { sdp: pc.localDescription.toJSON() } });
+            if (++p.offers < 6) p.resend = setTimeout(offer, 3000);
+          };
+          p.offers = 0;
+          offer();
+        })
         .catch((err) => console.warn('Multiplayer: offer failed', err));
     } else {
       pc.ondatachannel = (e) => setup(e.channel);
@@ -202,8 +259,20 @@ export class Network {
     const pc = p.pc;
     try {
       if (data.sdp) {
+        // the same offer again: our answer got lost, send it again
+        if (data.sdp.type === 'offer' && pc.remoteDescription?.sdp === data.sdp.sdp) {
+          if (pc.localDescription?.type === 'answer') this._send({ t: 'signal', to: from, data: { sdp: pc.localDescription.toJSON() } });
+          return;
+        }
+        if (data.sdp.type === 'answer' && pc.signalingState !== 'have-local-offer') return;
         await pc.setRemoteDescription(data.sdp);
         if (data.sdp.type === 'offer') {
+          // send our voice back on the audio channel they offered
+          p.audio = pc.getTransceivers().find((t) => t.receiver.track?.kind === 'audio') || null;
+          if (p.audio) {
+            p.audio.direction = 'sendrecv';
+            if (this._mic) await p.audio.sender.replaceTrack(this._mic).catch(() => {});
+          }
           await pc.setLocalDescription(await pc.createAnswer());
           await this._gathered(pc);
           this._send({ t: 'signal', to: from, data: { sdp: pc.localDescription.toJSON() } });
@@ -228,6 +297,7 @@ export class Network {
     const p = this.peers.get(id);
     if (!p) return;
     this.peers.delete(id);
+    clearTimeout(p.resend);
     for (const ch of [p.fast, p.reliable]) if (ch) { ch.onmessage = null; ch.onclose = null; }
     try { p.pc.close(); } catch { /* ignore */ }
     if (p.ready) this.emit('peer-leave', id);

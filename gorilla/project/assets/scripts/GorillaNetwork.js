@@ -6,6 +6,9 @@
 // with their name above their head. Names and colours come from engine.profile (the
 // Customize Screen) and are sent again whenever they change.
 //
+// Voice chat: your microphone is switched on when this starts (the Lobby Screen has a mute
+// button), and each player's voice plays from their avatar's head, quieter with distance.
+//
 // Each position update is 48 bytes: head position, look direction, both hand positions and
 // avatar size (VR players' avatars are sized to their real height).
 import * as THREE from 'three';
@@ -25,6 +28,9 @@ export default class GorillaNetwork extends Component {
     smoothing: { type: 'number', default: 0.1, min: 0, max: 0.5, step: 0.01, tooltip: 'Seconds other players are shown behind real time, so their movement looks smooth' },
     showNames: { type: 'bool', default: true, tooltip: 'Show other players\' names above their heads' },
     nameHeight: { type: 'number', default: 0.45, min: 0, max: 3, step: 0.01, tooltip: 'How far above the head the name floats (m)' },
+    voiceChat: { type: 'bool', default: true, header: 'Voice Chat', tooltip: 'Turn on the microphone and hear other players' },
+    voiceVolume: { type: 'number', default: 1, min: 0, max: 4, step: 0.05 },
+    voiceRange: { type: 'number', default: 2, min: 0.2, max: 20, step: 0.1, tooltip: 'Distance (m) at which voices start getting quieter' },
   };
 
   start() {
@@ -47,13 +53,65 @@ export default class GorillaNetwork extends Component {
       this.net.on('peer-leave', (id) => this.despawn(id)),
       this.net.on('state', (id, data) => this.receive(id, data)),
       this.net.on('lobby', (l) => { if (!l) for (const id of [...this.remotes.keys()]) this.despawn(id); }),
+      this.net.on('voice', (id, stream) => { const r = this.remotes.get(id); if (r) this.attachVoice(r, stream); }),
     ];
     for (const p of this.net.readyPeers) { this.spawn(p.id); this.sendProfile(p.id); }
+    if (this.voiceChat) this.startVoice();
   }
 
   onDetach() {
     for (const off of this.offs || []) off();
     for (const id of [...(this.remotes?.keys() || [])]) this.despawn(id);
+    this._unlock?.();
+    this.listener?.removeFromParent();
+  }
+
+  // ------------------------------------------------------------------ voice chat
+  startVoice() {
+    this.net.startVoice();
+    // Sound needs a tap/click/trigger before the browser lets it play; try on every input.
+    const resume = () => { const ctx = this.listener?.context; if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); };
+    const evs = ['pointerdown', 'keydown', 'touchstart'];
+    for (const e of evs) window.addEventListener(e, resume, true);
+    const session = this.engine.renderer.xr.getSession?.();
+    session?.addEventListener('selectstart', resume);
+    this._unlock = () => { for (const e of evs) window.removeEventListener(e, resume, true); session?.removeEventListener('selectstart', resume); };
+  }
+
+  // The ears: one listener on whichever camera is drawing (the VR headset uses the same camera).
+  ears() {
+    const cam = this.engine.getMainCamera();
+    if (!cam) return null;
+    if (!this.listener) this.listener = new THREE.AudioListener();
+    if (this.listener.parent !== cam) cam.add(this.listener);
+    return this.listener;
+  }
+
+  attachVoice(r, stream) {
+    const listener = this.ears();
+    if (!listener || r.voiceStream === stream) return;
+    this.detachVoice(r);
+    r.voiceStream = stream;
+    // Chrome only feeds a WebRTC stream into Web Audio while a (muted) media element plays it.
+    const el = new Audio();
+    el.muted = true; el.srcObject = stream; el.play().catch(() => {});
+    const sound = new THREE.PositionalAudio(listener);
+    sound.setMediaStreamSource(stream);
+    sound.setDistanceModel('inverse');
+    sound.setRefDistance(this.voiceRange);
+    sound.setRolloffFactor(1);
+    sound.setVolume(this.voiceVolume);
+    this.scene.three.add(sound);
+    r.voice = { el, sound };
+  }
+
+  detachVoice(r) {
+    if (!r.voice) return;
+    try { r.voice.sound.disconnect(); } catch { /* not connected */ }
+    r.voice.sound.removeFromParent();
+    r.voice.el.srcObject = null;
+    r.voice = null;
+    r.voiceStream = null;
   }
 
   // ------------------------------------------------------------------ names and colours
@@ -124,6 +182,8 @@ export default class GorillaNetwork extends Component {
     if (tag) { tag.visible = false; this.scene.three.add(tag); }
     const r = { id, entity, avatar, src, tag, snaps: [] };
     this.remotes.set(id, r);
+    const voice = this.net.peers.get(id)?.voiceStream;
+    if (voice) this.attachVoice(r, voice);
     this.applyProfile(r, this.profiles.get(id) || { name: cleanName(name), color: '#ffffff' });
   }
 
@@ -132,6 +192,7 @@ export default class GorillaNetwork extends Component {
     if (!r) return;
     this.remotes.delete(id);
     this.profiles.delete(id);
+    this.detachVoice(r);
     if (r.tag) { r.tag.removeFromParent(); r.tag.material.map.dispose(); r.tag.material.dispose(); }
     if (r.entity.scene) this.scene.destroy(r.entity);
   }
@@ -187,6 +248,7 @@ export default class GorillaNetwork extends Component {
       r.src.scale = size > 0.05 && size < 5 ? size : 0;
       r.entity.object.visible = true;
       if (r.tag) { r.tag.visible = true; r.tag.position.copy(r.src.head).y += this.nameHeight; }
+      if (r.voice) r.voice.sound.position.copy(r.src.head);
     }
   }
 }
