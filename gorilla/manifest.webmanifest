@@ -4,8 +4,8 @@
   "start_url": "/gorilla/?scene=assets%2Fscenes%2FMain.scene.json",
   "scope": "/gorilla/",
   "display": "standalone",
-  "background_color": "#0b1520",
-  "theme_color": "#0b1520",
+  "background_color": "#1a1c2c",
+  "theme_color": "#1a1c2c",
   "orientation": "landscape",
   "icons": [
     {

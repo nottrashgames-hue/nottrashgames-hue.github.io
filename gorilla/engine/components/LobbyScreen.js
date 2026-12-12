@@ -8,9 +8,9 @@
 // Server URL: empty = Supabase Realtime when the project has assets/cloud.json (players
 // anywhere, also on Quest), otherwise this app's own server. 'local' = always this app's own
 // server (only windows on this computer). Or the wss:// address of your multiplayer-server/.
-import { TouchPanel } from './TouchPanel.js';
+import { TouchPanel, PALETTE, tone } from './TouchPanel.js';
 
-const GREEN = '#2fc24f', BLUE = '#2f86ff', GREY = '#33465a', RED = '#c2412f';
+const { green: GREEN, blue: BLUE, slate: GREY, red: RED } = PALETTE;
 
 export class LobbyScreen extends TouchPanel {
   static category = 'UI';
@@ -52,6 +52,8 @@ export class LobbyScreen extends TouchPanel {
 
   update(dt) {
     super.update(dt);
+    const blink = !this.code && Math.floor(performance.now() / 500) % 2;   // the code box's caret
+    if (blink !== this._blink) { this._blink = blink; this.draw(); }
     const net = this.net;
     if (!net) return;
     // keep the public lobby list fresh, and retry if the server can't be reached
@@ -78,7 +80,7 @@ export class LobbyScreen extends TouchPanel {
     keys.forEach((k, i) => {
       const c = i % 3, r = Math.floor(i / 3);
       const color = k === 'JOIN' ? GREEN : k === 'DEL' ? RED : GREY;
-      els.push({ id: 'key:' + k, label: k === 'DEL' ? '⌫' : k, color, rect: [pad + c * (kw + gap), kTop + r * (kh + gap), kw, kh],
+      els.push({ id: 'key:' + k, label: k === 'DEL' ? '←' : k, color, rect: [pad + c * (kw + gap), kTop + r * (kh + gap), kw, kh],
         disabled: (k === 'JOIN' && !this.code) || (k === 'DEL' && !this.code) });
     });
     // right: public lobbies + quick join
@@ -91,60 +93,50 @@ export class LobbyScreen extends TouchPanel {
     for (let i = 0; i < rows; i++) {
       const l = list[i];
       const here = l && this.net?.lobby?.code === l.code;
-      els.push({ id: l ? 'lobby:' + l.code : 'empty:' + i, lobby: l, here, label: l ? `${l.code}    ${l.count}/${l.max}` : '',
+      els.push({ id: l ? 'lobby:' + l.code : 'empty:' + i, lobby: l, here, label: l ? `${l.code}  ${l.count}/${l.max}` : '',
         color: BLUE, rect: [rx, listTop + i * (rh + rowGap), rw, rh], button: !!l, disabled: !l || here });
     }
     // quick join + microphone (voice chat) toggle
     const micW = rw * 0.36, qw = rw - micW - rowGap;
     els.push({ id: 'quick', label: 'QUICK JOIN', color: GREEN, rect: [rx, H - pad - qh, qw, qh] });
     const v = this.net?.voice || 'off';
-    const mic = { on: ['MIC ON', BLUE], muted: ['MUTED', RED], asking: ['MIC…', GREY], blocked: ['NO MIC', GREY], off: ['MIC OFF', GREY] }[v] || ['MIC', GREY];
+    const mic = { on: ['MIC ON', BLUE], muted: ['MUTED', RED], asking: ['MIC...', GREY], blocked: ['NO MIC', GREY], off: ['MIC OFF', GREY] }[v] || ['MIC', GREY];
     els.push({ id: 'mic', label: mic[0], color: mic[1], rect: [rx + qw + rowGap, H - pad - qh, micW, qh], disabled: v === 'asking' });
     this.elements = els;
   }
 
   // ------------------------------------------------------------------ drawing
   drawContent(ctx, W, H) {
-    const { css, srgb, font } = TouchPanel;
-    const A = srgb(this.accent);
     const net = this.net;
     // status line
     let status;
     if (navigator.onLine === false && !net?.connected) status = 'No Wi-Fi: connect to the internet to play';
     else if (!net || net.status === 'offline') status = net?.lastError || 'Not connected';
-    else if (net.status === 'connecting') status = 'Connecting…';
-    else if (!net.lobby) status = net._wantLobby ? 'Joining…' : 'Online: pick a lobby';
-    else status = `${net.lobby.public ? 'Public' : 'Private'} lobby ${net.lobby.code}  ·  ${net.lobby.count}/${net.lobby.max} players`;
-    ctx.textAlign = 'center';
-    ctx.fillStyle = net?.lobby ? '#ffffff' : css(A);
-    ctx.font = font(800, H * 0.065);
-    ctx.fillText(status, W / 2, H * 0.075);
+    else if (net.status === 'connecting') status = 'Connecting...';
+    else if (!net.lobby) status = net._wantLobby ? 'Joining...' : 'Online: pick a lobby';
+    else status = `${net.lobby.public ? 'PUBLIC' : 'PRIVATE'} LOBBY ${net.lobby.code}  ${net.lobby.count}/${net.lobby.max} PLAYERS`;
+    const top = this.elements[0]?.rect[1] ?? H * 0.15;
+    this.text(status, W / 2, Math.round(top / 2) + 2, { align: 'center', color: net?.lobby ? PALETTE.white : this.accent, maxWidth: W - 20, size: top * 0.45 });
 
     for (const e of this.elements) {
-      const [x, y, w, h] = e.rect;
+      const [x, y, w, h] = e.rect.map(Math.round);
       if (e.id === 'display') {
-        ctx.fillStyle = 'rgba(0,0,0,0.45)';
-        ctx.beginPath(); ctx.roundRect(x, y, w, h, h * 0.25); ctx.fill();
-        ctx.strokeStyle = css(A, 0.6); ctx.lineWidth = 3; ctx.stroke();
-        ctx.textAlign = 'center';
-        ctx.fillStyle = this.code ? '#ffffff' : 'rgba(255,255,255,0.35)';
-        ctx.font = font(800, h * 0.55);
-        ctx.fillText(this.code || 'ENTER CODE', x + w / 2, y + h / 2 + h * 0.03);
+        this.box(x, y, w, h, { fill: tone(this.background, -0.45), inset: true });
+        const blink = !this.code && Math.floor(performance.now() / 500) % 2;
+        this.text(this.code || 'ENTER CODE', x + w / 2, y + h / 2 + 1, { align: 'center', color: this.code ? PALETTE.white : PALETTE.grey, maxWidth: w - 10, size: h * 0.55, shadow: null });
+        if (blink) { ctx.fillStyle = this.accent; ctx.fillRect(x + w - 10, y + 5, 3, h - 10); }
       } else if (e.id === 'listTitle') {
-        ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,255,255,0.8)';
-        ctx.font = font(800, h * 0.42);
-        ctx.fillText('PUBLIC LOBBIES', x + w / 2, y + h / 2);
+        this.text('PUBLIC LOBBIES', x + w / 2, y + h / 2, { align: 'center', color: PALETTE.light, maxWidth: w, size: h * 0.5 });
       } else if (e.id.startsWith('empty:')) {
-        ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 2; ctx.setLineDash([8, 8]);
-        ctx.beginPath(); ctx.roundRect(x, y, w, h, h * 0.18); ctx.stroke(); ctx.setLineDash([]);
-        if (e.id === 'empty:0') {
-          ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.font = font(600, h * 0.32);
-          ctx.fillText(net?.connected ? 'No other lobbies yet' : '', x + w / 2, y + h / 2);
-        }
+        // dotted outline: an empty slot
+        ctx.fillStyle = tone(this.background, 0.18);
+        for (let px = x + 2; px < x + w - 2; px += 3) { ctx.fillRect(px, y, 1, 1); ctx.fillRect(px, y + h - 1, 1, 1); }
+        for (let py = y + 2; py < y + h - 2; py += 3) { ctx.fillRect(x, py, 1, 1); ctx.fillRect(x + w - 1, py, 1, 1); }
+        if (e.id === 'empty:0' && net?.connected) this.text('No other lobbies yet', x + w / 2, y + h / 2, { align: 'center', color: PALETTE.grey, maxWidth: w - 8, shadow: null });
       } else if (e.lobby) {
-        this.drawButton(e, { label: e.here ? `${e.label}   (YOU)` : e.label, size: h * 0.42, disabled: false, selected: e.here });
+        this.drawButton(e, { label: e.here ? `${e.label} YOU` : e.label, disabled: false, selected: e.here });
       } else {
-        this.drawButton(e, { disabled: e.disabled, size: e.id === 'quick' || e.id === 'mic' ? h * 0.36 : undefined });
+        this.drawButton(e, { disabled: e.disabled });
       }
     }
   }

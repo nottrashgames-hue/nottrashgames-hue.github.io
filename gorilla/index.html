@@ -5,14 +5,22 @@
   <title>Gorilla Game</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon-192.png">
-  <meta name="theme-color" content="#0b1520">
+  <meta name="theme-color" content="#1a1c2c">
   <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
     canvas { display: block; width: 100%; height: 100%; outline: none; }
-    #hint { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: rgba(0,0,0,.6); color: #fff;
-      padding: 8px 14px; border-radius: 6px; font-size: 13px; pointer-events: none; }
+    /* pixel-art look, matching the in-game panels */
+    #hint { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: #1a1c2c; color: #f4f4f4;
+      padding: 7px 12px; border: 3px solid #0d0e17; box-shadow: 0 0 0 2px #ffcd75; border-radius: 0;
+      font: 700 12px Consolas, "Courier New", monospace; -webkit-font-smoothing: none; pointer-events: none; max-width: 80vw; text-align: center; }
+    /* three.js VR button: square, chunky, bevelled */
+    #VRButton { border-radius: 0 !important; border: 3px solid #0d0e17 !important; background: #3b5dc9 !important; opacity: 1 !important;
+      font: 700 13px Consolas, "Courier New", monospace !important; letter-spacing: 1px; color: #f4f4f4 !important;
+      box-shadow: inset 0 -4px 0 #283f8a, inset 0 3px 0 #6f8ae0 !important; padding: 10px 14px !important; top: 16px !important; bottom: auto !important; }
+    #VRButton:hover { background: #4b6ddb !important; }
+    #VRButton[disabled], #VRButton:not([style*="cursor: pointer"]) { background: #333c57 !important; box-shadow: inset 0 -4px 0 #22283a !important; color: #94b0c2 !important; }
     #err { position: fixed; top: 10px; left: 10px; right: 10px; color: #ff8080; font: 12px monospace; white-space: pre-wrap; pointer-events: none; }
   </style>
   <script type="importmap">

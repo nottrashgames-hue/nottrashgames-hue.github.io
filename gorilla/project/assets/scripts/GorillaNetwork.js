@@ -13,6 +13,7 @@
 // avatar size (VR players' avatars are sized to their real height).
 import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
+import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
 
 const FLOATS = 12;
 const MIN_FLOATS = 11;   // older builds sent no size
@@ -136,11 +137,12 @@ export default class GorillaNetwork extends Component {
 
   makeTag() {
     const canvas = document.createElement('canvas');
-    canvas.width = 512; canvas.height = 128;
+    canvas.width = 204; canvas.height = 26;          // pixel-art name tag: 5 mm pixels, fits 16 letters
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
+    tex.magFilter = THREE.NearestFilter;
     const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false }));
-    sprite.scale.set(0.6, 0.15, 1);
+    sprite.scale.set(canvas.width * 0.005, canvas.height * 0.005, 1);
     sprite.renderOrder = 5;
     sprite.userData.canvas = canvas;
     return sprite;
@@ -148,13 +150,20 @@ export default class GorillaNetwork extends Component {
 
   drawTag(sprite, name) {
     const canvas = sprite.userData.canvas, ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.font = '800 64px system-ui, "Segoe UI", sans-serif';
-    const w = Math.min(canvas.width - 8, ctx.measureText(name).width + 56);
-    ctx.fillStyle = 'rgba(10,16,24,0.6)';
-    ctx.beginPath(); ctx.roundRect((canvas.width - w) / 2, 14, w, 100, 50); ctx.fill();
-    ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(name, canvas.width / 2, 66, canvas.width - 40);
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    const scale = 2;
+    const text = PixelFont.clip(name, W - 10, scale);
+    const w = Math.min(W, PixelFont.measure(text, scale) + 6 + 2 * scale * 2), h = 7 * scale + 8 + (scale > 1 ? 2 : 0);
+    const x = Math.floor((W - w) / 2), y = Math.floor((H - h) / 2);
+    // dark box with notched corners and a 1-pixel outline
+    ctx.fillStyle = '#0d0e17';
+    ctx.fillRect(x + 1, y, w - 2, h); ctx.fillRect(x, y + 1, w, h - 2);
+    ctx.fillStyle = '#262b44';
+    ctx.fillRect(x + 1, y + 1, w - 2, h - 2);
+    ctx.fillStyle = '#333c57';
+    ctx.fillRect(x + 2, y + 1, w - 4, 1);
+    PixelFont.draw(ctx, text, W / 2, y + h / 2, { scale, align: 'center', color: '#f4f4f4', shadow: '#0d0e17' });
     sprite.material.map.needsUpdate = true;
   }
 

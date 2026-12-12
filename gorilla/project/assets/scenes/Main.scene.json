@@ -454,13 +454,13 @@
             "width": 1.133,
             "height": 0.804,
             "playLabel": "PLAY",
-            "playColor": "#2fc24f",
+            "playColor": "#38b764",
             "playScene": "assets/scenes/Lobby.scene.json",
             "createLabel": "CREATE",
-            "createColor": "#2f86ff",
+            "createColor": "#3b5dc9",
             "createScene": "",
-            "accent": "#3fb8ff",
-            "background": "#0b1520",
+            "accent": "#ffcd75",
+            "background": "#1a1c2c",
             "clickSounds": true,
             "firstPersonNearby": true
           }
@@ -494,8 +494,8 @@
           "props": {
             "width": 1.1,
             "height": 0.8,
-            "accent": "#3fb8ff",
-            "background": "#0b1520",
+            "accent": "#ffcd75",
+            "background": "#1a1c2c",
             "clickSounds": true,
             "firstPersonNearby": true
           }

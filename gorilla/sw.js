@@ -1,8 +1,8 @@
 // Canopy web build service worker.
 // The game always loads from the network as normal. Only when the network can't be reached
 // does this step in, showing offline.html ("No Wi-Fi") instead of the browser's error page.
-const CACHE = 'canopy-offline-v1';
-const OFFLINE_FILES = ['offline.html', 'icon-512.png', 'three/build/three.module.js', 'three/build/three.core.js'];
+const CACHE = 'canopy-offline-v2';
+const OFFLINE_FILES = ['offline.html', 'icon-512.png', 'three/build/three.module.js', 'three/build/three.core.js', 'engine/ui/PixelFont.js'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(OFFLINE_FILES)).then(() => self.skipWaiting()));

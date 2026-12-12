@@ -7,9 +7,9 @@
 // Changes go to engine.profile: saved on this device straight away, online (Supabase) a
 // moment later, and sent to the other players in your lobby. The avatar's tinted material
 // (GorillaAvatar > Tint Material, "Body" by default) shows the colour.
-import { TouchPanel, roundRect } from './TouchPanel.js';
+import { TouchPanel, PALETTE, tone } from './TouchPanel.js';
 
-const GREEN = '#2fc24f', BLUE = '#2f86ff', GREY = '#33465a', RED = '#c2412f';
+const { green: GREEN, blue: BLUE, slate: GREY, red: RED } = PALETTE;
 const PRESETS = ['#ffffff', '#1d1d1f', '#e53935', '#ff8f1f', '#ffd600', '#3ccf4e', '#2f86ff', '#8e44ff', '#ff5fb8', '#7a4a2a'];
 const ROWS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
 
@@ -59,7 +59,7 @@ export class CustomizeScreen extends TouchPanel {
   statusText() {
     const p = this.profile;
     if (!p) return '';
-    if (p.status === 'saving') return 'Saving…';
+    if (p.status === 'saving') return 'Saving...';
     if (p.status === 'saved') return 'Saved ✓';
     if (p.status === 'error') return 'Saved on this device only';
     return this.engine.cloud.enabled ? '' : 'Saved on this device';
@@ -97,7 +97,7 @@ export class CustomizeScreen extends TouchPanel {
         });
         if (r === 3) {
           const x = pad + off + row.length * (kw + gap);
-          els.push({ id: 'del', label: '⌫', color: RED, rect: [x, kTop + r * (kh + gap), kw * 1.5 + gap, kh] });
+          els.push({ id: 'del', label: '←', color: RED, rect: [x, kTop + r * (kh + gap), kw * 1.5 + gap, kh] });
         }
       });
       const y = kTop + 4 * (kh + gap);
@@ -111,70 +111,66 @@ export class CustomizeScreen extends TouchPanel {
 
   // ------------------------------------------------------------------ drawing
   drawContent(ctx, W, H) {
-    const { font } = TouchPanel;
+    const tab = this.elements.find((e) => e.id === 'tab:name');
     // status, top right
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(255,255,255,0.75)';
-    ctx.font = font(700, H * 0.05);
-    ctx.fillText(this._status || this.statusText(), W - W * 0.03, W * 0.03 + H * 0.065);
+    if (tab) {
+      const [tx, ty, tw, th] = tab.rect;
+      const left = tx + tw + 8;
+      this.text(this._status || this.statusText(), W - 10, ty + th / 2, { align: 'right', color: PALETTE.light, maxWidth: W - 10 - left });
+    }
 
     for (const e of this.elements) {
-      const [x, y, w, h] = e.rect;
+      const [x, y, w, h] = e.rect.map(Math.round);
       if (e.id.startsWith('tab:')) {
-        this.drawButton(e, { selected: this.tab === e.id.slice(4), color: this.tab === e.id.slice(4) ? BLUE : GREY, size: h * 0.45 });
+        const on = this.tab === e.id.slice(4);
+        this.drawButton(e, { selected: on, color: on ? BLUE : GREY });
       } else if (e.id === 'swatch') {
-        ctx.fillStyle = toHex(this.rgb);
-        roundRect(ctx, x, y, w, h, w * 0.08); ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 4; ctx.stroke();
+        const hex = toHex(this.rgb);
+        this.box(x, y, w, h, { fill: hex, notch: 3 });
         const lum = (this.rgb[0] * 0.3 + this.rgb[1] * 0.59 + this.rgb[2] * 0.11) / 255;
-        ctx.fillStyle = lum > 0.6 ? '#000000' : '#ffffff';
-        ctx.textAlign = 'center'; ctx.font = font(800, w * 0.14);
-        ctx.fillText(toHex(this.rgb).toUpperCase(), x + w / 2, y + h - w * 0.13);
+        this.text(hex.toUpperCase(), x + w / 2, y + h - 10, { align: 'center', color: lum > 0.6 ? PALETTE.ink : PALETTE.white, shadow: null, maxWidth: w - 8, size: 14 });
       } else if (e.drag) {
         this.drawSlider(e);
       } else if (e.id.startsWith('preset:')) {
-        const hot = this.hover === e.id || toHex(this.rgb) === e.color;
-        ctx.fillStyle = e.color;
-        roundRect(ctx, x, y, w, h, w * 0.2); ctx.fill();
-        ctx.strokeStyle = hot ? '#ffffff' : 'rgba(255,255,255,0.35)'; ctx.lineWidth = hot ? 7 : 3; ctx.stroke();
+        const on = toHex(this.rgb) === e.color;
+        this.box(x, y, w, h, { fill: e.color, edge: this.hover === e.id || on ? PALETTE.white : PALETTE.ink, pressed: on });
       } else if (e.id === 'namebox') {
-        ctx.fillStyle = 'rgba(0,0,0,0.45)';
-        roundRect(ctx, x, y, w, h, h * 0.25); ctx.fill();
-        ctx.strokeStyle = 'rgba(63,184,255,0.6)'; ctx.lineWidth = 3; ctx.stroke();
-        ctx.textAlign = 'center'; ctx.fillStyle = '#ffffff'; ctx.font = font(800, h * 0.55);
-        const caret = Math.floor(performance.now() / 500) % 2 ? '|' : ' ';
-        ctx.fillText((this.draft || '') + caret, x + w / 2, y + h / 2 + h * 0.03);
+        this.box(x, y, w, h, { fill: tone(this.background, -0.45), inset: true });
+        const tw = this.text(this.draft || '', x + w / 2, y + h / 2 + 1, { align: 'center', size: h * 0.55, maxWidth: w - 16 });
+        if (Math.floor(performance.now() / 500) % 2) {   // caret: a block after the text
+          ctx.fillStyle = this.accent;
+          const s = Math.max(1, Math.floor(Math.min(h * 0.55, 999) / 7));
+          ctx.fillRect(Math.round(x + w / 2 + tw / 2 + 2), Math.round(y + h / 2 + 1 - 3.5 * s), Math.max(2, s), 7 * s);
+        }
       } else {
-        this.drawButton(e, { disabled: e.disabled, selected: e.selected, size: e.id === 'save' || e.id === 'key: ' || e.id === 'shift' ? h * 0.4 : undefined });
+        this.drawButton(e, { disabled: e.disabled, selected: e.selected });
       }
     }
   }
 
   drawSlider(e) {
     const { ctx } = this;
-    const { font } = TouchPanel;
-    const [x, y, w, h] = e.rect;
-    const ch = e.channel, labelW = h * 0.9, valueW = h * 1.6;
-    const tx = x + labelW, tw = w - labelW - valueW, th = h * 0.42, ty = y + (h - th) / 2;
-    const names = ['R', 'G', 'B'], tints = ['#ff5a5a', '#4cff6a', '#5aa0ff'];
-    ctx.textAlign = 'center'; ctx.fillStyle = tints[ch]; ctx.font = font(900, h * 0.55);
-    ctx.fillText(names[ch], x + labelW / 2, y + h / 2);
-    // track: this channel from 0 to 255 with the others as they are
-    const lo = [...this.rgb], hi = [...this.rgb]; lo[ch] = 0; hi[ch] = 255;
-    const g = ctx.createLinearGradient(tx, 0, tx + tw, 0);
-    g.addColorStop(0, toHex(lo)); g.addColorStop(1, toHex(hi));
-    ctx.fillStyle = g;
-    roundRect(ctx, tx, ty, tw, th, th / 2); ctx.fill();
+    const [x, y, w, h] = e.rect.map(Math.round);
+    const ch = e.channel, labelW = Math.round(h * 0.9), valueW = Math.round(h * 1.5);
+    const tx = x + labelW, tw = w - labelW - valueW, th = Math.max(6, Math.round(h * 0.45)), ty = y + Math.round((h - th) / 2);
+    const names = ['R', 'G', 'B'], tints = [PALETTE.orange, PALETTE.green, PALETTE.sky];
+    this.text(names[ch], x + labelW / 2, y + h / 2, { align: 'center', color: tints[ch], size: h * 0.55 });
+    // track: this channel from 0 to 255 with the others as they are, in 16 blocks
     const hot = this.hover === e.id || this._dragging?.includes(e.id);
-    ctx.strokeStyle = hot ? '#ffffff' : 'rgba(255,255,255,0.45)'; ctx.lineWidth = hot ? 5 : 3; ctx.stroke();
-    // knob
-    const kx = tx + (this.rgb[ch] / 255) * tw;
-    ctx.beginPath(); ctx.arc(kx, y + h / 2, h * 0.36, 0, Math.PI * 2);
-    ctx.fillStyle = '#ffffff'; ctx.fill();
-    ctx.lineWidth = 4; ctx.strokeStyle = '#0b1520'; ctx.stroke();
-    ctx.textAlign = 'right'; ctx.fillStyle = '#ffffff'; ctx.font = font(800, h * 0.45);
-    ctx.fillText(String(Math.round(this.rgb[ch])), x + w, y + h / 2);
-    e.track = [tx, tw];
+    this.box(tx, ty, tw, th, { fill: PALETTE.ink, edge: hot ? PALETTE.white : PALETTE.ink, notch: 1, inset: true });
+    const steps = 16, inner = tw - 4;
+    for (let i = 0; i < steps; i++) {
+      const c = [...this.rgb]; c[ch] = (i / (steps - 1)) * 255;
+      ctx.fillStyle = toHex(c);
+      const bx = tx + 2 + Math.round((i * inner) / steps), bw = tx + 2 + Math.round(((i + 1) * inner) / steps) - bx;
+      ctx.fillRect(bx, ty + 2, bw, th - 4);
+    }
+    // knob: a little raised block
+    const kw = Math.max(6, Math.round(h * 0.35)), kh = h - 2;
+    const kx = Math.round(tx + 2 + (this.rgb[ch] / 255) * (inner - 1) - kw / 2);
+    this.box(kx, y + 1, kw, kh, { fill: PALETTE.white, edge: PALETTE.ink, notch: 1 });
+    this.text(String(Math.round(this.rgb[ch])), x + w, y + h / 2, { align: 'right', size: h * 0.45 });
+    e.track = [tx + 2, inner];
   }
 
   // ------------------------------------------------------------------ input

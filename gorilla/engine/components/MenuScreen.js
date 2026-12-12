@@ -6,7 +6,8 @@
 //
 // Pressing works like every touch panel: push with your hand in VR; on desktop look at a
 // button and click (left click = left hand, right click = right hand).
-import { TouchPanel } from './TouchPanel.js';
+import { TouchPanel, PALETTE } from './TouchPanel.js';
+import { PixelFont } from '../ui/PixelFont.js';
 
 const SCENE_EXT = ['.scene.json'];
 
@@ -17,17 +18,17 @@ export class MenuScreen extends TouchPanel {
     width: { type: 'number', default: 1.2, min: 0.2, max: 10, step: 0.01, tooltip: 'Panel width in metres' },
     height: { type: 'number', default: 0.8, min: 0.2, max: 10, step: 0.01, tooltip: 'Panel height in metres' },
     playLabel: { type: 'string', default: 'PLAY', header: 'Left Button' },
-    playColor: { type: 'color', default: '#2fc24f' },
+    playColor: { type: 'color', default: PALETTE.green },
     playScene: { type: 'asset', ext: SCENE_EXT, default: '', tooltip: 'Scene to open when this button is pressed (empty = only send the menu-button event)' },
     createLabel: { type: 'string', default: 'CREATE', header: 'Right Button' },
-    createColor: { type: 'color', default: '#2f86ff' },
+    createColor: { type: 'color', default: PALETTE.blue },
     createScene: { type: 'asset', ext: SCENE_EXT, default: '', tooltip: 'Scene to open when this button is pressed (empty = only send the menu-button event)' },
     ...TouchPanel.panelProps,
   };
 
   layout() {
     const W = this.canvas.width, H = this.canvas.height;
-    const pad = W * 0.045, gap = W * 0.05, bw = (W - pad * 2 - gap) / 2, bh = H - pad * 2;
+    const pad = Math.round(W * 0.06), gap = Math.round(W * 0.05), bw = Math.round((W - pad * 2 - gap) / 2), bh = H - pad * 2;
     this.elements = [
       { id: 'play', label: this.playLabel, color: this.playColor, rect: [pad, pad, bw, bh] },
       { id: 'create', label: this.createLabel, color: this.createColor, rect: [pad + bw + gap, pad, bw, bh] },
@@ -35,10 +36,9 @@ export class MenuScreen extends TouchPanel {
   }
 
   drawContent() {
-    for (const e of this.elements) {
-      const [, , w, h] = e.rect;
-      this.drawButton(e, { selected: this.loading === e.id, size: Math.min(h * 0.26, w * 0.17) });
-    }
+    // both labels the same size: the biggest that fits the longer one
+    const scale = Math.min(...this.elements.map((e) => PixelFont.fit(e.label, e.rect[2] - 20, e.rect[3] * 0.3)));
+    for (const e of this.elements) this.drawButton(e, { selected: this.loading === e.id, scale });
   }
 
   start() { super.start(); this.loading = false; }

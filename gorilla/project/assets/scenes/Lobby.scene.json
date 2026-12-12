@@ -480,8 +480,8 @@
             "height": 0.95,
             "serverUrl": "",
             "autoJoinPublic": true,
-            "accent": "#3fb8ff",
-            "background": "#0b1520",
+            "accent": "#ffcd75",
+            "background": "#1a1c2c",
             "clickSounds": true,
             "firstPersonNearby": true
           }
