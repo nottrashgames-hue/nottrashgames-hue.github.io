@@ -1,0 +1,186 @@
+// Shows the other players in your multiplayer lobby, and sends them where you are.
+//
+// Put this on any object in a scene that has a GorillaPlayer (the lobby scene has it on
+// "Network"). Joining lobbies is done by the Lobby Screen (or this.engine.network in a script).
+// Other players use the same model and arm settings as your own Avatar, in their own colour,
+// with their name above their head. Names and colours come from engine.profile (the
+// Customize Screen) and are sent again whenever they change.
+//
+// Each position update is 44 bytes: head position, look direction and both hand positions.
+import * as THREE from 'three';
+import { Component } from '/gorilla/engine/Component.js';
+
+const FLOATS = 11;
+const NAME_RE = /[^A-Za-z0-9 _.\-]/g;
+const cleanName = (n) => String(n ?? '').replace(NAME_RE, '').replace(/\s+/g, ' ').trim().slice(0, 16) || 'Player';
+const cleanColor = (c) => (/^#[0-9a-f]{6}$/i.test(String(c)) ? String(c).toLowerCase() : '#ffffff');
+
+export default class GorillaNetwork extends Component {
+  static category = 'Gorilla';
+  static allowMultiple = false;
+  static props = {
+    sendRate: { type: 'number', default: 15, min: 1, max: 60, step: 1, tooltip: 'Updates sent per second (lower = less data)' },
+    smoothing: { type: 'number', default: 0.1, min: 0, max: 0.5, step: 0.01, tooltip: 'Seconds other players are shown behind real time, so their movement looks smooth' },
+    showNames: { type: 'bool', default: true, tooltip: 'Show other players\' names above their heads' },
+    nameHeight: { type: 'number', default: 0.45, min: 0, max: 3, step: 0.01, tooltip: 'How far above the head the name floats (m)' },
+  };
+
+  start() {
+    const all = [...this.scene.entities()].flatMap((e) => e.components);
+    this.player = all.find((c) => c.typeName === 'GorillaPlayer') || null;
+    this.localAvatar = all.find((c) => c.typeName === 'GorillaAvatar' && !c.remoteSource) || null;
+    if (!this.player) console.warn('GorillaNetwork: no GorillaPlayer in this scene, so nothing is sent.');
+    this.net = this.engine.network;
+    this.remotes = new Map();
+    this.sendTimer = 0;
+    this.buffer = new Float32Array(FLOATS);
+    this.profiles = new Map();      // peer id -> { name, color } (may arrive before their avatar)
+    const profile = this.engine.profile;
+    this._profileTimer = 0;
+    this._profileDirty = false;
+    this.offs = [
+      this.net.on('peer-join', (id) => { this.spawn(id); this.sendProfile(id); }),
+      this.net.on('message', (id, m) => this.onMessage(id, m)),
+      profile.on('change', () => { this._profileDirty = true; }),
+      this.net.on('peer-leave', (id) => this.despawn(id)),
+      this.net.on('state', (id, data) => this.receive(id, data)),
+      this.net.on('lobby', (l) => { if (!l) for (const id of [...this.remotes.keys()]) this.despawn(id); }),
+    ];
+    for (const p of this.net.readyPeers) { this.spawn(p.id); this.sendProfile(p.id); }
+  }
+
+  onDetach() {
+    for (const off of this.offs || []) off();
+    for (const id of [...(this.remotes?.keys() || [])]) this.despawn(id);
+  }
+
+  // ------------------------------------------------------------------ names and colours
+  sendProfile(to = null) {
+    const p = this.engine.profile;
+    this.net.sendMessage({ t: 'profile', name: p.name, color: p.color }, to);
+  }
+
+  onMessage(id, m) {
+    if (m?.t !== 'profile') return;
+    const prof = { name: cleanName(m.name), color: cleanColor(m.color) };
+    this.profiles.set(id, prof);
+    const r = this.remotes.get(id);
+    if (r) this.applyProfile(r, prof);
+  }
+
+  applyProfile(r, prof) {
+    r.avatar.setTint(prof.color);
+    r.entity.name = `${prof.name} (${r.id})`;
+    if (r.tag) this.drawTag(r.tag, prof.name);
+  }
+
+  makeTag() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 512; canvas.height = 128;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false }));
+    sprite.scale.set(0.6, 0.15, 1);
+    sprite.renderOrder = 5;
+    sprite.userData.canvas = canvas;
+    return sprite;
+  }
+
+  drawTag(sprite, name) {
+    const canvas = sprite.userData.canvas, ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.font = '800 64px system-ui, "Segoe UI", sans-serif';
+    const w = Math.min(canvas.width - 8, ctx.measureText(name).width + 56);
+    ctx.fillStyle = 'rgba(10,16,24,0.6)';
+    ctx.beginPath(); ctx.roundRect((canvas.width - w) / 2, 14, w, 100, 50); ctx.fill();
+    ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(name, canvas.width / 2, 66, canvas.width - 40);
+    sprite.material.map.needsUpdate = true;
+  }
+
+  get playerCount() { return this.remotes ? this.remotes.size + 1 : 1; }
+
+  // ------------------------------------------------------------------ other players
+  spawn(id) {
+    if (this.remotes.has(id)) return;
+    const name = this.net.peers.get(id)?.name || 'Player';
+    const entity = this.scene.createEntity(`${name} (${id})`);
+    entity.object.visible = false;   // until their first update arrives
+    const local = this.localAvatar;
+    const mr = local?.getComponent('ModelRenderer');
+    entity.addComponent('ModelRenderer', { model: mr?.model || '', materials: mr?.materials || {}, castShadow: true, receiveShadow: true });
+    const props = {};
+    if (local) for (const k of Object.keys(local.constructor.props)) if (k !== 'player') props[k] = local[k];
+    const avatar = entity.addComponent('GorillaAvatar', props);
+    const src = {
+      head: new THREE.Vector3(), yaw: 0, pitch: 0, lastHand: [new THREE.Vector3(), new THREE.Vector3()],
+      firstPerson: false, uiFirstPerson: false, vr: false,
+      headPosition() { return this.head.clone(); },
+    };
+    avatar.remoteSource = src;
+    const tag = this.showNames ? this.makeTag() : null;
+    if (tag) { tag.visible = false; this.scene.three.add(tag); }
+    const r = { id, entity, avatar, src, tag, snaps: [] };
+    this.remotes.set(id, r);
+    this.applyProfile(r, this.profiles.get(id) || { name: cleanName(name), color: '#ffffff' });
+  }
+
+  despawn(id) {
+    const r = this.remotes.get(id);
+    if (!r) return;
+    this.remotes.delete(id);
+    this.profiles.delete(id);
+    if (r.tag) { r.tag.removeFromParent(); r.tag.material.map.dispose(); r.tag.material.dispose(); }
+    if (r.entity.scene) this.scene.destroy(r.entity);
+  }
+
+  receive(id, data) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength < FLOATS * 4) return;
+    // ignore stragglers from someone who already left (they would come back as a ghost)
+    if (!this.net.peers.get(id)?.ready) return;
+    if (!this.remotes.has(id)) this.spawn(id);
+    const f = new Float32Array(data, 0, FLOATS);
+    if (f.some((v) => !Number.isFinite(v))) return;
+    const r = this.remotes.get(id);
+    r.snaps.push({ t: performance.now(), f: Float32Array.from(f) });
+    if (r.snaps.length > 20) r.snaps.shift();
+  }
+
+  // ------------------------------------------------------------------ every frame
+  update(dt) {
+    // our name/colour changed: tell everyone (at most 5 times a second, e.g. while sliding a colour)
+    this._profileTimer -= dt;
+    if (this._profileDirty && this._profileTimer <= 0) { this._profileDirty = false; this._profileTimer = 0.2; this.sendProfile(); }
+    // send ours
+    const p = this.player;
+    if (p && p.lastHand && this.net.readyPeers.length) {
+      this.sendTimer += dt;
+      if (this.sendTimer >= 1 / this.sendRate) {
+        this.sendTimer %= 1 / this.sendRate;
+        const b = this.buffer, h = p.headPosition();
+        b[0] = h.x; b[1] = h.y; b[2] = h.z; b[3] = p.yaw; b[4] = p.pitch;
+        b[5] = p.lastHand[0].x; b[6] = p.lastHand[0].y; b[7] = p.lastHand[0].z;
+        b[8] = p.lastHand[1].x; b[9] = p.lastHand[1].y; b[10] = p.lastHand[1].z;
+        this.net.sendState(b.buffer.slice(0));
+      }
+    }
+    // show theirs, a little in the past, blending between the two updates around that moment
+    const renderTime = performance.now() - this.smoothing * 1000;
+    for (const r of this.remotes.values()) {
+      const s = r.snaps;
+      if (!s.length) continue;
+      while (s.length > 2 && s[1].t <= renderTime) s.shift();
+      let a = s[0], b = s[1] || s[0];
+      const k = b.t > a.t ? THREE.MathUtils.clamp((renderTime - a.t) / (b.t - a.t), 0, 1) : 1;
+      const lerp = (i) => a.f[i] + (b.f[i] - a.f[i]) * k;
+      const angle = (i) => a.f[i] + Math.atan2(Math.sin(b.f[i] - a.f[i]), Math.cos(b.f[i] - a.f[i])) * k;
+      r.src.head.set(lerp(0), lerp(1), lerp(2));
+      r.src.yaw = angle(3);
+      r.src.pitch = lerp(4);
+      r.src.lastHand[0].set(lerp(5), lerp(6), lerp(7));
+      r.src.lastHand[1].set(lerp(8), lerp(9), lerp(10));
+      r.entity.object.visible = true;
+      if (r.tag) { r.tag.visible = true; r.tag.position.copy(r.src.head).y += this.nameHeight; }
+    }
+  }
+}

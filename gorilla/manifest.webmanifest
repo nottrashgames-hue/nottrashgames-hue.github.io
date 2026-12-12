@@ -1,0 +1,28 @@
+{
+  "name": "Gorilla Game",
+  "short_name": "Gorilla Game",
+  "start_url": "/gorilla/?scene=assets%2Fscenes%2FMain.scene.json",
+  "scope": "/gorilla/",
+  "display": "standalone",
+  "background_color": "#0b1520",
+  "theme_color": "#0b1520",
+  "orientation": "landscape",
+  "icons": [
+    {
+      "src": "/gorilla/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/gorilla/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/gorilla/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

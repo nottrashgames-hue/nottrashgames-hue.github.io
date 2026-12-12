@@ -1,0 +1,545 @@
+// Gorilla locomotion: you move only by pushing the world with your hands.
+//
+// The core (hand sticking, sliding, velocity history, release/jump) is a port of
+// GorillaLocomotion by Another Axiom (MIT licence) from Unity to this engine.
+// Each hand is a small sphere. When it hits a surface it stays where it hit, and the
+// body moves by however far the real hand moved away from that point. Letting go
+// while the body is moving keeps that velocity, which is how you jump and swing.
+//
+// Input:
+//   VR (standalone player → Enter VR): your real head and controllers.
+//   Desktop: mouse look, WASD knuckle-run, Space push off, hold left/right mouse to
+//            drive that hand with the mouse, V first/third person.
+//
+// Put this on a root entity. Give it a child with a Camera component, and a child with
+// ModelRenderer + GorillaAvatar for the body.
+import * as THREE from 'three';
+import { Component } from '/gorilla/engine/Component.js';
+
+const UP = new THREE.Vector3(0, 1, 0);
+const D2R = Math.PI / 180;
+
+export default class GorillaPlayer extends Component {
+  static category = 'Gorilla';
+  static allowMultiple = false;
+  static props = {
+    maxArmLength: { type: 'number', default: 1.5, min: 0.2, max: 3, step: 0.01, header: 'Locomotion', tooltip: 'Hands are kept within this distance of the head' },
+    unStickDistance: { type: 'number', default: 1, min: 0.1, step: 0.05, tooltip: 'A stuck hand lets go when the real hand is this far from it' },
+    velocityLimit: { type: 'number', default: 0.4, min: 0, step: 0.05, tooltip: 'Below this speed, letting go adds no momentum' },
+    maxJumpSpeed: { type: 'number', default: 6.5, min: 0, step: 0.1 },
+    jumpMultiplier: { type: 'number', default: 1.1, min: 0, step: 0.05 },
+    minimumRaycastDistance: { type: 'number', default: 0.05, min: 0.005, step: 0.005, label: 'Hand Radius' },
+    defaultSlideFactor: { type: 'number', default: 0.03, min: 0, max: 1, step: 0.005, label: 'Slide Factor' },
+    defaultPrecision: { type: 'number', default: 0.995, min: 0.9, max: 0.9999, step: 0.0005, label: 'Precision' },
+    velocityHistorySize: { type: 'int', default: 3, min: 1, max: 20 },
+
+    headRadius: { type: 'number', default: 0.2, min: 0.05, step: 0.01, header: 'Body' },
+    bodyRadius: { type: 'number', default: 0.32, min: 0.05, step: 0.01 },
+    bodyOffset: { type: 'number', default: 0.6, min: 0, step: 0.01, tooltip: 'How far below the head the body sphere sits' },
+    groundFriction: { type: 'number', default: 5, min: 0, step: 0.5, tooltip: 'How quickly sliding on the body stops' },
+
+    mouseSensitivity: { type: 'number', default: 0.12, min: 0.01, max: 1, step: 0.01, header: 'Desktop Controls' },
+    stanceHeight: { type: 'number', default: 1.0, min: 0.3, max: 2, step: 0.01, tooltip: 'How high the knuckles hold the head off the ground' },
+    strideLength: { type: 'number', default: 0.8, min: 0.1, max: 2, step: 0.01 },
+    strideRate: { type: 'number', default: 1.6, min: 0.2, max: 6, step: 0.05, tooltip: 'Arm cycles per second' },
+    sprintMultiplier: { type: 'number', default: 1.5, min: 1, max: 4, step: 0.05 },
+    jumpPush: { type: 'number', default: 0.5, min: 0.05, max: 1.2, step: 0.01, tooltip: 'How far the hands shove down when you press Space' },
+    mouseHandSpeed: { type: 'number', default: 0.004, min: 0.0005, max: 0.03, step: 0.0005, tooltip: 'Metres per pixel when driving a hand with the mouse' },
+    thirdPerson: { type: 'bool', default: true },
+    cameraDistance: { type: 'number', default: 2.4, min: 0.5, max: 10, step: 0.1 },
+
+    snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
+    leftHandOffset: { type: 'vec3', default: [0, 0, -0.04] },
+    rightHandOffset: { type: 'vec3', default: [0, 0, -0.04] },
+
+    showDebug: { type: 'bool', default: false, header: 'Debug', tooltip: 'Red = where your hand wants to be, green = where it is held' },
+  };
+
+  // ------------------------------------------------------------------ setup
+  start() {
+    if (this.entity.parent) console.warn('GorillaPlayer works best on a root entity (no parent).');
+    const physics = this.scene.physics;
+    const self = this.entity;
+    this.filter = (c) => c.entity !== self && !c.entity.isDescendantOf(self);
+    this.physics = physics;
+
+    this.camComp = this.getComponentInChildren('Camera');
+    this.yaw = this.object.rotation.y;
+    this.object.rotation.set(0, 0, 0);
+    this.pitch = -8 * D2R;
+    this.firstPerson = !this.thirdPerson;
+    this.velocity = new THREE.Vector3();
+    this.grounded = false;
+
+    this.headOffset = new THREE.Vector3(0, this.stanceHeight, 0);
+    this.headQuat = new THREE.Quaternion();
+    this.lastHeadPosition = this.headPosition();
+    this.lastPosition = this.object.position.clone();
+    this.velocityHistory = Array.from({ length: this.velocityHistorySize }, () => new THREE.Vector3());
+    this.velocityIndex = 0;
+    this.denormalizedVelocityAverage = new THREE.Vector3();
+
+    // Desktop hand animation state (poses are in head-yaw space: x right, y up, z forward)
+    this.gaitPhase = 0;
+    this.pose = [this.idlePose(0), this.idlePose(1)];
+    this.step = [null, null];
+    this.manual = [null, null];
+    this.jumpT = -1;
+    this.releaseT = 0;
+
+    // Start the hands a little above where they want to be so they land on surfaces cleanly.
+    this.lastHand = [0, 1].map((i) => this.currentHandPosition(i).addScaledVector(UP, 0.15));
+    this.wasTouching = [false, false];
+    this.touching = [false, false];
+    this.handQuat = [new THREE.Quaternion(), new THREE.Quaternion()];
+    // Set by a Menu Screen: world points a desktop hand should reach for (to press a button),
+    // and whether the menu's laser pointer is using the mouse buttons.
+    this.uiReach = [null, null];
+    this.uiCapture = false;
+    this.uiFirstPerson = false;   // a menu wants the first-person view while you use it
+
+    this.setupXR();
+    if (this.showDebug) this.makeDebug();
+  }
+
+  onDetach() {
+    for (const g of this.grips || []) g.removeFromParent();
+    this.debug?.forEach((m) => m.removeFromParent());
+  }
+
+  setupXR() {
+    const xr = this.engine.renderer.xr;
+    this.grips = [0, 1].map((i) => {
+      const grip = xr.getControllerGrip(i);
+      grip.userData.handedness = null;
+      grip.addEventListener('connected', (e) => { grip.userData.handedness = e.data.handedness; grip.userData.source = e.data; });
+      grip.addEventListener('disconnected', () => { grip.userData.handedness = null; grip.userData.source = null; });
+      this.object.add(grip);
+      return grip;
+    });
+    this.snapReady = true;
+  }
+
+  get vr() { return this.engine.renderer.xr.isPresenting; }
+
+  // ------------------------------------------------------------------ positions
+  headPosition(target = new THREE.Vector3()) { return target.copy(this.object.position).add(this.headOffset); }
+
+  // Forward / right on the ground for the current look direction.
+  forward(t = new THREE.Vector3()) { return t.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw)); }
+  right(t = new THREE.Vector3()) { return t.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw)); }
+
+  // Where the player's real hand is (VR controller, or the desktop hand animation), kept within arm's reach.
+  currentHandPosition(i) {
+    const head = this.headPosition();
+    let p;
+    const grip = this.vr ? this.gripFor(i) : null;
+    if (grip) {
+      const offset = new THREE.Vector3().fromArray(i === 0 ? this.leftHandOffset : this.rightHandOffset);
+      grip.updateWorldMatrix(true, false);
+      const q = grip.getWorldQuaternion(new THREE.Quaternion());
+      p = grip.getWorldPosition(new THREE.Vector3()).add(offset.applyQuaternion(q));
+      this.handQuat[i]?.copy(q);
+    } else {
+      const pose = this.pose[i];
+      p = head.clone()
+        .addScaledVector(this.right(), pose.x)
+        .addScaledVector(UP, pose.y)
+        .addScaledVector(this.forward(), pose.z);
+    }
+    const toHand = p.clone().sub(head);
+    if (toHand.length() > this.maxArmLength) p = head.add(toHand.setLength(this.maxArmLength));
+    return p;
+  }
+
+  gripFor(i) {
+    const want = i === 0 ? 'left' : 'right';
+    return this.grips.find((g) => g.userData.handedness === want) || null;
+  }
+
+  // ------------------------------------------------------------------ frame
+  update(dt) {
+    if (dt <= 0) return;
+    const input = this.engine.input;
+
+    if (input.getKeyDown('KeyV')) this.firstPerson = !this.firstPerson;
+    if (this.vr) this.readVRHead(); else this.readDesktop(dt);
+
+    this.rigidbodyStep(dt);
+    this.locomotion(dt);
+    this.placeCamera();
+    if (this.showDebug) this.updateDebug();
+  }
+
+  // ---- VR head + snap turn
+  readVRHead() {
+    const cam = this.camComp?.camera;
+    if (!cam) return;
+    // The XR system writes the headset pose into the camera; keep its entity at the rig origin.
+    this.camComp.entity.object.position.set(0, 0, 0);
+    this.camComp.entity.object.quaternion.identity();
+    this.headOffset.copy(cam.position).applyQuaternion(this.object.quaternion);
+    cam.getWorldQuaternion(this.headQuat);
+    const e = new THREE.Euler().setFromQuaternion(this.headQuat, 'YXZ');
+    this.yaw = e.y;
+    this.pitch = e.x;
+    this.firstPerson = true;
+
+    // Snap turn with the right thumbstick
+    const gp = this.gripFor(1)?.userData.source?.gamepad;
+    const x = gp?.axes?.[2] ?? 0;
+    if (Math.abs(x) < 0.3) this.snapReady = true;
+    else if (this.snapReady && Math.abs(x) > 0.75 && this.snapTurnAngle > 0) {
+      this.snapReady = false;
+      this.turnAroundHead(-Math.sign(x) * this.snapTurnAngle * D2R, true);
+    }
+  }
+
+  // Rotate the whole rig around the head (keeps held hands in place relative to the turn).
+  turnAroundHead(angle, rotateRig) {
+    const head = this.headPosition();
+    const q = new THREE.Quaternion().setFromAxisAngle(UP, angle);
+    for (const h of this.lastHand) h.sub(head).applyQuaternion(q).add(head);
+    if (rotateRig) {
+      const before = this.object.position.clone();
+      this.object.position.sub(head).applyQuaternion(q).add(head);
+      this.object.quaternion.premultiply(q);
+      const moved = this.object.position.clone().sub(before);
+      this.lastPosition.add(moved);
+      this.lastHeadPosition.add(moved);
+      this.headOffset.applyQuaternion(q);
+    }
+  }
+
+  // ---- desktop controls → head rotation + hand poses
+  readDesktop(dt) {
+    const input = this.engine.input;
+    this.headOffset.set(0, this.stanceHeight, 0);
+    const reach = this.uiReach || [null, null];
+    const lmb = input.getMouseButton(0) && !this.uiCapture && !reach[0];
+    const rmb = input.getMouseButton(2) && !this.uiCapture && !reach[1];
+    const dx = input.mouseDelta.x, dy = input.mouseDelta.y;
+
+    // Mouse drives held hands; otherwise it looks around.
+    for (const [i, held] of [[0, lmb], [1, rmb]]) {
+      if (held && !this.manual[i]) this.manual[i] = new THREE.Vector3(this.pose[i].x, -this.stanceHeight - 0.03, this.pose[i].z);
+      if (!held) this.manual[i] = null;
+      if (this.manual[i]) {
+        const m = this.manual[i];
+        m.x += dx * this.mouseHandSpeed;
+        m.z -= dy * this.mouseHandSpeed;
+        m.y = -this.stanceHeight - 0.03 + (input.getKey('KeyQ') ? 0.4 : 0);
+        const flat = Math.hypot(m.x, m.z), maxFlat = Math.sqrt(Math.max(0, this.maxArmLength ** 2 - m.y * m.y)) * 0.98;
+        if (flat > maxFlat) { m.x *= maxFlat / flat; m.z *= maxFlat / flat; }
+      }
+    }
+    if (!lmb && !rmb) {
+      const yawDelta = -dx * this.mouseSensitivity * D2R;
+      if (yawDelta) { this.yaw += yawDelta; this.turnAroundHead(yawDelta, false); }
+      this.pitch = THREE.MathUtils.clamp(this.pitch - dy * this.mouseSensitivity * D2R, -85 * D2R, 85 * D2R);
+    }
+    // Arrow keys also look around (handy on a trackpad, or when the mouse isn't captured).
+    const turn = input.axis('ArrowRight', 'ArrowLeft') * 120 * D2R * dt;
+    if (turn) { this.yaw += turn; this.turnAroundHead(turn, false); }
+    this.pitch = THREE.MathUtils.clamp(this.pitch + input.axis('ArrowDown', 'ArrowUp') * 80 * D2R * dt, -85 * D2R, 85 * D2R);
+    this.headQuat.setFromEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
+
+    // Movement keys → gait
+    const mx = input.axis('KeyA', 'KeyD'), mz = input.axis('KeyS', 'KeyW');
+    const moving = mx !== 0 || mz !== 0;
+    const sprint = input.getKey('ShiftLeft') || input.getKey('ShiftRight');
+    const dir = new THREE.Vector2(mx, mz);
+    if (moving) dir.normalize();
+    if (moving) this.gaitPhase += dt * this.strideRate * (sprint ? this.sprintMultiplier : 1);
+
+    // Jump: shove both hands down fast, then lift them off the ground.
+    if (input.getKeyDown('Space') && this.jumpT < 0 && (this.wasTouching[0] || this.wasTouching[1])) {
+      this.jumpT = 0;
+      this.jumpBase = [this.pose[0].clone(), this.pose[1].clone()];
+    }
+    const JUMP_TIME = 0.13, RELEASE_TIME = 0.3;
+    if (this.jumpT >= 0) {
+      this.jumpT += dt;
+      const k = Math.min(1, this.jumpT / JUMP_TIME);
+      for (let i = 0; i < 2; i++) {
+        const b = this.jumpBase[i];
+        this.pose[i].set(b.x, -this.stanceHeight - this.jumpPush * k * k, b.z - 0.15 * k);
+        this.step[i] = null;
+      }
+      if (k >= 1) { this.jumpT = -1; this.releaseT = RELEASE_TIME; }
+      return;
+    }
+    if (this.releaseT > 0) {
+      this.releaseT -= dt;
+      for (let i = 0; i < 2; i++) { this.pose[i].y = -this.stanceHeight + 0.45; this.step[i] = null; }
+      return;
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const desired = reach[i] ? this.worldToPose(reach[i])
+        : this.manual[i] ? this.manual[i].clone()
+        : moving ? this.gaitPose(i, dir) : this.idlePose(i);
+      this.followPose(i, desired, dt);
+    }
+  }
+
+  // World point -> desktop hand pose (head-yaw space: x right, y up, z forward).
+  worldToPose(w) {
+    const d = w.clone().sub(this.headPosition());
+    return new THREE.Vector3(d.dot(this.right()), d.y, d.dot(this.forward()));
+  }
+
+  idlePose(i) {
+    const side = i === 0 ? -1 : 1;
+    return new THREE.Vector3(side * 0.34, -this.stanceHeight, 0.3);
+  }
+
+  // Knuckle-walk cycle: half the cycle the hand is planted and sweeps backwards (pushing the
+  // body forwards), the other half it swings forward through the air. Hands alternate.
+  gaitPose(i, dir) {
+    const side = i === 0 ? -1 : 1;
+    const p = ((this.gaitPhase + (i === 0 ? 0 : 0.5)) % 1 + 1) % 1;
+    const front = this.strideLength * 0.55, back = this.strideLength * 0.45;
+    let along, lift = 0;
+    if (p < 0.5) along = front - (front + back) * (p / 0.5);
+    else {
+      const u = (p - 0.5) / 0.5;
+      along = -back + (front + back) * u;
+      lift = Math.sin(Math.PI * u) * 0.28;
+    }
+    return new THREE.Vector3(side * 0.34 + dir.x * along, -this.stanceHeight + lift, 0.22 + dir.y * along);
+  }
+
+  // Follow a desired pose; big jumps become a short lifted step so planted hands don't drag the body.
+  followPose(i, desired, dt) {
+    const STEP_TIME = 0.18;
+    let s = this.step[i];
+    if (!s && this.pose[i].distanceTo(desired) > 0.12) s = this.step[i] = { from: this.pose[i].clone(), t: 0 };
+    if (s) {
+      s.t += dt / STEP_TIME;
+      const t = Math.min(1, s.t);
+      const e = t * t * (3 - 2 * t);
+      this.pose[i].copy(s.from).lerp(desired, e);
+      this.pose[i].y += Math.sin(Math.PI * t) * 0.22;
+      if (t >= 1) this.step[i] = null;
+    } else this.pose[i].copy(desired);
+  }
+
+  // ---- simple rigidbody for the head + body spheres (gravity, sliding, ground friction)
+  rigidbodyStep(dt) {
+    this.velocity.y += this.scene.settings.gravity * dt;
+    const disp = this.velocity.clone().multiplyScalar(dt);
+    const steps = Math.min(10, Math.max(1, Math.ceil(disp.length() / (Math.min(this.headRadius, this.bodyRadius) * 0.5))));
+    disp.divideScalar(steps);
+    this.grounded = false;
+    for (let s = 0; s < steps; s++) {
+      this.object.position.add(disp);
+      this.resolveBody();
+    }
+    if (this.grounded && this.groundFriction > 0) {
+      const k = Math.max(0, 1 - this.groundFriction * dt);
+      this.velocity.x *= k;
+      this.velocity.z *= k;
+    }
+  }
+
+  resolveBody() {
+    for (let iter = 0; iter < 3; iter++) {
+      let pushed = false;
+      for (const [center, r] of [[this.headPosition(), this.headRadius], [this.headPosition().addScaledVector(UP, -this.bodyOffset), this.bodyRadius]]) {
+        for (const hit of this.physics.overlapSphere(center, r, this.filter)) {
+          this.object.position.addScaledVector(hit.normal, hit.depth + 1e-4);
+          center.addScaledVector(hit.normal, hit.depth + 1e-4);
+          const vn = this.velocity.dot(hit.normal);
+          if (vn < 0) this.velocity.addScaledVector(hit.normal, -vn);
+          if (hit.normal.y > 0.6) this.grounded = true;
+          pushed = true;
+        }
+      }
+      if (!pushed) break;
+    }
+  }
+
+  // ---- the hand locomotion (port of Player.Update from GorillaLocomotion)
+  locomotion(dt) {
+    const colliding = [false, false];
+    const firstIteration = [new THREE.Vector3(), new THREE.Vector3()];
+    const gravityNudge = new THREE.Vector3(0, -2 * 9.8 * dt * dt, 0);
+    // A hand pressing a Menu Screen button passes through walls (and for a moment after),
+    // so pushing a button never shoves the gorilla around.
+    this.uiGhostT ??= [0, 0];
+    const ghost = [0, 1].map((i) => (this.uiGhostT[i] = this.uiReach?.[i] ? 0.4 : Math.max(0, this.uiGhostT[i] - dt)) > 0);
+
+    for (let i = 0; i < 2; i++) {
+      if (ghost[i]) continue;
+      const current = this.currentHandPosition(i);
+      const travel = current.clone().sub(this.lastHand[i]).add(gravityNudge);
+      const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
+      if (final) {
+        if (this.wasTouching[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
+        else firstIteration[i].copy(final).sub(current);
+        this.velocity.set(0, 0, 0);
+        colliding[i] = true;
+      }
+    }
+
+    const both = (colliding[0] || this.wasTouching[0]) && (colliding[1] || this.wasTouching[1]);
+    const movement = firstIteration[0].clone().add(firstIteration[1]);
+    if (both) movement.multiplyScalar(0.5);
+
+    // Don't let the hands push the head through anything.
+    const head = this.headPosition();
+    const headTravel = head.clone().add(movement).sub(this.lastHeadPosition);
+    const headFinal = this.iterativeCollisionSphereCast(this.lastHeadPosition, this.headRadius, headTravel, this.defaultPrecision, false);
+    if (headFinal) {
+      movement.copy(headFinal).sub(this.lastHeadPosition);
+      const check = head.clone().sub(this.lastHeadPosition).add(movement);
+      if (this.physics.raycast(this.lastHeadPosition, check, check.length() + this.headRadius * this.defaultPrecision * 0.999, this.filter)) {
+        movement.copy(this.lastHeadPosition).sub(head);
+      }
+    }
+    if (movement.lengthSq() > 0) this.object.position.add(movement);
+    this.lastHeadPosition = this.headPosition();
+
+    // Final hand positions
+    for (let i = 0; i < 2; i++) {
+      const current = this.currentHandPosition(i);
+      if (ghost[i]) { this.lastHand[i].copy(current); continue; }
+      const travel = current.clone().sub(this.lastHand[i]);
+      const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, !both);
+      if (final) { this.lastHand[i].copy(final); colliding[i] = true; }
+      else this.lastHand[i].copy(current);
+    }
+
+    this.storeVelocities(dt);
+
+    // Letting go while moving throws the body (this is the jump).
+    if (colliding[0] || colliding[1]) {
+      const avg = this.denormalizedVelocityAverage;
+      const speed = avg.length();
+      if (speed > this.velocityLimit) {
+        if (speed * this.jumpMultiplier > this.maxJumpSpeed) this.velocity.copy(avg).setLength(this.maxJumpSpeed);
+        else this.velocity.copy(avg).multiplyScalar(this.jumpMultiplier);
+      }
+    }
+
+    // Unstick a hand that got left far behind (unless something is between it and the head).
+    for (let i = 0; i < 2; i++) {
+      const current = this.currentHandPosition(i);
+      if (colliding[i] && current.distanceTo(this.lastHand[i]) > this.unStickDistance) {
+        const h = this.headPosition();
+        const toHand = current.clone().sub(h);
+        const blocked = this.physics.sphereCast(h, toHand, this.minimumRaycastDistance * this.defaultPrecision, toHand.length() - this.minimumRaycastDistance, this.filter);
+        if (!blocked) { this.lastHand[i].copy(current); colliding[i] = false; }
+      }
+    }
+
+    this.wasTouching = colliding;
+    this.touching = colliding;
+  }
+
+  storeVelocities(dt) {
+    const n = this.velocityHistory.length;
+    this.velocityIndex = (this.velocityIndex + 1) % n;
+    const oldest = this.velocityHistory[this.velocityIndex];
+    const current = this.object.position.clone().sub(this.lastPosition).divideScalar(dt);
+    this.denormalizedVelocityAverage.add(current.clone().sub(oldest).divideScalar(n));
+    oldest.copy(current);
+    this.lastPosition.copy(this.object.position);
+  }
+
+  iterativeCollisionSphereCast(start, sphereRadius, movement, precision, singleHand) {
+    const first = this.collisionsSphereCast(start, sphereRadius * precision, movement, precision);
+    if (first) {
+      // Slide a little along the surface, so two-handed grabs and braced pushes aren't 100% sticky.
+      const firstPosition = first.final;
+      const slip = !singleHand ? this.defaultSlideFactor : 0.001;
+      const target = start.clone().add(movement);
+      const slide = projectOnPlane(target.clone().sub(firstPosition), first.hit.normal).multiplyScalar(slip);
+      const a = this.collisionsSphereCast(firstPosition, sphereRadius, slide, precision * precision);
+      if (a) return a.final;
+      const slid = slide.clone().add(firstPosition);
+      const b = this.collisionsSphereCast(slid, sphereRadius, target.clone().sub(slid), precision * precision * precision);
+      if (b) return b.final;
+      return firstPosition;
+    }
+    // Sanity check with a smaller sphere, in case we started already touching a surface.
+    const len = movement.length();
+    if (len > 1e-9) {
+      const m = movement.clone().setLength(len + sphereRadius * precision * 0.34);
+      if (this.collisionsSphereCast(start, sphereRadius * precision * 0.66, m, precision * 0.66)) return start.clone();
+    }
+    return null;
+  }
+
+  collisionsSphereCast(start, sphereRadius, movement, precision) {
+    const ph = this.physics, f = this.filter;
+    const len = movement.length();
+    let hit = ph.sphereCast(start, movement, sphereRadius * precision, len + sphereRadius * (1 - precision), f);
+    if (hit) {
+      let final = hit.point.clone().addScaledVector(hit.normal, sphereRadius);
+      const toFinal = final.clone().sub(start);
+      const tl = toFinal.length();
+      const inner = ph.sphereCast(start, toFinal, sphereRadius * precision * precision, tl + sphereRadius * (1 - precision * precision), f);
+      if (inner) {
+        final = start.clone().add(toFinal.normalize().multiplyScalar(Math.max(0, hit.distance - sphereRadius * (1 - precision * precision))));
+        hit = inner;
+      } else {
+        const ray = ph.raycast(start, toFinal, tl + sphereRadius * precision * precision * 0.999, f);
+        if (ray) return { hit: ray, final: start.clone() };
+      }
+      return { hit, final };
+    }
+    const ray = ph.raycast(start, movement, len + sphereRadius * precision * 0.999, f);
+    if (ray) return { hit: ray, final: start.clone() };
+    return null;
+  }
+
+  // ------------------------------------------------------------------ camera
+  placeCamera() {
+    if (!this.camComp || this.vr) return;
+    const camEntity = this.camComp.entity;
+    this.camComp.camera.position.set(0, 0, 0);
+    this.camComp.camera.quaternion.identity();
+    const head = this.headPosition();
+    if (this.firstPerson || this.uiFirstPerson) {
+      camEntity.setWorldPose(head, this.headQuat);
+      return;
+    }
+    const look = new THREE.Vector3(0, 0, -1).applyQuaternion(this.headQuat);
+    const pivot = head.clone().addScaledVector(UP, 0.25);
+    const back = look.clone().negate();
+    const hit = this.physics.sphereCast(pivot, back, 0.15, this.cameraDistance, this.filter);
+    const dist = hit ? Math.max(0.3, hit.distance - 0.05) : this.cameraDistance;
+    camEntity.setWorldPose(pivot.clone().addScaledVector(back, dist), this.headQuat);
+  }
+
+  // ------------------------------------------------------------------ debug spheres
+  makeDebug() {
+    const g = new THREE.SphereGeometry(1, 12, 8);
+    const mk = (color) => {
+      const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, wireframe: true, depthTest: false }));
+      m.renderOrder = 999;
+      this.scene.three.add(m);
+      return m;
+    };
+    this.debug = [mk(0xff4040), mk(0xff4040), mk(0x40ff60), mk(0x40ff60), mk(0xffffff), mk(0xffffff)];
+  }
+  updateDebug() {
+    if (!this.debug) this.makeDebug();
+    for (let i = 0; i < 2; i++) {
+      this.debug[i].position.copy(this.currentHandPosition(i));
+      this.debug[i].scale.setScalar(this.minimumRaycastDistance);
+      this.debug[i + 2].position.copy(this.lastHand[i]);
+      this.debug[i + 2].scale.setScalar(this.minimumRaycastDistance * 1.2);
+    }
+    this.debug[4].position.copy(this.headPosition()); this.debug[4].scale.setScalar(this.headRadius);
+    this.debug[5].position.copy(this.headPosition()).addScaledVector(UP, -this.bodyOffset); this.debug[5].scale.setScalar(this.bodyRadius);
+  }
+
+  // ------------------------------------------------------------------ for other scripts (GorillaAvatar)
+  get handPositions() { return this.lastHand; }
+  get headWorldPosition() { return this.headPosition(); }
+}
+
+function projectOnPlane(v, n) { return v.sub(n.clone().multiplyScalar(v.dot(n))); }

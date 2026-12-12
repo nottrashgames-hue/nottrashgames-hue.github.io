@@ -1,0 +1,157 @@
+// Lobby Screen: join multiplayer lobbies from inside the game.
+//
+//   left:  type a number code on the keypad and press JOIN (a new code makes a private lobby
+//          your friends can join with the same code)
+//   right: public lobbies you can tap to join, and QUICK JOIN
+//
+// With "Auto Join Public" on, you are put into a public lobby as soon as the scene starts.
+// Server URL: empty = Supabase Realtime when the project has assets/cloud.json (players
+// anywhere, also on Quest), otherwise this app's own server. 'local' = always this app's own
+// server (only windows on this computer). Or the wss:// address of your multiplayer-server/.
+import { TouchPanel } from './TouchPanel.js';
+
+const GREEN = '#2fc24f', BLUE = '#2f86ff', GREY = '#33465a', RED = '#c2412f';
+
+export class LobbyScreen extends TouchPanel {
+  static category = 'UI';
+  static allowMultiple = false;
+  static props = {
+    width: { type: 'number', default: 1.5, min: 0.3, max: 10, step: 0.01, tooltip: 'Panel width in metres' },
+    height: { type: 'number', default: 0.95, min: 0.2, max: 10, step: 0.01, tooltip: 'Panel height in metres' },
+    serverUrl: { type: 'string', default: '', label: 'Server URL', tooltip: "Empty = Supabase (assets/cloud.json) if set up, else this computer only. 'local' = this computer only. Or your own wss:// matchmaking server" },
+    autoJoinPublic: { type: 'bool', default: true, label: 'Auto Join Public', tooltip: 'Join a public lobby as soon as the scene starts' },
+    ...TouchPanel.panelProps,
+  };
+
+  onAttach() {
+    this.code = '';
+    super.onAttach();
+  }
+
+  get net() { return this.engine?._network || null; }
+
+  start() {
+    super.start();
+    const net = this.engine.network;
+    this._off = ['status', 'lobby', 'lobbies', 'error', 'peer-join', 'peer-leave'].map((ev) => net.on(ev, () => { this.layout(); this.draw(); }));
+    net.connect(this.serverUrl);
+    if (this.autoJoinPublic && !net.lobby && !net._wantLobby) net.joinPublic();
+    this._listTimer = 0;
+    net.requestList();
+  }
+
+  onDetach() {
+    for (const off of this._off || []) off();
+    super.onDetach();
+  }
+
+  update(dt) {
+    super.update(dt);
+    const net = this.net;
+    if (!net) return;
+    // keep the public lobby list fresh, and retry if the server can't be reached
+    this._listTimer += dt;
+    if (this._listTimer > 3) {
+      this._listTimer = 0;
+      if (net.connected) net.requestList();
+      else if (net.status === 'offline') net.connect(this.serverUrl);
+    }
+  }
+
+  // ------------------------------------------------------------------ layout
+  layout() {
+    const W = this.canvas.width, H = this.canvas.height;
+    const pad = W * 0.03, top = H * 0.15;
+    const els = [];
+    // left: code display + keypad (3 x 4)
+    const leftW = W * 0.5 - pad * 1.5;
+    const dispH = H * 0.13;
+    els.push({ id: 'display', button: false, rect: [pad, top, leftW, dispH] });
+    const kTop = top + dispH + pad * 0.6, gap = pad * 0.45;
+    const kw = (leftW - gap * 2) / 3, kh = (H - pad - kTop - gap * 3) / 4;
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'DEL', '0', 'JOIN'];
+    keys.forEach((k, i) => {
+      const c = i % 3, r = Math.floor(i / 3);
+      const color = k === 'JOIN' ? GREEN : k === 'DEL' ? RED : GREY;
+      els.push({ id: 'key:' + k, label: k === 'DEL' ? '⌫' : k, color, rect: [pad + c * (kw + gap), kTop + r * (kh + gap), kw, kh],
+        disabled: (k === 'JOIN' && !this.code) || (k === 'DEL' && !this.code) });
+    });
+    // right: public lobbies + quick join
+    const rx = W * 0.5 + pad * 0.5, rw = W - rx - pad;
+    els.push({ id: 'listTitle', button: false, rect: [rx, top, rw, dispH] });
+    const qh = H * 0.17;
+    const listTop = top + dispH + pad * 0.6, listBottom = H - pad - qh - pad * 0.6;
+    const rows = 4, rowGap = pad * 0.45, rh = (listBottom - listTop - rowGap * (rows - 1)) / rows;
+    const list = this.net?.lobbies || [];
+    for (let i = 0; i < rows; i++) {
+      const l = list[i];
+      const here = l && this.net?.lobby?.code === l.code;
+      els.push({ id: l ? 'lobby:' + l.code : 'empty:' + i, lobby: l, here, label: l ? `${l.code}    ${l.count}/${l.max}` : '',
+        color: BLUE, rect: [rx, listTop + i * (rh + rowGap), rw, rh], button: !!l, disabled: !l || here });
+    }
+    els.push({ id: 'quick', label: 'QUICK JOIN', color: GREEN, rect: [rx, H - pad - qh, rw, qh] });
+    this.elements = els;
+  }
+
+  // ------------------------------------------------------------------ drawing
+  drawContent(ctx, W, H) {
+    const { css, srgb, font } = TouchPanel;
+    const A = srgb(this.accent);
+    const net = this.net;
+    // status line
+    let status;
+    if (!net || net.status === 'offline') status = net?.lastError || 'Not connected';
+    else if (net.status === 'connecting') status = 'Connecting…';
+    else if (!net.lobby) status = net._wantLobby ? 'Joining…' : 'Online: pick a lobby';
+    else status = `${net.lobby.public ? 'Public' : 'Private'} lobby ${net.lobby.code}  ·  ${net.lobby.count}/${net.lobby.max} players`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = net?.lobby ? '#ffffff' : css(A);
+    ctx.font = font(800, H * 0.065);
+    ctx.fillText(status, W / 2, H * 0.075);
+
+    for (const e of this.elements) {
+      const [x, y, w, h] = e.rect;
+      if (e.id === 'display') {
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.beginPath(); ctx.roundRect(x, y, w, h, h * 0.25); ctx.fill();
+        ctx.strokeStyle = css(A, 0.6); ctx.lineWidth = 3; ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = this.code ? '#ffffff' : 'rgba(255,255,255,0.35)';
+        ctx.font = font(800, h * 0.55);
+        ctx.fillText(this.code || 'ENTER CODE', x + w / 2, y + h / 2 + h * 0.03);
+      } else if (e.id === 'listTitle') {
+        ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,255,255,0.8)';
+        ctx.font = font(800, h * 0.42);
+        ctx.fillText('PUBLIC LOBBIES', x + w / 2, y + h / 2);
+      } else if (e.id.startsWith('empty:')) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 2; ctx.setLineDash([8, 8]);
+        ctx.beginPath(); ctx.roundRect(x, y, w, h, h * 0.18); ctx.stroke(); ctx.setLineDash([]);
+        if (e.id === 'empty:0') {
+          ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.font = font(600, h * 0.32);
+          ctx.fillText(net?.connected ? 'No other lobbies yet' : '', x + w / 2, y + h / 2);
+        }
+      } else if (e.lobby) {
+        this.drawButton(e, { label: e.here ? `${e.label}   (YOU)` : e.label, size: h * 0.42, disabled: false, selected: e.here });
+      } else {
+        this.drawButton(e, { disabled: e.disabled, size: e.id === 'quick' ? h * 0.42 : undefined });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ buttons
+  onPress(e) {
+    const net = this.engine.network;
+    if (e.id.startsWith('key:')) {
+      const k = e.id.slice(4);
+      if (k === 'DEL') this.code = this.code.slice(0, -1);
+      else if (k === 'JOIN') { if (this.code) net.joinCode(this.code); }
+      else if (this.code.length < 6) this.code += k;
+    } else if (e.id === 'quick') {
+      net.joinPublic();
+    } else if (e.lobby) {
+      net.joinCode(e.lobby.code);
+    }
+    if (net.status === 'offline') net.connect(this.serverUrl);
+    this.layout();
+  }
+}

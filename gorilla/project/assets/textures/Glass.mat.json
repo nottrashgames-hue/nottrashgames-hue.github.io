@@ -1,0 +1,24 @@
+{
+  "type": "Material",
+  "renderMode": "transparent",
+  "color": "#009dff",
+  "opacity": 0.13,
+  "map": "",
+  "alphaCutoff": 0.5,
+  "metallic": 0,
+  "smoothness": 0,
+  "normalMap": "",
+  "normalScale": 1,
+  "emission": "#000000",
+  "emissionIntensity": 1,
+  "emissionMap": "",
+  "tiling": [
+    1,
+    1
+  ],
+  "offset": [
+    0,
+    0
+  ],
+  "doubleSided": false
+}

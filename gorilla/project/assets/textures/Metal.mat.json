@@ -1,0 +1,24 @@
+{
+  "type": "Material",
+  "renderMode": "opaque",
+  "color": "#ffffff",
+  "opacity": 1,
+  "map": "assets/textures/images (3).jpg",
+  "alphaCutoff": 0.5,
+  "metallic": 0.42,
+  "smoothness": 0.2,
+  "normalMap": "",
+  "normalScale": 1,
+  "emission": "#000000",
+  "emissionIntensity": 1,
+  "emissionMap": "",
+  "tiling": [
+    1,
+    1
+  ],
+  "offset": [
+    0,
+    0
+  ],
+  "doubleSided": false
+}

@@ -1,0 +1,505 @@
+{
+  "version": 1,
+  "settings": {
+    "sky": {
+      "type": "panorama",
+      "color": "#9ccbee",
+      "topColor": "#3f7fd2",
+      "horizonColor": "#cfe5f4",
+      "bottomColor": "#5b6150",
+      "sunSize": 1.5,
+      "matchFog": true,
+      "texture": "assets/textures/NightSkyHDRI008_2K_TONEMAPPED.jpg",
+      "rotation": 0,
+      "exposure": 0.15,
+      "environment": false,
+      "environmentIntensity": 1
+    },
+    "fog": false,
+    "fogColor": "#9ccbee",
+    "fogNear": 25,
+    "fogFar": 90,
+    "gravity": -9.81,
+    "lighting": {
+      "mode": "baked",
+      "texelsPerUnit": 24,
+      "maxSize": 1024,
+      "samples": 128,
+      "bounces": 4,
+      "ambientOcclusion": true,
+      "aoDistance": 10,
+      "aoStrength": 1,
+      "aoDirect": 1,
+      "indirectIntensity": 1,
+      "denoise": true,
+      "dynamicShadows": true,
+      "dynamicShadowStrength": 0.6,
+      "data": "assets/scenes/Main_Lighting/Lighting.json"
+    }
+  },
+  "entities": [
+    {
+      "id": "player",
+      "name": "Gorilla Player",
+      "parent": null,
+      "active": true,
+      "position": [
+        -5.95663,
+        1.84005,
+        7.15181
+      ],
+      "rotation": [
+        -180,
+        7.93913,
+        -180
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "GorillaPlayer",
+          "enabled": true,
+          "props": {
+            "maxArmLength": 1.5,
+            "unStickDistance": 1,
+            "velocityLimit": 0.4,
+            "maxJumpSpeed": 6.5,
+            "jumpMultiplier": 1.1,
+            "minimumRaycastDistance": 0.05,
+            "defaultSlideFactor": 0.03,
+            "defaultPrecision": 0.995,
+            "velocityHistorySize": 3,
+            "headRadius": 0.2,
+            "bodyRadius": 0.32,
+            "bodyOffset": 0.6,
+            "groundFriction": 5,
+            "mouseSensitivity": 0.12,
+            "stanceHeight": 1,
+            "strideLength": 0.8,
+            "strideRate": 1.6,
+            "sprintMultiplier": 1.5,
+            "jumpPush": 0.5,
+            "mouseHandSpeed": 0.004,
+            "thirdPerson": true,
+            "cameraDistance": 2.4,
+            "snapTurnAngle": 45,
+            "leftHandOffset": [
+              0,
+              0,
+              -0.04
+            ],
+            "rightHandOffset": [
+              0,
+              0,
+              -0.04
+            ],
+            "showDebug": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "player-camera",
+      "name": "Camera",
+      "parent": "player",
+      "active": true,
+      "position": [
+        0,
+        1.25,
+        2.4
+      ],
+      "rotation": [
+        -8,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "Camera",
+          "enabled": true,
+          "props": {
+            "fov": 75,
+            "near": 0.03,
+            "far": 1000,
+            "main": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "player-avatar",
+      "name": "Avatar",
+      "parent": "player",
+      "active": true,
+      "position": [
+        0,
+        0.275,
+        0.14
+      ],
+      "rotation": [
+        0,
+        180,
+        0
+      ],
+      "scale": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "components": [
+        {
+          "type": "ModelRenderer",
+          "enabled": true,
+          "props": {
+            "model": "assets/models/Cool Dude - finished.glb",
+            "materials": {
+              "Hands": "assets/textures/Skin Tone.mat.json"
+            },
+            "opacity": 1,
+            "castShadow": true,
+            "receiveShadow": true,
+            "lightmapScale": 1
+          }
+        },
+        {
+          "type": "GorillaAvatar",
+          "enabled": true,
+          "props": {
+            "player": "",
+            "modelScale": 0.5,
+            "eyeOffset": [
+              0,
+              1.45,
+              0.28
+            ],
+            "bodyTurnSpeed": 540,
+            "headPitchLimit": 60,
+            "hideHeadInFirstPerson": true,
+            "headBone": "Head",
+            "leftUpperArm": "UpperArm.L",
+            "leftForearm": "LowerArm.L",
+            "leftHand": "Hand.L",
+            "rightUpperArm": "UpperArm.R",
+            "rightForearm": "LowerArm.R",
+            "rightHand": "Hand.R",
+            "leftElbowHint": [
+              0.6,
+              -0.5,
+              -1
+            ],
+            "rightElbowHint": [
+              -0.6,
+              -0.5,
+              -1
+            ],
+            "handLift": 0.03
+          }
+        }
+      ]
+    },
+    {
+      "id": "mxgmfdco2jkqk",
+      "name": "SpaceShip - Normals",
+      "parent": null,
+      "active": true,
+      "static": true,
+      "position": [
+        -5.324,
+        1.87722,
+        6.10851
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        4.72094,
+        4.72094,
+        4.72094
+      ],
+      "components": [
+        {
+          "type": "ModelRenderer",
+          "enabled": true,
+          "props": {
+            "model": "assets/models/SpaceShip - Normals.glb",
+            "materials": {
+              "Glass": "assets/textures/Glass.mat.json",
+              "Metal": "assets/textures/Metal.mat.json"
+            },
+            "opacity": 1,
+            "castShadow": true,
+            "receiveShadow": true,
+            "lightmapScale": 1
+          }
+        },
+        {
+          "type": "MeshCollider",
+          "enabled": true,
+          "props": {
+            "model": "",
+            "ignoreMaterials": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "mxgpjoo304lkm",
+      "name": "Point Light",
+      "parent": null,
+      "active": true,
+      "position": [
+        -5.28498,
+        4.83981,
+        11.74109
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "Light",
+          "enabled": true,
+          "props": {
+            "type": "point",
+            "color": "#ffffff",
+            "intensity": 8,
+            "groundColor": "#6b5a48",
+            "range": 10,
+            "spotAngle": 30,
+            "castShadow": true,
+            "shadowArea": 25,
+            "bakedShadowAngle": 2,
+            "bakedShadowRadius": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "id": "mxgpkp551mimi",
+      "name": "Point Light (1)",
+      "parent": null,
+      "active": true,
+      "position": [
+        -5.28498,
+        4.83981,
+        5.89458
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "Light",
+          "enabled": true,
+          "props": {
+            "type": "point",
+            "color": "#ffffff",
+            "intensity": 8,
+            "groundColor": "#6b5a48",
+            "range": 10,
+            "spotAngle": 30,
+            "castShadow": true,
+            "shadowArea": 25,
+            "bakedShadowAngle": 2,
+            "bakedShadowRadius": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "id": "mxhhrqur0lg7j",
+      "name": "Jupiter",
+      "parent": null,
+      "active": true,
+      "position": [
+        365.9905,
+        2,
+        282.3813
+      ],
+      "rotation": [
+        90.06685,
+        -0.8117,
+        120.34683
+      ],
+      "scale": [
+        258.71464,
+        25.87146,
+        258.71464
+      ],
+      "components": [
+        {
+          "type": "MeshRenderer",
+          "enabled": true,
+          "props": {
+            "shape": "plane",
+            "material": "assets/textures/New Material.mat.json",
+            "color": "#d8d8d8",
+            "opacity": 1,
+            "texture": "",
+            "tiling": 1,
+            "roughness": 0.8,
+            "metalness": 0,
+            "castShadow": true,
+            "receiveShadow": true,
+            "lightmapScale": 1
+          }
+        },
+        {
+          "type": "BoxCollider",
+          "enabled": true,
+          "props": {
+            "center": [
+              0,
+              -0.05,
+              0
+            ],
+            "size": [
+              1,
+              0.1,
+              1
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "mxhhva9y1yv6k",
+      "name": "Ambient Light",
+      "parent": "mxhhrqur0lg7j",
+      "active": true,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        -129.24057,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "Light",
+          "enabled": true,
+          "props": {
+            "type": "ambient",
+            "color": "#ffffff",
+            "intensity": 0.7,
+            "groundColor": "#6b5a48",
+            "range": 10,
+            "spotAngle": 30,
+            "castShadow": true,
+            "shadowArea": 25,
+            "bakedShadowAngle": 2,
+            "bakedShadowRadius": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "id": "mxhisjru0mw1z",
+      "name": "Menu Screen",
+      "parent": null,
+      "active": true,
+      "position": [
+        -5.324,
+        2.59895,
+        12.15193
+      ],
+      "rotation": [
+        -120.77129,
+        0,
+        -180
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "MenuScreen",
+          "enabled": true,
+          "props": {
+            "width": 1.133,
+            "height": 0.804,
+            "playLabel": "PLAY",
+            "playColor": "#2fc24f",
+            "playScene": "assets/scenes/Lobby.scene.json",
+            "createLabel": "CREATE",
+            "createColor": "#2f86ff",
+            "createScene": "",
+            "accent": "#3fb8ff",
+            "background": "#0b1520",
+            "clickSounds": true,
+            "firstPersonNearby": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "customize-screen",
+      "name": "Customize Screen",
+      "parent": null,
+      "active": true,
+      "position": [
+        -8.405,
+        2.45,
+        7.15
+      ],
+      "rotation": [
+        0,
+        90,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": [
+        {
+          "type": "CustomizeScreen",
+          "enabled": true,
+          "props": {
+            "width": 1.1,
+            "height": 0.8,
+            "accent": "#3fb8ff",
+            "background": "#0b1520",
+            "clickSounds": true,
+            "firstPersonNearby": true
+          }
+        }
+      ]
+    }
+  ]
+}
