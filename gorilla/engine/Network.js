@@ -147,7 +147,8 @@ export class Network {
   }
 
   setName(name) { this.name = String(name || 'Player').slice(0, 16); this._send({ t: 'name', name: this.name }); }
-  joinPublic() { this._wantLobby = { mode: 'public' }; if (this.connected) this._send({ t: 'join', mode: 'public' }); }
+  // map: join the public lobbies of that map only (every map has its own servers). Empty = the hub.
+  joinPublic(map = '') { this._wantLobby = { mode: 'public', map: String(map || '') }; if (this.connected) this._send({ t: 'join', ...this._wantLobby }); }
   joinCode(code) {
     code = String(code).replace(/\D/g, '').slice(0, 6);
     if (!code) return;
@@ -155,7 +156,9 @@ export class Network {
     if (this.connected) this._send({ t: 'join', code });
   }
   leave() { this._wantLobby = null; this._send({ t: 'leave' }); this._dropAllPeers(); if (this.lobby) { this.lobby = null; this.emit('lobby', null); } }
-  requestList() { this._send({ t: 'list' }); }
+  requestList(map = '') { this._send({ t: 'list', map }); }
+  // map id -> players in that map right now (Supabase lobbies only; {} otherwise). 'directory' fires when it may have changed.
+  mapCounts() { return this._link?.mapCounts?.() || {}; }
 
   _send(obj) { if (this._link?.isOpen) this._link.send(obj); }
   _setStatus(s) { this.status = s; this.emit('status', s); }
@@ -171,7 +174,7 @@ export class Network {
         break;
       case 'joined':
         this._dropAllPeers();
-        this.lobby = { code: m.code, public: m.public, count: m.peers.length + 1, max: m.max };
+        this.lobby = { code: m.code, public: m.public, map: m.map || '', count: m.peers.length + 1, max: m.max };
         this.emit('lobby', this.lobby);
         for (const p of m.peers) this._makePeer(p.id, p.name, this._calls(p.id));
         break;
@@ -182,6 +185,7 @@ export class Network {
         this._makePeer(m.id, m.name, this._calls(m.id));
         break;
       case 'peer-left': this._dropPeer(m.id); break;
+      case 'directory': this.emit('directory'); break;
       case 'lobbies': this.lobbies = m.list || []; this.emit('lobbies', this.lobbies); break;
       case 'signal': this._onSignal(m.from, m.data); break;
       case 'error': this.lastError = m.message; this.emit('error', m.message); break;

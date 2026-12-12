@@ -30,6 +30,7 @@ function geometry(shape) {
       case 'cylinder': g = new THREE.CylinderGeometry(0.5, 0.5, 1, 32); break;
       case 'capsule': g = new THREE.CapsuleGeometry(0.5, 1, 8, 24); break;
       case 'cone': g = new THREE.ConeGeometry(0.5, 1, 32); break;
+      case 'pyramid': g = new THREE.ConeGeometry(Math.SQRT1_2, 1, 4, 1).rotateY(Math.PI / 4).toNonIndexed(); g.computeVertexNormals(); break;   // square base 1 x 1
       case 'torus': g = new THREE.TorusGeometry(0.4, 0.15, 16, 48); break;
       default: g = new THREE.BoxGeometry(1, 1, 1);
     }
@@ -48,7 +49,7 @@ export class MeshRenderer extends Component {
   static category = 'Rendering';
   static allowMultiple = false;
   static props = {
-    shape: { type: 'enum', options: ['box', 'sphere', 'plane', 'cylinder', 'capsule', 'cone', 'torus'], default: 'box' },
+    shape: { type: 'enum', options: ['box', 'sphere', 'plane', 'cylinder', 'capsule', 'cone', 'pyramid', 'torus'], default: 'box' },
     material: { type: 'asset', ext: MATERIAL_EXT, default: '', create: 'material', tooltip: 'A material asset. Leave empty to use the quick settings below.' },
     color: { type: 'color', default: '#d8d8d8', showIf: noMaterial },
     opacity: { type: 'number', default: 1, min: 0, max: 1, step: 0.01, showIf: noMaterial },

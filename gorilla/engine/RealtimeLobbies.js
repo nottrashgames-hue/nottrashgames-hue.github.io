@@ -4,6 +4,8 @@
 // either one. How it works:
 //   - "canopy-lobbies" channel: every player's presence says which lobby they are in
 //     (that is how lobby lists, player counts and QUICK JOIN are worked out)
+//     Each lobby can belong to a map: public lobbies are per map (a map's own little servers),
+//     and the directory also gives the number of players in each map.
 //   - "canopy-lobby-<code>" channel: presence = who is in this lobby; broadcasts carry the
 //     WebRTC connection setup between two players. Game traffic itself is peer-to-peer.
 // Uses the Realtime protocol (vsn 1.0.0) directly over a WebSocket.
@@ -12,6 +14,7 @@ const MAX_PLAYERS = 10;
 const HEARTBEAT_MS = 25000;
 const DIRECTORY = 'realtime:canopy-lobbies';
 const lobbyTopic = (code) => `realtime:canopy-lobby-${code}`;
+const cleanMap = (m) => String(m || '').replace(/[^A-Za-z0-9-]/g, '').slice(0, 40);
 
 export class RealtimeLobbies {
   // onMessage(m) receives the matchmaking protocol messages (welcome, joined, lobby, ...);
@@ -23,10 +26,10 @@ export class RealtimeLobbies {
     this.name = name || 'Player';
     this.ref = 0;
     this.closed = false;
-    this.directory = new Map();      // presence key -> latest meta { lobby, pub }
+    this.directory = new Map();      // presence key -> latest meta { lobby, pub, map }
     this.dirMetas = new Map();       // presence key -> metas[]
     this.dirJoined = false;
-    this.lobby = null;               // { code, pub, topic, joinRef, members: Map<id,{name}>, announced }
+    this.lobby = null;               // { code, pub, map, topic, joinRef, members: Map<id,{name}>, announced }
     this.pending = new Map();        // ref -> callback(reply payload)
     const ws = (this.ws = new WebSocket(`${supabaseUrl.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(supabaseKey)}&vsn=1.0.0`));
     ws.onopen = () => {
@@ -140,6 +143,7 @@ export class RealtimeLobbies {
     this.directory.clear();
     for (const [key, metas] of this.dirMetas) if (metas.length) this.directory.set(key, metas[metas.length - 1]);
     this._merge();
+    this.onMessage({ t: 'directory' });
   }
 
   // Two players who quick-joined at the same moment can each start a public lobby. Whoever is
@@ -148,7 +152,7 @@ export class RealtimeLobbies {
     const L = this.lobby;
     if (!L?.pub || !L.announced || L.members.size > 0 || performance.now() - (this._lastMerge || 0) < 4000) return;
     for (const [code, c] of this._lobbyCounts()) {
-      if (code === L.code || !c.pub || c.count >= MAX_PLAYERS) continue;
+      if (code === L.code || !c.pub || c.count >= MAX_PLAYERS || c.map !== L.map) continue;
       if (c.count > 1 || Number(code) < Number(L.code)) {
         this._lastMerge = performance.now();
         this._joinLobby(code, true);
@@ -157,38 +161,47 @@ export class RealtimeLobbies {
     }
   }
 
-  // lobby code -> { count, pub } (counting ourselves as wherever we are right now)
+  // lobby code -> { count, pub, map } (counting ourselves as wherever we are right now)
   _lobbyCounts() {
     const counts = new Map();
     for (const [key, meta] of this.directory) {
-      const code = key === this.id ? this.lobby?.code : meta.lobby;
+      const me = key === this.id;
+      const code = me ? this.lobby?.code : meta.lobby;
       if (!code) continue;
-      const c = counts.get(code) || { count: 0, pub: false };
+      const c = counts.get(code) || { count: 0, pub: false, map: '' };
       c.count++;
-      c.pub ||= key === this.id ? !!this.lobby?.pub : !!meta.pub;
+      c.pub ||= me ? !!this.lobby?.pub : !!meta.pub;
+      c.map ||= String((me ? this.lobby?.map : meta.map) || '');
       counts.set(code, c);
     }
-    if (this.lobby && !counts.has(this.lobby.code)) counts.set(this.lobby.code, { count: 1, pub: this.lobby.pub });
+    if (this.lobby && !counts.has(this.lobby.code)) counts.set(this.lobby.code, { count: 1, pub: this.lobby.pub, map: this.lobby.map });
     return counts;
+  }
+
+  // map id -> players in that map's lobbies right now
+  mapCounts() {
+    const out = {};
+    for (const [, c] of this._lobbyCounts()) if (c.map) out[c.map] = (out[c.map] || 0) + c.count;
+    return out;
   }
 
   _trackDirectory() {
     if (!this.dirJoined) return;
-    this._push(DIRECTORY, 'presence', { type: 'presence', event: 'track', payload: { lobby: this.lobby?.code || null, pub: !!this.lobby?.pub } }, this.dirJoinRef);
+    this._push(DIRECTORY, 'presence', { type: 'presence', event: 'track', payload: { lobby: this.lobby?.code || null, pub: !!this.lobby?.pub, map: this.lobby?.map || '' } }, this.dirJoinRef);
   }
 
   // ------------------------------------------------------------------ matchmaking requests
   send(m) {
     switch (m.t) {
       case 'name': this.name = String(m.name || 'Player').slice(0, 16); break;
-      case 'list': this.onMessage({ t: 'lobbies', list: this._publicList() }); break;
+      case 'list': this.onMessage({ t: 'lobbies', list: this._publicList(cleanMap(m.map)) }); break;
       case 'leave': this._leaveLobby(); this._trackDirectory(); break;
       case 'join':
-        if (m.mode === 'public') this._joinLobby(this._pickPublic(), true);
+        if (m.mode === 'public') { const map = cleanMap(m.map); this._joinLobby(this._pickPublic(map), true, map); }
         else if (/^\d{1,6}$/.test(String(m.code))) {
           const c = this._lobbyCounts().get(String(m.code));
           if (c && c.count >= MAX_PLAYERS && this.lobby?.code !== String(m.code)) this.onMessage({ t: 'error', message: `Lobby ${m.code} is full` });
-          else this._joinLobby(String(m.code), !!c?.pub);
+          else this._joinLobby(String(m.code), !!c?.pub, c?.map || cleanMap(m.map));
         } else this.onMessage({ t: 'error', message: 'Codes are 1 to 6 digits' });
         break;
       case 'signal':
@@ -197,17 +210,17 @@ export class RealtimeLobbies {
     }
   }
 
-  _publicList() {
+  _publicList(map = '') {
     return [...this._lobbyCounts()]
-      .filter(([, c]) => c.pub && c.count < MAX_PLAYERS)
+      .filter(([, c]) => c.pub && c.count < MAX_PLAYERS && c.map === map)
       .sort((a, b) => b[1].count - a[1].count)
       .slice(0, 8)
       .map(([code, c]) => ({ code, count: c.count, max: MAX_PLAYERS }));
   }
 
-  _pickPublic() {
-    if (this.lobby?.pub) return this.lobby.code;
-    const best = this._publicList()[0];
+  _pickPublic(map = '') {
+    if (this.lobby?.pub && this.lobby.map === map) return this.lobby.code;
+    const best = this._publicList(map)[0];
     if (best) return best.code;
     const used = this._lobbyCounts();
     for (let i = 0; i < 100; i++) {
@@ -217,11 +230,11 @@ export class RealtimeLobbies {
     return String(100000 + Math.floor(Math.random() * 900000));
   }
 
-  _joinLobby(code, pub) {
+  _joinLobby(code, pub, map = '') {
     if (this.lobby?.code === code) { this._announce(); return; }
     this._leaveLobby();
     const topic = lobbyTopic(code);
-    const L = (this.lobby = { code, pub, topic, joinRef: null, members: new Map(), announced: false });
+    const L = (this.lobby = { code, pub, map, topic, joinRef: null, members: new Map(), announced: false });
     L.joinRef = this._join(topic, (ok, reason) => {
       if (this.lobby !== L) return;
       if (!ok) { this.lobby = null; this.onMessage({ t: 'error', message: `Could not join lobby ${code}: ${reason}` }); return; }
@@ -266,7 +279,7 @@ export class RealtimeLobbies {
       }
       if (!L.announced) return;
     }
-    this.onMessage({ t: 'lobby', code: L.code, public: L.pub, count: L.members.size + 1, max: MAX_PLAYERS });
+    this.onMessage({ t: 'lobby', code: L.code, public: L.pub, map: L.map, count: L.members.size + 1, max: MAX_PLAYERS });
     this._flushEarly();
   }
 
@@ -284,7 +297,7 @@ export class RealtimeLobbies {
   _announce() {
     const L = this.lobby;
     L.announced = true;
-    this.onMessage({ t: 'joined', code: L.code, public: L.pub, max: MAX_PLAYERS,
+    this.onMessage({ t: 'joined', code: L.code, public: L.pub, map: L.map, max: MAX_PLAYERS,
       peers: [...L.members].map(([id, m]) => ({ id, name: m.name })) });
     this._flushEarly();
   }

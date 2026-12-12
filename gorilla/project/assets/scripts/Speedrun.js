@@ -1,0 +1,1538 @@
+// Speedrun maps: make obstacle-course maps in VR, test them, publish them, and race them with a
+// top-50 leaderboard per map. Three components, one per scene:
+//
+//   Map Browser   (menu panel)   the list of published maps, with how many people are in each one.
+//                                Put it on the same entity as the Menu Screen: it takes over that panel
+//                                when PLAY is pressed (MENU brings the buttons back). Press a map to play it.
+//   Speedrun Map  (Map scene)    plays the map picked in the browser. Every map has its own public
+//                                servers (lobbies of up to 10). Touch the START orb to start the
+//                                clock, touch the FINISH orb to stop it: your time goes on the board.
+//   Map Maker     (Create scene) builds a map. You are not a gorilla here: you float.
+//
+// Map Maker controls (VR):
+//   Grip (one hand)          grab the air and pull yourself around
+//   Both grips               pinch your hands together to grow, pull them apart to shrink
+//   Trigger                  point and pull to select; drag the gizmo handles; drag a shape to move it
+//                            (the thumbstick on that hand pushes it away / pulls it closer)
+//   Y (left)                 menu: add shapes, place the spawn / start / finish, pick a tool,
+//                            colour, undo, test, publish
+//   X (left)                 undo
+//   Right thumbstick         snap turn
+// Desktop: WASD fly, Space up, C down, mouse look, left click = trigger, Tab = menu, Z = undo.
+//
+// To publish, a map needs a spawn point, a START orb and a FINISH orb, and you have to beat it in
+// test mode (the map can't change after the test). Maps are saved on Supabase (maps / runs tables).
+import * as THREE from 'three';
+import { Component } from '/gorilla/engine/Component.js';
+import { TouchPanel, PALETTE, tone } from '/gorilla/engine/components/TouchPanel.js';
+import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
+
+const SCENES = {
+  menu: 'assets/scenes/Main.scene.json',
+  play: 'assets/scenes/Map.scene.json',
+  create: 'assets/scenes/Create.scene.json',
+};
+const DRAFT_KEY = 'canopy.mapDraft';
+const PICK_KEY = 'canopy.mapPick';
+const COLORS = ['#94b0c2', '#f4f4f4', '#566c86', '#333c57', '#b13e53', '#ef7d57', '#ffcd75', '#a7f070', '#38b764', '#41a6f6', '#3b5dc9', '#7a4a2a'];
+const KEYS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
+const GRID = 0.25;
+const UP = new THREE.Vector3(0, 1, 0);
+const AXES = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
+const AXIS_COLORS = [0xff4d5e, 0x5dff7a, 0x4da3ff];
+const { green: GREEN, blue: BLUE, red: RED, grey: GREY, slate: SLATE, yellow: YELLOW, light: LIGHT, orange: ORANGE } = PALETTE;
+
+// ---------------------------------------------------------------- small helpers
+export function formatTime(ms) {
+  if (!Number.isFinite(ms)) return '--';
+  const s = Math.max(0, ms) / 1000, m = Math.floor(s / 60);
+  return m ? `${m}:${(s - m * 60).toFixed(3).padStart(6, '0')}` : s.toFixed(3);
+}
+const r3 = (v) => Math.round(v * 1000) / 1000;
+const snapTo = (v, g) => Math.round(v / g) * g;
+const findComp = (scene, type) => { for (const e of scene.entities()) { const c = e.components.find((x) => x.typeName === type); if (c) return c; } return null; };
+// go back to the menu scene with the map browser open
+const openBrowser = (engine) => { window.canopyOpenBrowser = true; return engine.loadScene(SCENES.menu); };
+const pickMap = (map) => { window.canopyMapPick = map; try { sessionStorage.setItem(PICK_KEY, JSON.stringify(map)); } catch { /* ignore */ } };
+function pickedMap() {
+  const url = new URLSearchParams(location.search).get('map');
+  if (window.canopyMapPick?.id) return window.canopyMapPick;
+  try { const m = JSON.parse(sessionStorage.getItem(PICK_KEY) || 'null'); if (m?.id) return m; } catch { /* ignore */ }
+  return url ? { id: url } : null;
+}
+async function ensureProfileOnline(engine) {
+  const p = engine.profile;
+  if (!p._synced) await p.saveNow();
+  return p;
+}
+function beep(freq = 660, time = 0.12, vol = 0.15, type = 'square') {
+  try {
+    const ac = (beep.ac ||= new AudioContext());
+    if (ac.state === 'suspended') ac.resume();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, ac.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + time);
+    o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + time + 0.02);
+  } catch { /* no audio */ }
+}
+function buzz(player, strength = 0.6, ms = 60) {
+  for (let i = 0; i < 2; i++) player?.gripFor?.(i)?.userData.source?.gamepad?.hapticActuators?.[0]?.pulse?.(strength, ms);
+}
+function emptyMap() {
+  return {
+    v: 1,
+    shapes: [{ t: 'cube', p: [0, -0.25, 0], q: [0, 0, 0, 1], s: [8, 0.5, 8], c: '#94b0c2' }],
+    spawn: { p: [0, 0, 2.5], yaw: 0 },
+    start: null,
+    end: null,
+  };
+}
+
+// A text label drawn with the pixel font that always faces you.
+function makeLabel(text, color = '#ffffff', height = 0.25) {
+  const font = 3, pad = 4;
+  const w = PixelFont.measure(text, font) + pad * 2, h = PixelFont.CAP * font + pad * 2 + 2;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d'); ctx.textBaseline = 'middle';
+  PixelFont.draw(ctx, text, w / 2, h / 2, { scale: font, color, align: 'center', shadow: '#0d0e17' });
+  const tex = new THREE.CanvasTexture(c); tex.magFilter = THREE.NearestFilter; tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, toneMapped: false, transparent: true, depthWrite: false }));
+  s.scale.set(height * w / h, height, 1);
+  return s;
+}
+
+// ================================================================= the map in the scene
+// Builds a map's shapes (with colliders) and its spawn / start / finish markers as entities.
+class MapWorld {
+  constructor(scene, editing) {
+    this.scene = scene;
+    this.editing = editing;
+    this.root = scene.createEntity(editing ? 'Map (editing)' : 'Map');
+    this.items = [];          // { kind: 'shape'|'spawn'|'start'|'end', t?, c?, entity, pick: [meshes] }
+    this.markers = { spawn: null, start: null, end: null };
+  }
+
+  clear() {
+    for (const it of this.items) this.scene.destroy(it.entity);
+    this.items = [];
+    this.markers = { spawn: null, start: null, end: null };
+  }
+
+  destroy() { this.clear(); this.scene.destroy(this.root); }
+
+  load(data) {
+    this.clear();
+    for (const s of data?.shapes || []) this.addShape(s);
+    for (const k of ['spawn', 'start', 'end']) if (data?.[k]) this.setMarker(k, data[k]);
+  }
+
+  addShape(d) {
+    const e = this.scene.createEntity('Shape', this.root);
+    const t = ['cube', 'sphere', 'pyramid'].includes(d.t) ? d.t : 'cube';
+    const mr = e.addComponent('MeshRenderer', { shape: t === 'cube' ? 'box' : t, color: d.c || COLORS[0], roughness: 0.9 });
+    if (t === 'cube') e.addComponent('BoxCollider');
+    else e.addComponent('MeshCollider');
+    const o = e.object;
+    o.position.fromArray(d.p || [0, 0, 0]);
+    o.quaternion.fromArray(d.q || [0, 0, 0, 1]).normalize();
+    o.scale.fromArray(d.s || [1, 1, 1]);
+    const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh] };
+    this.items.push(it);
+    return it;
+  }
+
+  setColor(it, c) {
+    if (it.kind !== 'shape') return;
+    it.c = c;
+    it.renderer.color = c;
+    it.renderer.apply();
+  }
+
+  setMarker(kind, d) {
+    let it = this.markers[kind];
+    if (!it) {
+      const e = this.scene.createEntity(kind === 'spawn' ? 'Spawn Point' : kind === 'start' ? 'Speedrun Start' : 'Speedrun Finish', this.root);
+      it = { kind, entity: e, pick: [] };
+      if (kind === 'spawn') {
+        const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.06, 24), new THREE.MeshBasicMaterial({ color: 0x41a6f6, transparent: true, opacity: 0.7, toneMapped: false }));
+        pad.position.y = 0.03;
+        const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.4, 4).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
+        arrow.position.set(0, 0.12, -0.3);
+        const label = makeLabel('SPAWN', '#41a6f6', 0.18); label.position.y = 0.6;
+        e.object.add(pad, arrow, label);
+        it.pick = [pad, arrow];
+        it.visuals = [pad, arrow, label];
+      } else {
+        const color = kind === 'start' ? 0x38b764 : 0xffcd75;
+        const orb = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.38, depthWrite: false, toneMapped: false }));
+        const core = new THREE.Mesh(new THREE.SphereGeometry(0.35, 16, 8), new THREE.MeshBasicMaterial({ color, toneMapped: false }));
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(1.02, 0.025, 6, 48), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
+        ring.rotation.x = Math.PI / 2;
+        const label = makeLabel(kind === 'start' ? 'START' : 'FINISH', kind === 'start' ? '#a7f070' : '#ffcd75', 0.3);
+        e.object.add(orb, core, ring);
+        e.object.add(label);
+        it.orb = orb; it.core = core; it.ring = ring; it.label = label;
+        it.pick = [orb];
+      }
+      this.markers[kind] = it;
+      this.items.push(it);
+    }
+    const o = it.entity.object;
+    o.position.fromArray(d.p || [0, 0, 0]);
+    if (kind === 'spawn') o.rotation.set(0, d.yaw || 0, 0);
+    else { o.quaternion.identity(); o.scale.setScalar(Math.max(0.1, d.r || 0.6)); }
+    this.layoutLabel(it);
+    return it;
+  }
+
+  // keep an orb's label the same size above it whatever the orb's size
+  layoutLabel(it) {
+    if (!it.label || it.kind === 'spawn') return;
+    const r = it.entity.object.scale.x;
+    it.label.position.set(0, 1 + 0.35 / r, 0);
+    it.label.scale.set(it.label.material.map.image.width / it.label.material.map.image.height * 0.3 / r, 0.3 / r, 1);
+  }
+
+  remove(it) {
+    this.items = this.items.filter((x) => x !== it);
+    if (it.kind !== 'shape') this.markers[it.kind] = null;
+    this.scene.destroy(it.entity);
+  }
+
+  serialize() {
+    const out = { v: 1, shapes: [], spawn: null, start: null, end: null };
+    for (const it of this.items) {
+      const o = it.entity.object;
+      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: o.position.toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c });
+      else if (it.kind === 'spawn') out.spawn = { p: o.position.toArray().map(r3), yaw: r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y) };
+      else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
+    }
+    return out;
+  }
+
+  // lowest point of the map (falling far below it sends you back to the spawn)
+  get bottom() {
+    let y = Infinity;
+    const box = new THREE.Box3();
+    for (const it of this.items) { box.setFromObject(it.entity.object); if (box.min.y < y) y = box.min.y; }
+    return Number.isFinite(y) ? y : 0;
+  }
+
+  animate(t) {
+    for (const k of ['start', 'end']) {
+      const it = this.markers[k];
+      if (!it) continue;
+      it.core.scale.setScalar(1 + Math.sin(t * 3 + (k === 'end' ? 1.5 : 0)) * 0.15);
+      it.ring.rotation.z = t * 0.8;
+      it.ring.rotation.x = Math.PI / 2 + Math.sin(t * 0.7) * 0.4;
+    }
+  }
+}
+
+// ================================================================= timing a run
+// Touch START (head or a hand) to start the clock (touching it again restarts it), touch FINISH to stop.
+class RunClock {
+  constructor(world, player, onFinish) {
+    this.world = world; this.player = player; this.onFinish = onFinish;
+    this.running = false; this.t0 = 0; this.last = null; this.best = null;
+    this.message = null;      // { text, color, until }
+    this.inStart = false;
+    this.bottom = world.bottom;
+  }
+
+  touching(kind) {
+    const it = this.world.markers[kind];
+    if (!it) return false;
+    const c = it.entity.object.position, r = it.entity.object.scale.x;
+    const p = this.player;
+    const pts = [[p.headPosition(), p.headRadius || 0.2], [p.lastHand[0], p.minimumRaycastDistance || 0.05], [p.lastHand[1], p.minimumRaycastDistance || 0.05]];
+    return pts.some(([pt, rad]) => pt && pt.distanceTo(c) < r + rad);
+  }
+
+  get elapsed() { return this.running ? performance.now() - this.t0 : null; }
+
+  update() {
+    const p = this.player;
+    if (!p?.lastHand) return;
+    const inStart = this.touching('start');
+    if (inStart) {
+      if (!this.inStart) { beep(520, 0.1); buzz(p, 0.4, 40); }
+      this.running = true;
+      this.t0 = performance.now();
+      this.message = null;
+    } else if (this.inStart && this.running) {
+      beep(880, 0.15);
+    }
+    this.inStart = inStart;
+    if (this.running && !inStart && this.touching('end')) {
+      const ms = Math.round(performance.now() - this.t0);
+      this.running = false;
+      this.last = ms;
+      const pb = this.best === null || ms < this.best;
+      if (pb) this.best = ms;
+      beep(660, 0.12); setTimeout(() => beep(990, 0.25), 120);
+      buzz(p, 1, 150);
+      this.message = { text: `FINISH ${formatTime(ms)}${pb ? ' BEST!' : ''}`, color: YELLOW, until: performance.now() + 5000 };
+      this.onFinish?.(ms, pb);
+    }
+    // fell off the map: back to the spawn
+    if (p.headPosition().y < this.bottom - 25) this.respawn('FELL OFF');
+  }
+
+  respawn(why = null) {
+    const sp = this.world.markers.spawn?.entity.object;
+    if (!sp) return;
+    this.player.teleport(sp.position.clone(), new THREE.Euler().setFromQuaternion(sp.quaternion, 'YXZ').y);
+    this.running = false;
+    this.inStart = false;
+    if (why) this.message = { text: why, color: RED, until: performance.now() + 2000 };
+  }
+
+  // text for the timer display
+  hudText() {
+    if (this.message && this.message.until > performance.now()) return this.message;
+    if (this.running) return { text: formatTime(this.elapsed), color: '#ffffff' };
+    return null;
+  }
+}
+
+// A small timer display that follows your view.
+class Hud {
+  constructor(player) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 192; this.canvas.height = 40;
+    this.ctx = this.canvas.getContext('2d');
+    this.tex = new THREE.CanvasTexture(this.canvas); this.tex.magFilter = THREE.NearestFilter; this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.192, 0.04), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, fog: false }));
+    this.mesh.renderOrder = 999;
+    this.mesh.position.set(0, -0.11, -0.45);
+    this.mesh.frustumCulled = false;
+    this.player = player;
+    this.text = null;
+    this.attach();
+  }
+  attach() {
+    const cam = this.player?.camComp?.camera;
+    if (cam && this.mesh.parent !== cam) cam.add(this.mesh);
+  }
+  set(msg) {
+    this.attach();
+    const key = msg ? msg.text + msg.color : '';
+    this.mesh.visible = !!msg;
+    if (key === this.text) return;
+    this.text = key;
+    const { ctx, canvas } = this;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!msg) { this.tex.needsUpdate = true; return; }
+    ctx.textBaseline = 'middle';
+    const s = Math.min(3, PixelFont.fit(msg.text, canvas.width - 12, canvas.height - 10));
+    const w = PixelFont.measure(msg.text, s) + 14;
+    ctx.fillStyle = 'rgba(13,14,23,0.7)';
+    ctx.fillRect(Math.round((canvas.width - w) / 2), 4, Math.round(w), canvas.height - 8);
+    PixelFont.draw(ctx, msg.text, canvas.width / 2, canvas.height / 2, { scale: s, color: msg.color, align: 'center', shadow: '#0d0e17' });
+    this.tex.needsUpdate = true;
+  }
+  dispose() { this.mesh.removeFromParent(); this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.tex.dispose(); }
+}
+
+// Make a panel entity at a world pose (TouchPanel subclasses below are made at runtime).
+function spawnPanel(scene, Cls, name, props, pos, lookAt) {
+  const e = scene.createEntity(name);
+  const comp = e.addComponent(Cls, props);
+  e.object.position.copy(pos);
+  if (lookAt) {
+    const to = lookAt.clone().sub(pos); to.y = 0;
+    e.object.rotation.set(0, Math.atan2(to.x, to.z), 0);
+  }
+  return comp;
+}
+
+// ================================================================= Map Browser
+export class MapBrowser extends TouchPanel {
+  static category = 'Speedrun';
+  static allowMultiple = false;
+  static props = {
+    width: { type: 'number', default: 1.8, min: 0.4, max: 10, step: 0.01 },
+    height: { type: 'number', default: 1.2, min: 0.3, max: 10, step: 0.01 },
+    openFromMenu: { type: 'bool', default: true, tooltip: 'Hidden until the Menu Screen\'s PLAY button is pressed (put both on the same screen). Off = always showing' },
+    ...TouchPanel.panelProps,
+  };
+
+  onAttach() {
+    this.sort = 'popular'; this.maps = []; this.page = 0; this.status = 'Loading maps...';
+    super.onAttach();
+    this.open = !this.openFromMenu;
+    this.mesh.visible = this.open;
+  }
+
+  get menuScreen() { return this.entity.getComponent('MenuScreen') || findComp(this.scene, 'MenuScreen'); }
+
+  start() {
+    super.start();
+    this.counts = {};
+    this._onMenu = (e) => { if (e.detail?.button === 'play' && this.openFromMenu) this.show(); };
+    window.addEventListener('menu-button', this._onMenu);
+    if (this.open) this.show();
+    else if (window.canopyOpenBrowser) { window.canopyOpenBrowser = false; this.show(); }
+  }
+
+  // take over the panel (the Menu Screen's buttons go away until MENU is pressed)
+  show() {
+    const menu = this.menuScreen;
+    if (menu && this.openFromMenu) { menu.enabled = false; menu.mesh.visible = false; menu.reticle.visible = false; }
+    this.open = true;
+    this.mesh.visible = true;
+    this.handLock = [true, true];     // the hand that pressed PLAY doesn't also press a map
+    this._poked = [true, true];
+    this.listen();
+    this.fetch();
+  }
+
+  hide() {
+    const menu = this.menuScreen;
+    this.open = false;
+    this.mesh.visible = false;
+    this.reticle.visible = false;
+    if (menu) { menu.enabled = true; menu.mesh.visible = true; menu.handLock = [true, true]; menu._poked = [true, true]; menu.loading = false; menu.draw(); }
+    const p = this.findPlayer();
+    if (p && p._uiAim === this) { p._uiAim = null; p.uiReach = [null, null]; }
+  }
+
+  update(dt) {
+    if (!this.open) return;
+    super.update(dt);
+  }
+
+  listen() {
+    if (this._offs) return;
+    const net = (this.net = this.engine.network);
+    net.connect('');
+    if (net.lobby) net.leave();
+    this.counts = net.mapCounts();
+    let pending = false;
+    this._offs = [
+      net.on('directory', () => {
+        if (pending) return;
+        pending = true;
+        setTimeout(() => { pending = false; this.counts = net.mapCounts(); this.order(); this.layout(); this.draw(); }, 300);
+      }),
+      net.on('status', () => this.draw()),
+    ];
+  }
+
+  onDetach() { for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); super.onDetach(); }
+
+  async fetch() {
+    this.status = 'Loading maps...'; this.layout(); this.draw();
+    try {
+      const rows = await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 60, p_offset: 0 });
+      this.maps = rows || [];
+      this.status = this.maps.length ? '' : 'No maps yet. Press CREATE in the menu to make the first one!';
+    } catch (err) {
+      this.maps = [];
+      this.status = `Could not load maps: ${err.message}`;
+    }
+    this.page = 0;
+    this.order();
+    this.layout(); this.draw();
+  }
+
+  order() {
+    const n = (m) => this.counts?.[m.id] || 0;
+    if (this.sort === 'popular') this.maps.sort((a, b) => n(b) - n(a) || Number(b.runners) - Number(a.runners) || (a.created_at < b.created_at ? 1 : -1));
+  }
+
+  get perPage() { return this.canvas.height < 200 ? 4 : 5; }
+  get pages() { return Math.max(1, Math.ceil(this.maps.length / this.perPage)); }
+
+  layout() {
+    const W = this.canvas.width, H = this.canvas.height;
+    const pad = 10, top = 34, rowH = Math.floor((H - top - 40) / this.perPage);
+    const els = [
+      { id: 'tab:popular', label: 'POPULAR', color: BLUE, rect: [W - pad - 168, 9, 64, 18] },
+      { id: 'tab:new', label: 'NEW', color: BLUE, rect: [W - pad - 100, 9, 40, 18] },
+      { id: 'refresh', label: 'RELOAD', color: GREY, rect: [W - pad - 56, 9, 56, 18] },
+    ];
+    const list = this.maps.slice(this.page * this.perPage, (this.page + 1) * this.perPage);
+    list.forEach((m, i) => els.push({ id: 'map:' + m.id, map: m, rect: [pad, top + i * rowH, W - pad * 2, rowH - 3] }));
+    const by = H - 30;
+    els.push({ id: 'back', label: '< MENU', color: RED, rect: [pad, by, 70, 22] });
+    els.push({ id: 'prev', label: '<', color: GREY, rect: [W - pad - 104, by, 30, 22], disabled: this.page <= 0 });
+    els.push({ id: 'pageinfo', button: false, rect: [W - pad - 72, by, 40, 22] });
+    els.push({ id: 'next', label: '>', color: GREY, rect: [W - pad - 30, by, 30, 22], disabled: this.page >= this.pages - 1 });
+    els.push({ id: 'create', label: 'MAKE A MAP', color: BLUE, rect: [pad + 76, by, 90, 22] });
+    this.elements = els;
+  }
+
+  drawContent(ctx, W, H) {
+    this.text('MAPS', 12, 18, { size: 14, color: this.accent });
+    const net = this.net;
+    const online = Object.values(this.counts || {}).reduce((a, b) => a + b, 0);
+    this.text(net?.status === 'online' ? `${online} PLAYING` : net?.status === 'connecting' ? 'CONNECTING...' : 'OFFLINE', 62, 18, { size: 7, color: net?.status === 'online' ? GREEN : LIGHT });
+    for (const e of this.elements) {
+      if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? BLUE : GREY }); continue; }
+      if (e.map) { this.drawMapRow(e); continue; }
+      if (e.id === 'pageinfo') { const [x, y, w, h] = e.rect; this.text(`${this.page + 1}/${this.pages}`, x + w / 2, y + h / 2, { align: 'center', color: LIGHT }); continue; }
+      this.drawButton(e, { disabled: e.disabled });
+    }
+    if (this.status) this.text(this.status, W / 2, H / 2, { align: 'center', color: LIGHT, maxWidth: W - 30 });
+  }
+
+  drawMapRow(e) {
+    const [x, y, w, h] = e.rect.map(Math.round), m = e.map;
+    const hot = this.hover === e.id, flash = this.flash?.id === e.id;
+    this.box(x, y, w, h, { fill: flash ? tone(SLATE, 0.3) : hot ? tone(SLATE, 0.15) : SLATE, edge: hot ? PALETTE.white : PALETTE.ink });
+    const n = this.counts?.[m.id] || 0;
+    this.text(m.title || 'Untitled', x + 8, y + h * 0.36, { scale: 2, color: PALETTE.white, maxWidth: w - 124 });
+    this.text(`by ${m.author || 'someone'}`, x + 8, y + h * 0.78, { scale: 1, color: m.author_color || LIGHT, maxWidth: w - 120 });
+    // players in this map right now
+    const px = x + w - 108;
+    this.box(px, y + 4, 44, h - 8, { fill: n ? tone(GREEN, -0.35) : tone(SLATE, -0.3), inset: true, notch: 1 });
+    this.personIcon(px + 7, y + h / 2, n ? '#a7f070' : GREY);
+    this.text(String(n), px + 30, y + h / 2, { align: 'center', size: 7, color: n ? '#a7f070' : LIGHT });
+    this.text(m.best_ms ? formatTime(m.best_ms) : 'NO RUNS', x + w - 8, y + h * 0.33, { align: 'right', scale: 1, color: YELLOW });
+    this.text(`${m.runners || 0} RUNNERS`, x + w - 8, y + h * 0.72, { align: 'right', scale: 1, color: LIGHT });
+  }
+
+  personIcon(x, cy, color) {
+    const { ctx } = this;
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x + 2), Math.round(cy - 6), 4, 4);       // head
+    ctx.fillRect(Math.round(x), Math.round(cy - 1), 8, 6);           // body
+  }
+
+  onPress(e) {
+    if (e.id.startsWith('tab:')) { this.sort = e.id.slice(4); this.fetch(); return; }
+    if (e.id === 'refresh') { this.fetch(); return; }
+    if (e.id === 'prev') this.page = Math.max(0, this.page - 1);
+    else if (e.id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
+    else if (e.id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
+    else if (e.id === 'create') this.go(SCENES.create);
+    else if (e.map) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
+    this.layout();
+  }
+
+  go(path) {
+    if (this.leaving) return;
+    this.leaving = true;
+    setTimeout(() => this.engine.loadScene(path).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
+  }
+}
+
+// ================================================================= Leaderboard (in a map)
+class LeaderboardPanel extends TouchPanel {
+  static props = {
+    width: { type: 'number', default: 1.5 },
+    height: { type: 'number', default: 1.1 },
+    ...TouchPanel.panelProps,
+  };
+
+  onAttach() { this.rows = []; this.page = 0; this.owner = null; this.status = 'Loading...'; super.onAttach(); }
+
+  get pages() { return Math.max(1, Math.ceil(this.rows.length / 10)); }
+
+  layout() {
+    const W = this.canvas.width, H = this.canvas.height, pad = 10, by = H - 28;
+    this.elements = [
+      { id: 'prev', label: '<', color: GREY, rect: [W - pad - 70, 36, 24, 18], disabled: this.page <= 0 },
+      { id: 'next', label: '>', color: GREY, rect: [W - pad - 24, 36, 24, 18], disabled: this.page >= this.pages - 1 },
+      { id: 'respawn', label: 'RESPAWN', color: BLUE, rect: [pad, by, 80, 20] },
+      { id: 'leave', label: 'LEAVE MAP', color: RED, rect: [W - pad - 86, by, 86, 20] },
+    ];
+  }
+
+  drawContent(ctx, W, H) {
+    const o = this.owner;
+    this.text(o?.title || 'MAP', 12, 16, { scale: 2, color: this.accent, maxWidth: W - 24 });
+    this.text(o?.author ? `by ${o.author}` : '', 12, 31, { scale: 1, color: LIGHT, maxWidth: 120 });
+    const net = this.engine.network;
+    const L = net.lobby;
+    const inMap = o?.mapId ? net.mapCounts()[o.mapId] || (L ? L.count : 0) : 0;
+    this.text(L ? `SERVER ${L.code}  ${L.count}/${L.max}  ·  ${inMap} IN MAP` : net.status === 'online' ? 'JOINING A SERVER...' : 'OFFLINE', 12, 44, { scale: 1, color: L ? GREEN : LIGHT, maxWidth: W - 100 });
+    this.text('TOP 50', W - 10 - 78, 45, { align: 'right', scale: 1, color: YELLOW });
+    // the board
+    const top = 60, rowH = 12, me = this.engine.profile.id;
+    const list = this.rows.slice(this.page * 10, this.page * 10 + 10);
+    if (!list.length) this.text(this.status || 'No runs yet. Be the first!', W / 2, top + 50, { align: 'center', color: LIGHT, maxWidth: W - 30 });
+    list.forEach((r, i) => {
+      const y = top + i * rowH;
+      if (r.player_id === me) { ctx.fillStyle = tone(BLUE, -0.3); ctx.fillRect(10, y, W - 20, rowH - 1); }
+      this.text(`#${r.rank}`, 14, y + rowH / 2, { scale: 1, color: r.rank <= 3 ? YELLOW : LIGHT });
+      ctx.fillStyle = r.color || '#ffffff'; ctx.fillRect(44, y + 3, 6, 6);
+      this.text(r.name || 'Player', 56, y + rowH / 2, { scale: 1, color: PALETTE.white, maxWidth: W - 150 });
+      this.text(formatTime(r.time_ms), W - 14, y + rowH / 2, { align: 'right', scale: 1, color: PALETTE.white });
+    });
+    this.text(`${this.page + 1}/${this.pages}`, W - 10 - 35, 45, { align: 'center', scale: 1, color: LIGHT });
+    // you
+    const mine = this.rows.find((r) => r.player_id === me);
+    const y = H - 44;
+    const clock = o?.clock;
+    const yours = mine ? `YOUR BEST ${formatTime(mine.time_ms)} (#${mine.rank})` : clock?.best ? `YOUR BEST ${formatTime(clock.best)}` : 'TOUCH THE GREEN ORB TO START';
+    this.text(yours, W / 2, y, { align: 'center', scale: 1, color: mine ? '#a7f070' : LIGHT, maxWidth: W - 20 });
+    for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
+  }
+
+  onPress(e) {
+    if (e.id === 'prev') this.page = Math.max(0, this.page - 1);
+    else if (e.id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
+    else if (e.id === 'respawn') this.owner?.clock?.respawn();
+    else if (e.id === 'leave') this.owner?.leave();
+    this.layout();
+  }
+}
+
+// ================================================================= Speedrun Map (play a published map)
+export class SpeedrunMap extends Component {
+  static category = 'Speedrun';
+  static allowMultiple = false;
+  static props = {
+    joinServers: { type: 'bool', default: true, tooltip: 'Join this map\'s public servers (lobbies of up to 10 players)' },
+  };
+
+  start() { this.inited = false; }
+
+  init() {
+    this.inited = true;
+    this.player = findComp(this.scene, 'GorillaPlayer');
+    const pick = pickedMap();
+    this.mapId = pick?.id || null;
+    this.title = pick?.title || 'Loading...';
+    this.author = pick?.author || '';
+    this.world = new MapWorld(this.scene, false);
+    this.hud = this.player ? new Hud(this.player) : null;
+    this.t = 0;
+    if (!this.mapId) { this.leave(); return; }
+    if (this.player) this.player.flyMode = true;       // hold still until the map is built
+    if (this.joinServers) { const net = this.engine.network; net.connect(''); net.joinPublic(this.mapId); }
+    this.load();
+  }
+
+  async load() {
+    try {
+      const rows = await this.engine.cloud.rpc('get_map', { p_id: this.mapId });
+      const m = rows?.[0];
+      if (!m) throw new Error('This map no longer exists');
+      if (!this.world) return;   // left meanwhile
+      this.title = m.title; this.author = m.author;
+      this.world.load(m.scene);
+      if (this.world.markers.spawn) this.world.markers.spawn.entity.active = false;
+      this.ready = true;
+      this.clock = new RunClock(this.world, this.player, (ms, pb) => this.finished(ms, pb));
+      if (this.player) { this.player.flyMode = false; this.clock.respawn(); }
+      this.makeBoard();
+      this.refreshBoard();
+    } catch (err) {
+      console.error(err.message);
+      this.error = err.message;
+      this.hud?.set({ text: 'MAP FAILED TO LOAD', color: RED });
+      setTimeout(() => this.leave(), 3000);
+    }
+  }
+
+  makeBoard() {
+    const sp = this.world.markers.spawn?.entity.object;
+    if (!sp) return;
+    // in front of the spawn, a little to the side, facing it
+    const yaw = new THREE.Euler().setFromQuaternion(sp.quaternion, 'YXZ').y;
+    const fwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw)), right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+    const pos = sp.position.clone().addScaledVector(fwd, -0.4).addScaledVector(right, -1.6).add(new THREE.Vector3(0, 1.1, 0));
+    const lookAt = sp.position.clone().addScaledVector(fwd, 1.5);
+    this.board = spawnPanel(this.scene, LeaderboardPanel, 'Leaderboard', {}, pos, lookAt);
+    this.board.owner = this;
+    this.board.draw();
+  }
+
+  async refreshBoard() {
+    if (!this.board) return;
+    this._boardT = 0;
+    try {
+      this.board.rows = await this.engine.cloud.rpc('get_leaderboard', { p_map: this.mapId, p_limit: 50 }) || [];
+      this.board.status = '';
+    } catch (err) { this.board.status = `Leaderboard unavailable: ${err.message}`; }
+    this.board.layout(); this.board.draw();
+  }
+
+  async finished(ms) {
+    try {
+      const p = await ensureProfileOnline(this.engine);
+      await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: this.mapId, p_time_ms: ms });
+      await this.refreshBoard();
+      const mine = this.board?.rows.find((r) => r.player_id === p.id);
+      if (mine && this.clock.message) this.clock.message = { ...this.clock.message, text: `${this.clock.message.text} #${mine.rank}` };
+    } catch (err) {
+      console.warn('Run not saved:', err.message);
+      if (this.clock) this.clock.message = { text: `NOT SAVED: ${err.message}`.slice(0, 40), color: ORANGE, until: performance.now() + 4000 };
+    }
+  }
+
+  update(dt) {
+    if (!this.inited) { const p = findComp(this.scene, 'GorillaPlayer'); if (p && !p._started) return; this.init(); }
+    this.t += dt;
+    if (!this.ready) { this.hud?.set({ text: 'LOADING MAP...', color: LIGHT }); return; }
+    this.world.animate(this.t);
+    this.clock.update();
+    this.hud?.set(this.clock.hudText());
+    this._boardT = (this._boardT || 0) + dt;
+    if (this._boardT > 30) this.refreshBoard();
+    if (this.board) {
+      this.board.owner = this;
+      this._drawT = (this._drawT || 0) + dt;
+      if (this._drawT > 1) { this._drawT = 0; this.board.draw(); }   // server line, player counts
+    }
+  }
+
+  leave() {
+    if (this.leaving) return;
+    this.leaving = true;
+    try { if (this.engine.network.lobby?.map) this.engine.network.leave(); } catch { /* ignore */ }
+    setTimeout(() => openBrowser(this.engine).catch((err) => console.error(err.message)), 150);
+  }
+
+  onDetach() {
+    this.hud?.dispose();
+    this.world = null;     // its entities go with the scene
+    const net = this.engine?.network;
+    if (net?.lobby?.map && net.lobby.map === this.mapId) net.leave();
+  }
+}
+
+// ================================================================= the map maker's menu
+class MakerMenu extends TouchPanel {
+  static props = {
+    width: { type: 'number', default: 0.62 },
+    height: { type: 'number', default: 0.5 },
+    ...TouchPanel.panelProps,
+  };
+
+  onAttach() {
+    this.maker = null; this.page = 'main'; this.laserHover = null; this.shift = true;
+    super.onAttach();
+    this.material.depthTest = false;      // always on top of the map and the gizmo
+    this.material.transparent = true;     // drawn last (after labels and the gizmo)
+    this.mesh.renderOrder = 200;
+    this.reticle.renderOrder = 201;
+  }
+  // VR: poke it with a hand or click it with the laser. Desktop: the laser (view centre + left click) only.
+  updateTouch(player, vr) { return (vr ? super.updateTouch(player, vr) : null) || this.laserHover; }
+
+  layout() {
+    const W = this.canvas.width, H = this.canvas.height, m = this.maker;
+    if (!m) { this.elements = []; return; }
+    const pad = 8, gap = 4, els = [];
+    const row = (y, h, items, x0 = pad, x1 = W - pad) => {
+      const n = items.length, w = (x1 - x0 - gap * (n - 1)) / n;
+      items.forEach((it, i) => { if (it) els.push({ ...it, rect: [x0 + i * (w + gap), y, w, h] }); });
+    };
+    if (this.page === 'main') {
+      const h = 24, y0 = 26, step = h + 6, lx = pad + 40;
+      row(y0, h, [{ id: 'add:cube', label: 'CUBE', color: BLUE }, { id: 'add:sphere', label: 'SPHERE', color: BLUE }, { id: 'add:pyramid', label: 'PYRAMID', color: BLUE }], lx);
+      row(y0 + step, h, [{ id: 'mark:spawn', label: 'SPAWN', color: '#2a7bbf' }, { id: 'mark:start', label: 'START', color: tone(GREEN, -0.15) }, { id: 'mark:end', label: 'FINISH', color: '#b8892d' }], lx);
+      row(y0 + step * 2, h, [{ id: 'tool:move', label: 'MOVE', color: GREY }, { id: 'tool:rotate', label: 'ROTATE', color: GREY }, { id: 'tool:scale', label: 'SCALE', color: GREY }, { id: 'snap', label: 'SNAP', color: GREY }], lx);
+      const cw = (W - lx - pad - gap * (COLORS.length - 1)) / COLORS.length;
+      COLORS.forEach((c, i) => els.push({ id: 'color:' + c, color: c, swatch: true, rect: [lx + i * (cw + gap), y0 + step * 3, cw, h - 4] }));
+      row(y0 + step * 4, h, [{ id: 'undo', label: 'UNDO', color: GREY }, { id: 'copy', label: 'COPY', color: GREY, disabled: !m.selected || m.selected.kind !== 'shape' }, { id: 'delete', label: 'DELETE', color: RED, disabled: !m.selected }], lx);
+      row(H - pad - 26, 26, [{ id: 'test', label: 'TEST', color: GREEN, disabled: !m.missing().every((x) => x === 'TEST') }, { id: 'publish', label: 'PUBLISH', color: ORANGE }, { id: 'newmap', label: 'NEW', color: GREY }, { id: 'exit', label: 'EXIT', color: RED }]);
+    } else if (this.page === 'test') {
+      row(40, 40, [{ id: 'respawn', label: 'RESPAWN', color: BLUE }, { id: 'stoptest', label: 'BACK TO EDITING', color: ORANGE }]);
+      row(90, 30, [{ id: 'publish', label: 'PUBLISH', color: GREEN, disabled: !m.tested }]);
+    } else if (this.page === 'publish') {
+      const top = 48, kh = 20, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
+      KEYS.forEach((keys, r) => {
+        const off = (10 - keys.length) * (kw + kgap) / 2 - (r === 3 ? (kw + kgap) * 0.75 : 0);
+        [...keys].forEach((ch, c) => {
+          const label = /[A-Z]/.test(ch) && !this.shift ? ch.toLowerCase() : ch;
+          els.push({ id: 'key:' + label, key: label, label, color: GREY, rect: [pad + off + c * (kw + kgap), top + r * (kh + kgap), kw, kh] });
+        });
+        if (r === 3) els.push({ id: 'del', label: '←', color: RED, rect: [pad + off + keys.length * (kw + kgap), top + r * (kh + kgap), kw * 1.5 + kgap, kh] });
+      });
+      const y = top + 4 * (kh + kgap);
+      els.push({ id: 'shift', label: this.shift ? 'ABC' : 'abc', color: GREY, rect: [pad, y, kw * 2 + kgap, kh] });
+      els.push({ id: 'key: ', key: ' ', label: 'SPACE', color: GREY, rect: [pad + (kw + kgap) * 2, y, kw * 8 + kgap * 7, kh] });
+      const can = m.canPublish();
+      row(H - pad - 26, 26, [{ id: 'back', label: 'BACK', color: GREY }, { id: 'dopublish', label: m.publishing ? 'PUBLISHING...' : 'PUBLISH', color: GREEN, disabled: !can.ok || m.publishing }]);
+    } else if (this.page === 'published') {
+      row(70, 34, [{ id: 'playit', label: 'PLAY IT', color: GREEN }, { id: 'keep', label: 'KEEP EDITING', color: GREY }]);
+      row(112, 28, [{ id: 'browser', label: 'MAP BROWSER', color: BLUE }]);
+    } else if (this.page === 'confirm-new') {
+      row(80, 34, [{ id: 'back', label: 'CANCEL', color: GREY }, { id: 'reallynew', label: 'START OVER', color: RED }]);
+    }
+    this.elements = els;
+  }
+
+  drawContent(ctx, W, H) {
+    const m = this.maker;
+    if (!m) return;
+    const pad = 8;
+    if (this.page === 'main') {
+      this.text('MAP MAKER', pad + 2, 14, { size: 7, color: this.accent });
+      this.text(`${m.world.items.filter((i) => i.kind === 'shape').length} SHAPES  ·  SIZE x${m.rigScale.toFixed(1)}`, W - pad - 2, 14, { align: 'right', scale: 1, color: LIGHT });
+      const labels = ['ADD', 'PLACE', 'TOOL', 'COLOR', 'EDIT'];
+      labels.forEach((l, i) => this.text(l, pad + 2, 26 + i * 30 + 12, { scale: 1, color: LIGHT }));
+      // requirements to publish
+      const miss = m.missing();
+      const y = H - pad - 26 - 10;
+      const parts = [['SPAWN', 'SPAWN'], ['START', 'START'], ['FINISH', 'FINISH'], ['TEST', 'BEATEN']];
+      let x = pad + 2;
+      for (const [k, label] of parts) {
+        const ok = !miss.includes(k);
+        x += this.text(`${ok ? '✓' : '-'}${label}`, x, y, { scale: 1, color: ok ? '#a7f070' : ORANGE }) + 8;
+      }
+      if (m.tested) this.text(formatTime(m.draft.testMs), W - pad - 2, y, { align: 'right', scale: 1, color: YELLOW });
+    } else if (this.page === 'test') {
+      this.text('TEST RUN', W / 2, 16, { align: 'center', size: 7, color: this.accent });
+      this.text(m.tested ? `BEATEN IN ${formatTime(m.draft.testMs)} - READY TO PUBLISH` : 'TOUCH START, THEN REACH FINISH', W / 2, 30, { align: 'center', scale: 1, color: m.tested ? '#a7f070' : LIGHT, maxWidth: W - 20 });
+    } else if (this.page === 'publish') {
+      this.text('NAME YOUR MAP', pad + 2, 12, { scale: 1, color: this.accent });
+      const can = m.canPublish();
+      this.text(can.ok ? (m.publishError || 'Everyone will be able to play it') : can.why, W - pad - 2, 12, { align: 'right', scale: 1, color: can.ok && !m.publishError ? LIGHT : ORANGE, maxWidth: W - 110 });
+      this.box(pad, 20, W - pad * 2, 24, { fill: tone(this.background, -0.45), inset: true });
+      const tw = this.text(m.title || '', W / 2, 33, { align: 'center', size: 12, maxWidth: W - 30 });
+      if (Math.floor(performance.now() / 500) % 2) { ctx.fillStyle = this.accent; ctx.fillRect(Math.round(W / 2 + tw / 2 + 2), 27, 2, 12); }
+    } else if (this.page === 'published') {
+      this.text('PUBLISHED!', W / 2, 30, { align: 'center', size: 14, color: '#a7f070' });
+      this.text(m.title, W / 2, 52, { align: 'center', scale: 1, color: LIGHT, maxWidth: W - 20 });
+    } else if (this.page === 'confirm-new') {
+      this.text('START A NEW MAP?', W / 2, 34, { align: 'center', size: 7, color: this.accent });
+      this.text('This one goes away (UNDO brings it back)', W / 2, 56, { align: 'center', scale: 1, color: LIGHT });
+    }
+    for (const e of this.elements) {
+      if (e.swatch) {
+        const [x, y, w, h] = e.rect.map(Math.round);
+        const on = m.color === e.color;
+        this.box(x, y, w, h, { fill: e.color, edge: this.hover === e.id || on ? PALETTE.white : PALETTE.ink, pressed: on, notch: 1 });
+        continue;
+      }
+      const sel = (e.id === 'tool:' + m.tool) || (e.id === 'snap' && m.snap) || (e.id === 'shift' && this.shift);
+      this.drawButton(e, { disabled: e.disabled, selected: sel });
+    }
+  }
+
+  update(dt) {
+    super.update(dt);
+    if (this.page === 'publish' && Math.floor(performance.now() / 500) % 2 !== this._blink) { this._blink = Math.floor(performance.now() / 500) % 2; this.draw(); }
+  }
+
+  onPress(e) {
+    this.maker?.menuPress(e, this);
+    this.layout();
+  }
+}
+
+// ================================================================= Map Maker
+export class MapMaker extends Component {
+  static category = 'Speedrun';
+  static allowMultiple = false;
+  static props = {
+    flySpeed: { type: 'number', default: 5, min: 0.5, max: 50, step: 0.5, tooltip: 'Desktop: flying speed (metres per second)' },
+    minSize: { type: 'number', default: 0.1, min: 0.01, max: 1, step: 0.01, tooltip: 'Smallest you can shrink to (player size)' },
+    maxSize: { type: 'number', default: 30, min: 1, max: 200, step: 1, tooltip: 'Biggest you can grow to' },
+  };
+
+  start() { this.inited = false; }
+
+  init() {
+    this.inited = true;
+    this.player = findComp(this.scene, 'GorillaPlayer');
+    if (!this.player) { console.warn('MapMaker needs a GorillaPlayer in the scene'); return; }
+    const p = this.player;
+    this.normalScale = p.playerScale;
+    p.flyMode = true;
+    p.uiCapture = true;             // desktop: mouse buttons are the laser, not the hands
+    p.firstPerson = true;
+    p.thirdPerson = false;
+    this.mode = 'edit';
+    this.tool = 'move';
+    this.snap = true;
+    this.color = COLORS[0];
+    this.selected = null;
+    this.undoStack = [];
+    this.t = 0;
+    this.trig = [false, false];
+    this.gripOn = [false, false];
+    this.menuBtn = [false, false];
+    this.xBtn = false;
+    this.title = '';
+    this.world = new MapWorld(this.scene, true);
+    this.hud = new Hud(p);
+    let draft = null;
+    try { draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch { /* ignore */ }
+    this.draft = draft?.map ? draft : { map: emptyMap(), testMs: null, testedSig: null, title: '' };
+    this.title = this.draft.title || '';
+    this.world.load(this.draft.map);
+    this.makeGizmo();
+    this.makeLasers();
+    this.grid = new THREE.GridHelper(400, 400, 0x566c86, 0x333c57);
+    this.grid.material.transparent = true; this.grid.material.opacity = 0.35; this.grid.material.depthWrite = false;
+    this.object.add(this.grid);
+    // start next to the spawn, looking at it
+    const sp = this.world.markers.spawn?.entity.object.position;
+    p.teleport(sp ? sp.clone().add(new THREE.Vector3(0, 0.6, 3)) : new THREE.Vector3(0, 1, 4), 0);
+    this.info('Y / TAB: MENU', LIGHT, 4000);
+  }
+
+  // ------------------------------------------------------------------ state
+  get rigScale() { return this.player?.vr ? this.player.playerScale : 1; }
+  get signature() { return JSON.stringify(this.world.serialize()); }
+  get tested() { return !!this.draft.testMs && this.draft.testedSig === this.signature; }
+
+  missing() {
+    const m = this.world.markers, out = [];
+    if (!m.spawn) out.push('SPAWN');
+    if (!m.start) out.push('START');
+    if (!m.end) out.push('FINISH');
+    if (!this.tested) out.push('TEST');
+    return out;
+  }
+
+  canPublish() {
+    const miss = this.missing();
+    if (miss.length) return { ok: false, why: miss[0] === 'TEST' ? 'Beat it in TEST first' : `Place the ${miss[0]} first` };
+    if (!this.title.trim()) return { ok: false, why: 'Type a name' };
+    if (!this.engine.cloud.enabled) return { ok: false, why: 'Online saving is off' };
+    return { ok: true };
+  }
+
+  saveDraft() {
+    clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => {
+      this.draft.map = this.world.serialize();
+      this.draft.title = this.title;
+      try { localStorage.setItem(DRAFT_KEY, JSON.stringify(this.draft)); } catch { /* full */ }
+    }, 300);
+  }
+
+  pushUndo() {
+    this.undoStack.push(this.world.serialize());
+    if (this.undoStack.length > 60) this.undoStack.shift();
+  }
+
+  undo() {
+    const prev = this.undoStack.pop();
+    if (!prev) { this.info('NOTHING TO UNDO', LIGHT); return; }
+    this.select(null);
+    this.world.load(prev);
+    this.saveDraft();
+    this.info('UNDO', LIGHT, 800);
+  }
+
+  info(text, color = LIGHT, ms = 1800) { this.msg = { text, color, until: performance.now() + ms }; }
+
+  // ------------------------------------------------------------------ where things are
+  headPos() { return this.player.headPosition(); }
+  lookDir() {
+    return new THREE.Vector3(0, 0, -1).applyQuaternion(this.player.headQuat);
+  }
+  // a spot in front of you to put new things
+  spawnSpot(dist = 1.2) {
+    const d = this.lookDir(); d.y = Math.max(-0.5, Math.min(0.3, d.y)); d.normalize();
+    const p = this.headPos().addScaledVector(d, dist * this.rigScale);
+    if (this.snap) p.set(snapTo(p.x, GRID), snapTo(p.y, GRID), snapTo(p.z, GRID));
+    return p;
+  }
+
+  // controller index (as the renderer numbers them) for hand i (0 left, 1 right)
+  controllerFor(i) {
+    const grip = this.player.gripFor(i);
+    if (!grip) return null;
+    const k = this.player.grips.indexOf(grip);
+    if (k < 0) return null;
+    return { grip, ray: this.engine.renderer.xr.getController(k), gp: grip.userData.source?.gamepad || null };
+  }
+
+  // tracking-space point -> world (the rig's transform and size)
+  toWorld(local, s = this.rigScale) {
+    const rig = this.player.object;
+    return local.clone().multiplyScalar(s).applyQuaternion(rig.quaternion).add(rig.position);
+  }
+
+  // world laser for hand i: { origin, dir }
+  laserRay(i) {
+    if (!this.player.vr) {
+      if (i !== 1) return null;
+      return { origin: this.headPos(), dir: this.lookDir() };
+    }
+    const c = this.controllerFor(i);
+    if (!c?.ray || !c.grip.userData.source) return null;
+    const rig = this.player.object;
+    return {
+      origin: this.toWorld(c.ray.position),
+      dir: new THREE.Vector3(0, 0, -1).applyQuaternion(c.ray.quaternion).applyQuaternion(rig.quaternion).normalize(),
+    };
+  }
+
+  // ------------------------------------------------------------------ frame
+  update(dt) {
+    if (!this.inited) { const pl = findComp(this.scene, 'GorillaPlayer'); if (pl && !pl._started) return; this.init(); }
+    if (!this.player) return;
+    this.t += dt;
+    const p = this.player, vr = p.vr;
+    this.world.animate(this.t);
+    const input = this.engine.input;
+
+    // menu (Y on the left controller, Tab on desktop) and undo (X / Z)
+    const left = vr ? this.controllerFor(0)?.gp : null;
+    const yNow = !!left?.buttons?.[5]?.pressed, xNow = !!left?.buttons?.[4]?.pressed;
+    const menuPressed = (yNow && !this._y) || input.getKeyDown('Tab') || input.getKeyDown('KeyM');
+    const undoPressed = (xNow && !this._x) || input.getKeyDown('KeyZ');
+    this._y = yNow; this._x = xNow;
+
+    if (this.mode === 'test') {
+      if (menuPressed) this.toggleMenu('test');
+      this.clock.update();
+      this.hud.set(this.clock.hudText() || (this.msg?.until > performance.now() ? this.msg : null));
+      this.updateMenuPose();
+      this.updateLasers(true);
+      return;
+    }
+
+    if (menuPressed) this.toggleMenu();
+    if (undoPressed) this.undo();
+    if (!vr) this.flyDesktop(dt, input);
+    else this.flyVR(dt);
+    this.updateMenuPose();
+    this.updateLasers(false);
+    this.updateGizmo();
+    this.hud.set(this.msg?.until > performance.now() ? this.msg : null);
+    if (input.getKeyDown('Delete') || input.getKeyDown('Backspace')) this.deleteSelected();
+  }
+
+  // ------------------------------------------------------------------ flying
+  flyDesktop(dt, input) {
+    const p = this.player;
+    const fwd = this.lookDir(), right = new THREE.Vector3().crossVectors(fwd, UP).normalize();
+    const move = new THREE.Vector3()
+      .addScaledVector(fwd, input.axis('KeyS', 'KeyW'))
+      .addScaledVector(right, input.axis('KeyA', 'KeyD'))
+      .addScaledVector(UP, (input.getKey('Space') ? 1 : 0) - (input.getKey('KeyC') || input.getKey('ControlLeft') ? 1 : 0));
+    if (move.lengthSq() > 1) move.normalize();
+    const fast = input.getKey('ShiftLeft') || input.getKey('ShiftRight') ? 3 : 1;
+    p.object.position.addScaledVector(move, this.flySpeed * fast * dt);
+  }
+
+  flyVR() {
+    const p = this.player, rig = p.object;
+    const held = [0, 1].map((i) => {
+      const c = this.controllerFor(i);
+      const v = c?.gp?.buttons?.[1]?.value ?? 0;
+      this.gripOn[i] = this.gripOn[i] ? v > 0.35 : v > 0.6;
+      return this.gripOn[i] && c?.grip.userData.source ? c.grip.position.clone() : null;
+    });
+    // a hand that is dragging a gizmo isn't flying
+    for (let i = 0; i < 2; i++) if (this.drag?.hand === i) held[i] = null;
+    const s = p.playerScale;
+    if (held[0] && held[1]) {
+      const mid = held[0].clone().add(held[1]).multiplyScalar(0.5);
+      const d = Math.max(0.02, held[0].distanceTo(held[1]));
+      if (!this.two) { this.two = { s0: s, d0: d, anchor: this.toWorld(mid, s) }; this.one = null; }
+      // pinch (hands together) = grow, pull apart = shrink
+      const ns = THREE.MathUtils.clamp(this.two.s0 * this.two.d0 / d, this.minSize, this.maxSize);
+      p.playerScale = ns;
+      rig.position.copy(this.two.anchor).sub(mid.multiplyScalar(ns).applyQuaternion(rig.quaternion));
+    } else if (held[0] || held[1]) {
+      const i = held[0] ? 0 : 1;
+      if (!this.one || this.one.i !== i) { this.one = { i, anchor: this.toWorld(held[i], s) }; }
+      this.two = null;
+      rig.position.copy(this.one.anchor).sub(held[i].clone().multiplyScalar(s).applyQuaternion(rig.quaternion));
+    } else { this.one = null; this.two = null; }
+  }
+
+  // ------------------------------------------------------------------ menu
+  toggleMenu(page = 'main') {
+    if (this.menu) { this.closeMenu(); return; }
+    const p = this.player, s = this.rigScale;
+    const e = this.scene.createEntity('Maker Menu');
+    const menu = e.addComponent(MakerMenu, { accent: YELLOW });
+    menu.maker = this;
+    menu.page = page;
+    this.menu = menu;
+    // place it in front of your head, kept relative to the rig (so it comes along when you fly)
+    const look = this.lookDir(); look.y = 0;
+    if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
+    look.normalize();
+    const world = this.headPos().addScaledVector(look, 0.5 * s).addScaledVector(UP, -0.12 * s);
+    const rig = p.object, inv = rig.quaternion.clone().invert();
+    this.menuLocal = world.sub(rig.position).applyQuaternion(inv).divideScalar(s);
+    this.menuYaw = Math.atan2(-look.x, -look.z) - new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ').y;
+    this.menuTilt = vrTilt(p.vr);
+    this.updateMenuPose();
+    menu.layout(); menu.draw();
+  }
+
+  closeMenu() {
+    if (!this.menu) return;
+    const e = this.menu.entity;
+    this.menu = null;
+    if (e.scene) this.scene.destroy(e);
+    this.player.uiFirstPerson = false;
+  }
+
+  updateMenuPose() {
+    if (!this.menu) return;
+    const p = this.player, s = this.rigScale, rig = p.object, o = this.menu.entity.object;
+    o.position.copy(this.toWorld(this.menuLocal, s));
+    o.quaternion.copy(rig.quaternion).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(this.menuTilt, this.menuYaw, 0, 'YXZ')));
+    o.scale.setScalar(s);
+    if (!p.vr) {
+      // desktop: keep it in front of the view
+      const look = this.lookDir();
+      o.position.copy(this.headPos().addScaledVector(look, 0.55));
+      o.quaternion.copy(p.headQuat);
+      o.scale.setScalar(1);
+    }
+  }
+
+  menuPress(e, menu) {
+    const id = e.id;
+    if (id.startsWith('add:')) this.addShape(id.slice(4));
+    else if (id.startsWith('mark:')) this.placeMarker(id.slice(5));
+    else if (id.startsWith('tool:')) { this.tool = id.slice(5); this.rebuildGizmo(); }
+    else if (id === 'snap') this.snap = !this.snap;
+    else if (id.startsWith('color:')) {
+      this.color = e.color;
+      if (this.selected?.kind === 'shape') { this.pushUndo(); this.world.setColor(this.selected, e.color); this.saveDraft(); }
+    }
+    else if (id === 'undo') this.undo();
+    else if (id === 'copy') this.duplicate();
+    else if (id === 'delete') this.deleteSelected();
+    else if (id === 'test') this.startTest();
+    else if (id === 'stoptest') this.stopTest();
+    else if (id === 'respawn') this.clock?.respawn();
+    else if (id === 'publish') { if (this.mode === 'test') this.stopTest(true); menu = this.menu; if (menu) menu.page = 'publish'; this.publishError = null; }
+    else if (id === 'back') menu.page = 'main';
+    else if (id === 'newmap') menu.page = 'confirm-new';
+    else if (id === 'reallynew') { this.pushUndo(); this.select(null); this.world.load(emptyMap()); this.draft.testMs = null; this.draft.testedSig = null; this.title = ''; this.saveDraft(); menu.page = 'main'; }
+    else if (id === 'exit') this.go(SCENES.menu);
+    else if (id === 'browser') { this.go(SCENES.menu); window.canopyOpenBrowser = true; }
+    else if (id === 'keep') menu.page = 'main';
+    else if (id === 'playit' && this.publishedId) { pickMap({ id: this.publishedId, title: this.title, author: this.engine.profile.name }); this.go(SCENES.play); }
+    else if (e.key !== undefined) { if (this.title.length < 28 && !(e.key === ' ' && (!this.title || this.title.endsWith(' ')))) this.title += e.key; this.saveDraft(); }
+    else if (id === 'del') { this.title = this.title.slice(0, -1); this.saveDraft(); }
+    else if (id === 'shift') menu.shift = !menu.shift;
+    else if (id === 'dopublish') this.publish();
+    if (this.menu) { this.menu.layout(); this.menu.draw(); }
+  }
+
+  go(path) {
+    if (this.leaving) return;
+    this.leaving = true;
+    this.draft.map = this.world.serialize();
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ }
+    setTimeout(() => this.engine.loadScene(path).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
+  }
+
+  // ------------------------------------------------------------------ editing
+  addShape(t) {
+    this.pushUndo();
+    const s = Math.max(0.25, this.snap ? snapTo(this.rigScale, GRID) : this.rigScale);
+    const it = this.world.addShape({ t, p: this.spawnSpot(1.4).toArray(), q: [0, 0, 0, 1], s: [s, s, s], c: this.color });
+    this.select(it);
+    this.saveDraft();
+  }
+
+  placeMarker(kind) {
+    this.pushUndo();
+    const pos = this.spawnSpot(kind === 'spawn' ? 1.2 : 1.6);
+    const old = this.world.markers[kind];
+    const d = kind === 'spawn' ? { p: pos.toArray(), yaw: Math.atan2(-this.lookDir().x, -this.lookDir().z) } : { p: pos.toArray(), r: old ? old.entity.object.scale.x : 0.6 };
+    const it = this.world.setMarker(kind, d);
+    this.select(it);
+    this.saveDraft();
+    this.info(kind === 'spawn' ? 'SPAWN POINT PLACED' : kind === 'start' ? 'START ORB PLACED' : 'FINISH ORB PLACED', '#a7f070');
+  }
+
+  duplicate() {
+    const it = this.selected;
+    if (it?.kind !== 'shape') return;
+    this.pushUndo();
+    const o = it.entity.object;
+    const off = new THREE.Vector3(0, Math.max(GRID, o.scale.y), 0);
+    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c });
+    this.select(copy);
+    this.saveDraft();
+  }
+
+  deleteSelected() {
+    if (!this.selected) return;
+    this.pushUndo();
+    const it = this.selected;
+    this.select(null);
+    this.world.remove(it);
+    this.saveDraft();
+  }
+
+  select(it) {
+    this.selected = it;
+    this.drag = null;
+    this.rebuildGizmo();
+    if (this.menu) { this.menu.layout(); this.menu.draw(); }
+  }
+
+  // ------------------------------------------------------------------ lasers
+  makeLasers() {
+    this.lasers = [0, 1].map(() => {
+      const g = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]);
+      const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7, depthWrite: false, toneMapped: false }));
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 6), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, toneMapped: false }));
+      dot.renderOrder = 120;
+      line.frustumCulled = false;
+      this.object.add(line, dot);
+      return { line, dot };
+    });
+  }
+
+  // what a laser points at: menu button, gizmo handle or map item
+  aim(ray) {
+    const s = this.rigScale;
+    if (this.menu) {
+      const hit = this.menu.raycast(ray.origin, ray.dir, 30 * s);
+      if (hit) return { type: 'menu', point: hit.point, distance: hit.distance, element: this.menu.elementAt(hit.cx, hit.cy, 2) };
+    }
+    const rc = new THREE.Raycaster(ray.origin, ray.dir, 0, 300 * Math.max(1, s));
+    if (this.gizmo.visible && this.mode === 'edit') {
+      this.gizmo.updateMatrixWorld(true);
+      const hits = rc.intersectObjects(this.gizmoPicks, false);
+      if (hits.length) return { type: 'handle', handle: hits[0].object.userData.handle, point: hits[0].point, distance: hits[0].distance };
+    }
+    if (this.mode !== 'edit') return null;
+    const picks = [];
+    for (const it of this.world.items) for (const m of it.pick) { m.userData.item = it; picks.push(m); }
+    const hits = rc.intersectObjects(picks, false);
+    if (hits.length) return { type: 'item', item: hits[0].object.userData.item, point: hits[0].point, distance: hits[0].distance };
+    return null;
+  }
+
+  updateLasers(testing) {
+    const p = this.player, vr = p.vr, input = this.engine.input;
+    let menuHover = null;
+    for (let i = 0; i < 2; i++) {
+      const L = this.lasers[i];
+      const ray = testing && !this.menu ? null : this.laserRay(i);
+      // trigger
+      let down = false;
+      if (vr) { const v = this.controllerFor(i)?.gp?.buttons?.[0]?.value ?? 0; down = this.trig[i] ? v > 0.3 : v > 0.6; }
+      else if (i === 1) down = input.getMouseButton(0);
+      const pressed = down && !this.trig[i], released = !down && this.trig[i];
+      this.trig[i] = down;
+      if (!ray) { L.line.visible = L.dot.visible = false; if (this.drag?.hand === i) this.endDrag(); continue; }
+      // while dragging, this hand's laser drives the drag
+      if (this.drag?.hand === i) {
+        if (released) this.endDrag(); else this.updateDrag(ray, i);
+        this.showLaser(L, ray, this.drag ? this.drag.lastPoint : null, 0xffcd75, vr);
+        continue;
+      }
+      const hit = this.aim(ray);
+      if (hit?.type === 'menu') menuHover = hit.element?.id || menuHover;
+      this.hoverHandle = hit?.type === 'handle' ? hit.handle : this.drag ? this.hoverHandle : null;
+      const color = hit?.type === 'menu' ? 0x41a6f6 : hit?.type === 'handle' ? 0xffcd75 : hit?.type === 'item' ? 0xa7f070 : 0xffffff;
+      this.showLaser(L, ray, hit?.point || null, color, vr);
+      if (!pressed) continue;
+      if (hit?.type === 'menu') { if (hit.element && !hit.element.disabled) this.menu.press(hit.element); }
+      else if (testing) continue;
+      else if (hit?.type === 'handle') this.beginDrag(hit.handle, ray, hit, i);
+      else if (hit?.type === 'item') {
+        if (this.selected !== hit.item) this.select(hit.item);
+        // grab the selected thing itself and move it around
+        this.beginDrag({ kind: 'free' }, ray, hit, i);
+      } else if (!this.menu) this.select(null);
+    }
+    if (this.menu && this.menu.laserHover !== menuHover) { this.menu.laserHover = menuHover; }
+    if (!vr) this.lasers[0].line.visible = this.lasers[0].dot.visible = false;
+  }
+
+  showLaser(L, ray, point, color, vr) {
+    const s = this.rigScale;
+    const end = point || ray.origin.clone().addScaledVector(ray.dir, 4 * s);
+    L.line.visible = vr;
+    if (vr) {
+      const pos = L.line.geometry.attributes.position;
+      pos.setXYZ(0, ray.origin.x, ray.origin.y, ray.origin.z); pos.setXYZ(1, end.x, end.y, end.z); pos.needsUpdate = true;
+      L.line.material.color.setHex(color);
+    }
+    L.dot.visible = !!point;
+    if (point) { L.dot.position.copy(point); L.dot.scale.setScalar(0.008 * Math.max(0.3, point.distanceTo(this.headPos()))); L.dot.material.color.setHex(color); }
+  }
+
+  // ------------------------------------------------------------------ gizmo
+  makeGizmo() {
+    this.gizmo = new THREE.Group();
+    this.gizmo.visible = false;
+    this.object.add(this.gizmo);
+    this.gizmoPicks = [];
+  }
+
+  rebuildGizmo() {
+    const g = this.gizmo;
+    for (const c of [...g.children]) { c.removeFromParent(); c.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); }); }
+    this.gizmoPicks = [];
+    this.handleMeshes = [];
+    const it = this.selected;
+    g.visible = !!it && this.mode === 'edit';
+    if (!it) return;
+    const mat = (color) => new THREE.MeshBasicMaterial({ color, depthTest: false, depthWrite: false, transparent: true, opacity: 0.95, toneMapped: false });
+    const pickMat = new THREE.MeshBasicMaterial({ visible: false });
+    const add = (mesh, pick, handle) => {
+      mesh.renderOrder = 110;
+      pick.userData.handle = handle;
+      handle.meshes = [mesh];
+      handle.color = mesh.material.color.getHex();
+      g.add(mesh, pick);
+      this.gizmoPicks.push(pick);
+      this.handleMeshes.push(handle);
+    };
+    const tool = it.kind === 'spawn' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
+    this.gizmoTool = tool;
+    if (tool === 'move') {
+      AXES.forEach((a, k) => {
+        for (const sign of [1]) {
+          const grp = new THREE.Group();
+          const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.75, 6), mat(AXIS_COLORS[k])); shaft.position.y = 0.375 + 0.12;
+          const tip = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.16, 10), mat(AXIS_COLORS[k])); tip.position.y = 0.95;
+          shaft.renderOrder = tip.renderOrder = 110;
+          grp.add(shaft, tip);
+          const pick = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.95, 6), pickMat); pick.position.y = 0.55;
+          const holder = new THREE.Group(); holder.add(grp, pick);
+          holder.quaternion.setFromUnitVectors(UP, a.clone().multiplyScalar(sign));
+          g.add(holder);
+          const handle = { kind: 'axis', axis: k, sign, meshes: [shaft, tip], color: AXIS_COLORS[k] };
+          pick.userData.handle = handle;
+          this.gizmoPicks.push(pick); this.handleMeshes.push(handle);
+        }
+      });
+      add(new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.12), mat(0xffffff)), new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), pickMat), { kind: 'free' });
+    } else if (tool === 'rotate') {
+      const axes = it.kind === 'spawn' ? [1] : [0, 1, 2];
+      for (const k of axes) {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.8, 0.016, 6, 64), mat(AXIS_COLORS[k]));
+        const pick = new THREE.Mesh(new THREE.TorusGeometry(0.8, 0.08, 6, 32), pickMat);
+        const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), AXES[k]);
+        ring.quaternion.copy(q); pick.quaternion.copy(q);
+        add(ring, pick, { kind: 'ring', axis: k });
+      }
+    } else if (tool === 'scale') {
+      if (it.kind === 'shape') {
+        // stretch: a handle on each face, along the shape's own axes
+        AXES.forEach((a, k) => {
+          for (const sign of [1, -1]) {
+            const holder = new THREE.Group();
+            const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.6, 6), mat(AXIS_COLORS[k])); shaft.position.y = 0.42;
+            const tip = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.11, 0.11), mat(AXIS_COLORS[k])); tip.position.y = 0.75;
+            shaft.renderOrder = tip.renderOrder = 110;
+            const pick = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.3, 0.2), pickMat); pick.position.y = 0.75;
+            holder.add(shaft, tip, pick);
+            holder.userData.localAxis = a.clone().multiplyScalar(sign);
+            g.add(holder);
+            const handle = { kind: 'stretch', axis: k, sign, meshes: [shaft, tip], color: AXIS_COLORS[k], holder };
+            pick.userData.handle = handle;
+            this.gizmoPicks.push(pick); this.handleMeshes.push(handle);
+          }
+        });
+      }
+      add(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.16), mat(0xffffff)), new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.26, 0.26), pickMat), { kind: 'uniform' });
+    }
+    this.updateGizmo();
+  }
+
+  updateGizmo() {
+    const it = this.selected, g = this.gizmo;
+    if (!it || !g.visible) return;
+    const o = it.entity.object;
+    g.position.copy(o.position);
+    const dist = o.position.distanceTo(this.headPos());
+    const k = Math.max(0.12 * this.rigScale, dist * 0.22);
+    g.scale.setScalar(k);
+    g.quaternion.identity();
+    // stretch handles sit on the shape's faces, along its own axes
+    for (const h of this.handleMeshes || []) {
+      if (h.kind === 'stretch') {
+        const axis = h.holder.userData.localAxis.clone().applyQuaternion(o.quaternion);
+        h.holder.quaternion.setFromUnitVectors(UP, axis);
+        const half = o.scale.getComponent(h.axis) / 2;
+        h.holder.position.copy(axis).multiplyScalar(half / k + 0.12 - 0.75);   // the tip just outside the face
+      }
+      const hot = this.hoverHandle === h || this.drag?.handle === h;
+      for (const m of h.meshes) m.material.color.setHex(hot ? 0xffffff : h.color);
+    }
+  }
+
+  // ------------------------------------------------------------------ dragging
+  beginDrag(handle, ray, hit, hand) {
+    const it = this.selected;
+    if (!it) return;
+    const o = it.entity.object;
+    this.pushUndo();
+    const d = (this.drag = {
+      handle, hand, item: it,
+      p0: o.position.clone(), q0: o.quaternion.clone(), s0: o.scale.clone(),
+      hit0: hit.point.clone(), dist: hit.distance, lastPoint: hit.point.clone(), changed: false,
+    });
+    if (handle.kind === 'axis') { d.axis = AXES[handle.axis].clone(); d.t0 = lineParam(d.p0, d.axis, ray); }
+    else if (handle.kind === 'stretch') { d.axis = AXES[handle.axis].clone().multiplyScalar(handle.sign).applyQuaternion(d.q0); d.t0 = lineParam(d.p0, d.axis, ray); }
+    else if (handle.kind === 'ring') { d.axis = AXES[handle.axis].clone(); d.a0 = ringAngle(d.p0, d.axis, ray); }
+    else if (handle.kind === 'uniform') { d.axis = UP.clone(); d.t0 = lineParam(d.p0, d.axis, ray); }
+    if (d.t0 === null || d.a0 === null) this.drag = null;
+  }
+
+  updateDrag(ray, hand) {
+    const d = this.drag, it = d.item, o = it.entity.object, h = d.handle;
+    const k = this.gizmo.scale.x;
+    if (h.kind === 'free') {
+      // the thumbstick on this hand pushes it away / pulls it in
+      const gp = this.player.vr ? this.controllerFor(hand)?.gp : null;
+      const sy = gp?.axes?.[3] ?? 0;
+      if (Math.abs(sy) > 0.2) d.dist = Math.max(0.2 * this.rigScale, d.dist * (1 - sy * this.engine.deltaTime * 1.5));
+      const point = ray.origin.clone().addScaledVector(ray.dir, d.dist);
+      const pos = d.p0.clone().add(point.clone().sub(d.hit0));
+      if (this.snap) pos.set(snapTo(pos.x, GRID), snapTo(pos.y, GRID), snapTo(pos.z, GRID));
+      o.position.copy(pos);
+      d.lastPoint = point;
+    } else if (h.kind === 'axis') {
+      const t = lineParam(d.p0, d.axis, ray);
+      if (t === null) return;
+      const pos = d.p0.clone().addScaledVector(d.axis, t - d.t0);
+      if (this.snap) pos.setComponent(h.axis, snapTo(pos.getComponent(h.axis), GRID));
+      o.position.copy(pos);
+      d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
+    } else if (h.kind === 'ring') {
+      const a = ringAngle(d.p0, d.axis, ray);
+      if (a === null) return;
+      let delta = a - d.a0;
+      if (this.snap) delta = snapTo(delta, Math.PI / 12);
+      o.quaternion.copy(new THREE.Quaternion().setFromAxisAngle(d.axis, delta).multiply(d.q0));
+      d.lastPoint = ringPoint(d.p0, d.axis, ray) || d.lastPoint;
+    } else if (h.kind === 'stretch') {
+      const t = lineParam(d.p0, d.axis, ray);
+      if (t === null) return;
+      const s0 = d.s0.getComponent(h.axis);
+      let size = Math.max(0.05, s0 + (t - d.t0));
+      if (this.snap) size = Math.max(GRID, snapTo(size, GRID));
+      o.scale.setComponent(h.axis, size);
+      o.position.copy(d.p0).addScaledVector(d.axis, (size - s0) / 2);   // the opposite face stays put
+      d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
+    } else if (h.kind === 'uniform') {
+      const t = lineParam(d.p0, d.axis, ray);
+      if (t === null) return;
+      let f = Math.exp((t - d.t0) / Math.max(0.3, k));
+      if (it.kind !== 'shape') {
+        let r = Math.max(0.1, d.s0.x * f);
+        if (this.snap) r = Math.max(0.1, snapTo(r, 0.05));
+        o.scale.setScalar(r);
+        this.world.layoutLabel(it);
+      } else {
+        if (this.snap) { const base = Math.max(d.s0.x, d.s0.y, d.s0.z); f = Math.max(GRID, snapTo(base * f, GRID)) / base; }
+        o.scale.copy(d.s0).multiplyScalar(Math.max(0.01, f));
+      }
+      d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
+    }
+    d.changed = true;
+  }
+
+  endDrag() {
+    const d = this.drag;
+    this.drag = null;
+    if (!d) return;
+    if (!d.changed) { this.undoStack.pop(); return; }
+    this.saveDraft();
+  }
+
+  // ------------------------------------------------------------------ test and publish
+  startTest() {
+    const miss = this.missing().filter((m) => m !== 'TEST');
+    if (miss.length) { this.info(`PLACE THE ${miss[0]} FIRST`, ORANGE); return; }
+    const p = this.player;
+    this.closeMenu();
+    this.select(null);
+    this.editPose = { pos: p.object.position.clone(), scale: p.playerScale };
+    this.testSig = this.signature;
+    this.mode = 'test';
+    this.world.markers.spawn.entity.active = false;
+    this.grid.visible = false;
+    p.playerScale = this.normalScale;
+    p.flyMode = false;
+    p.applyRigScale();
+    this.clock = new RunClock(this.world, p, (ms) => {
+      if (this.signature !== this.testSig) return;
+      if (!this.draft.testMs || this.draft.testedSig !== this.testSig || ms < this.draft.testMs) this.draft.testMs = ms;
+      this.draft.testedSig = this.testSig;
+      this.saveDraft();
+      this.clock.message = { text: `BEATEN ${formatTime(ms)} - Y: PUBLISH`, color: '#a7f070', until: performance.now() + 6000 };
+    });
+    this.clock.respawn();
+    this.clock.message = { text: 'TEST: TOUCH THE START ORB', color: LIGHT, until: performance.now() + 3000 };
+    for (const L of this.lasers) L.line.visible = L.dot.visible = false;
+  }
+
+  stopTest(keepMenu = false) {
+    if (this.mode !== 'test') return;
+    const p = this.player;
+    if (!keepMenu) this.closeMenu();
+    this.mode = 'edit';
+    this.clock = null;
+    this.world.markers.spawn.entity.active = true;
+    this.grid.visible = true;
+    p.flyMode = true;
+    p.playerScale = this.editPose?.scale ?? p.playerScale;
+    if (this.editPose) p.object.position.copy(this.editPose.pos);
+    p.velocity?.set(0, 0, 0);
+    this.hud.set(null);
+  }
+
+  async publish() {
+    const can = this.canPublish();
+    if (!can.ok || this.publishing) return;
+    this.publishing = true;
+    this.publishError = null;
+    this.menu?.layout(); this.menu?.draw();
+    try {
+      const p = await ensureProfileOnline(this.engine);
+      const scene = { ...this.world.serialize(), testMs: this.draft.testMs };
+      const id = await this.engine.cloud.rpc('publish_map', { p_player: p.id, p_secret: p.secret, p_title: this.title.trim(), p_scene: scene });
+      this.publishedId = id;
+      // the maker's test run is the first time on the board
+      try { await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: id, p_time_ms: Math.round(this.draft.testMs) }); } catch (err) { console.warn(err.message); }
+      if (this.menu) this.menu.page = 'published';
+      this.info('PUBLISHED!', '#a7f070', 3000);
+    } catch (err) {
+      this.publishError = err.message;
+    }
+    this.publishing = false;
+    if (this.menu) { this.menu.layout(); this.menu.draw(); }
+  }
+
+  onDetach() {
+    clearTimeout(this._saveTimer);
+    if (this.world && !this.leaving) { try { this.draft.map = this.world.serialize(); localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ } }
+    this.hud?.dispose();
+    this.gizmo?.removeFromParent();
+    for (const L of this.lasers || []) { L.line.removeFromParent(); L.dot.removeFromParent(); }
+    if (this.player) { this.player.flyMode = false; this.player.uiCapture = false; this.player.playerScale = this.normalScale ?? this.player.playerScale; }
+  }
+}
+
+// the menu leans back a little in VR so it's comfortable to poke
+function vrTilt(vr) { return vr ? -0.35 : 0; }
+
+// Closest point on the line p0 + axis * t to a ray: returns t (null when they're parallel).
+function lineParam(p0, axis, ray) {
+  const w = p0.clone().sub(ray.origin);
+  const b = axis.dot(ray.dir);
+  const den = 1 - b * b;
+  if (den < 1e-4) return null;
+  return (b * ray.dir.dot(w) - axis.dot(w)) / den;
+}
+// Where a ray crosses the plane through p0 with this normal.
+function ringPoint(p0, axis, ray) {
+  const den = ray.dir.dot(axis);
+  if (Math.abs(den) < 1e-4) return null;
+  const u = p0.clone().sub(ray.origin).dot(axis) / den;
+  if (u < 0) return null;
+  return ray.origin.clone().addScaledVector(ray.dir, u);
+}
+// Angle around the axis of that crossing point.
+function ringAngle(p0, axis, ray) {
+  const pt = ringPoint(p0, axis, ray);
+  if (!pt) return null;
+  const v = pt.sub(p0);
+  const e1 = Math.abs(axis.y) < 0.9 ? new THREE.Vector3().crossVectors(axis, UP).normalize() : new THREE.Vector3(1, 0, 0);
+  const e2 = new THREE.Vector3().crossVectors(axis, e1);
+  return Math.atan2(v.dot(e2), v.dot(e1));
+}

@@ -120,6 +120,9 @@ export default class GorillaPlayer extends Component {
     this.uiReach = [null, null];
     this.uiCapture = false;
     this.uiFirstPerson = false;   // a menu wants the first-person view while you use it
+    // Fly mode (the map maker): no gravity or hand collisions; hands just follow the controllers
+    // and another script moves the rig.
+    this.flyMode = false;
 
     if (this.showDebug) this.makeDebug();
   }
@@ -244,6 +247,16 @@ export default class GorillaPlayer extends Component {
     this.applyRigScale();
     const headReady = this.vr ? this.readVRHead(dt) : (this.readDesktop(dt), true);
 
+    if (this.flyMode) {
+      for (let i = 0; i < 2; i++) { this.lastHand[i].copy(this.currentHandPosition(i)); this.wasTouching[i] = this.touching[i] = false; }
+      this.lastHeadPosition = this.headPosition();
+      this.lastPosition.copy(this.object.position);
+      this.velocity.set(0, 0, 0);
+      this._placeVR = false;
+      this.placeCamera();
+      return;
+    }
+
     // Hold still until the world's colliders have loaded (a big level model can take a few
     // seconds to download), so you don't fall through a floor that isn't there yet.
     this.waitTime = (this.waitTime || 0) + dt;
@@ -361,6 +374,26 @@ export default class GorillaPlayer extends Component {
 
   // How far below the head the body sphere sits: in VR, so that its bottom is VR Head Height down.
   get bodyDrop() { return this.vr ? Math.max(0, this.headHeight - this.bodyRadius) : this.bodyOffset; }
+
+  // Put the player standing at feet (world point), optionally facing yaw (radians, 0 = -Z). Stops all motion.
+  teleport(feet, yaw = null) {
+    if (yaw !== null && yaw !== undefined) {
+      if (this.vr) this.turnAroundHead(yaw - this.yaw, true);
+      else { this.turnAroundHead(yaw - this.yaw, false); this.yaw = yaw; this.headQuat.setFromEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ')); }
+    }
+    const head = feet.clone().addScaledVector(UP, this.vr ? this.headHeight : this.stanceHeight);
+    this.object.position.add(head.sub(this.headPosition()));
+    this._placeVR = false;
+    for (let i = 0; i < 2; i++) {
+      this.lastHand[i].copy(this.reachableHand(this.currentHandPosition(i).addScaledVector(UP, 0.05)));
+      this.wasTouching[i] = this.touching[i] = false;
+    }
+    this.lastHeadPosition = this.headPosition();
+    this.lastPosition.copy(this.object.position);
+    this.velocity.set(0, 0, 0);
+    for (const v of this.velocityHistory || []) v.set(0, 0, 0);
+    this.denormalizedVelocityAverage?.set(0, 0, 0);
+  }
 
   // Rotate the whole rig around the head (keeps held hands in place relative to the turn).
   turnAroundHead(angle, rotateRig) {

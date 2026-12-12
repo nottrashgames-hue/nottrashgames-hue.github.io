@@ -455,10 +455,23 @@
             "height": 0.804,
             "playLabel": "PLAY",
             "playColor": "#38b764",
-            "playScene": "assets/scenes/Lobby.scene.json",
+            "playScene": "",
             "createLabel": "CREATE",
             "createColor": "#3b5dc9",
-            "createScene": "",
+            "createScene": "assets/scenes/Create.scene.json",
+            "accent": "#ffcd75",
+            "background": "#1a1c2c",
+            "clickSounds": true,
+            "firstPersonNearby": true
+          }
+        },
+        {
+          "type": "MapBrowser",
+          "enabled": true,
+          "props": {
+            "width": 1.133,
+            "height": 0.804,
+            "openFromMenu": true,
             "accent": "#ffcd75",
             "background": "#1a1c2c",
             "clickSounds": true,
