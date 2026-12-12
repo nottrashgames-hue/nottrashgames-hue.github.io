@@ -14,8 +14,7 @@ export default class GorillaAvatar extends Component {
   static allowMultiple = false;
   static props = {
     player: { type: 'entity', default: '', tooltip: 'The GorillaPlayer to follow (empty = nearest parent with one)' },
-    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized so its arms match the player\'s real arms instead.' },
-    vrArmRatio: { type: 'number', default: 0.4, min: 0.2, max: 0.8, step: 0.01, tooltip: 'VR: the player\'s arm length (shoulder to hand) as a fraction of their eye height. The avatar is sized so its arms are that long.' },
+    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized so its eyes are at the player\'s VR Head Height with its feet on the ground.' },
     eyeOffset: { type: 'vec3', default: [0, 1.45, 0.28], tooltip: 'Where the eyes are in model space (unscaled)' },
     bodyTurnSpeed: { type: 'number', default: 540, min: 0, step: 10, tooltip: 'Degrees/second the body turns toward the head (0 = instant)' },
     headPitchLimit: { type: 'number', default: 60, min: 0, max: 90 },
@@ -32,6 +31,8 @@ export default class GorillaAvatar extends Component {
     leftElbowHint: { type: 'vec3', default: [0.6, -0.5, -1], header: 'Arm IK', tooltip: 'Direction the left elbow points (model space)' },
     rightElbowHint: { type: 'vec3', default: [-0.6, -0.5, -1] },
     handLift: { type: 'number', default: 0.03, min: -0.2, max: 0.2, step: 0.005, tooltip: 'Raise the visual hands so they sit on surfaces instead of in them' },
+    forearmRoll: { type: 'number', default: 0.75, min: 0, max: 1, step: 0.05, tooltip: 'VR: how much of a hand roll the forearm does (like a real arm). The rest happens at the wrist; all at the wrist pinches it' },
+    wristBendLimit: { type: 'number', default: 70, min: 10, max: 120, step: 1, tooltip: 'VR: the furthest the wrist bends (degrees), so hands never fold back unnaturally' },
 
     tintMaterial: { type: 'string', default: 'Body', header: 'Player Colour', tooltip: 'Material that takes the player\'s chosen colour (empty = none). Your own avatar uses your saved colour; other players\' avatars use theirs.' },
   };
@@ -98,14 +99,6 @@ export default class GorillaAvatar extends Component {
     this.head = find(this.headBone);
     this.headRest = this.head?.quaternion.clone();
 
-    // Measure the model's arm (shoulder → elbow → hand) in model units, in its bind pose.
-    this.object.updateMatrixWorld(true);
-    const unit = this.object.getWorldScale(new THREE.Vector3()).x || 1;
-    const lens = this.arms.filter(Boolean).map((a) => {
-      const [u, f, h] = [a.upper, a.fore, a.hand].map((b) => b.getWorldPosition(new THREE.Vector3()));
-      return (u.distanceTo(f) + f.distanceTo(h)) / unit;
-    });
-    this.modelArmLength = lens.length ? Math.max(...lens) : 0;
   }
 
   lateUpdate(dt) {
@@ -143,21 +136,44 @@ export default class GorillaAvatar extends Component {
       const tgt = p.lastHand[i].clone().addScaledVector(UP, this.handLift);
       const hint = new THREE.Vector3().fromArray(this[a.hint]).applyQuaternion(q).normalize();
       solveTwoBone(a, tgt, hint);
-      if (p.vr && p.handQuat) setWorldQuaternion(a.hand, p.handQuat[i]);
+      if (p.vr && p.handQuat) poseWrist(a, p.handQuat[i], this.forearmRoll, this.wristBendLimit * D2R);
     }
   }
 }
 
 // ---------------------------------------------------------------- size
-// Desktop: Model Scale. VR: sized so the avatar's arms are as long as the player's real arms
-// (estimated from their standing eye height), with its eyes on the player's eyes. Like Gorilla
-// Tag, the body hangs below your head; a character with long gorilla arms ends up small.
-// Other players' avatars use the size their owner sent.
+// Desktop: Model Scale. VR: the eyes at the player's VR Head Height (the gorilla height the
+// player's head is held at) with the feet on the ground. Other players' avatars use the size
+// their owner sent.
 GorillaAvatar.prototype.scaleFor = function (p) {
   if (this.remoteSource) return p.scale > 0 ? p.scale : this.modelScale;
-  if (!p.vr || !(p.standHeight > 0) || !(this.modelArmLength > 0)) return this.modelScale;
-  return THREE.MathUtils.clamp((p.standHeight * this.vrArmRatio) / this.modelArmLength, 0.05, 3);
+  const eyeY = this.eyeOffset[1];
+  if (!p.vr || !(p.vrHeadHeight > 0) || !(eyeY > 0)) return this.modelScale;
+  return THREE.MathUtils.clamp(p.vrHeadHeight / eyeY, 0.05, 3);
 };
+
+// ---------------------------------------------------------------- wrist
+// Turn the hand to the controller's orientation the way a real arm does: the roll around the
+// forearm is shared between the forearm (most of it) and the wrist, and the wrist's bend is
+// limited. (Putting the whole roll on the wrist twists the skin there into a pinch.)
+function poseWrist(arm, want, share, limit) {
+  const H0 = arm.hand.getWorldQuaternion(new THREE.Quaternion());    // hand in line with the forearm
+  const F = arm.fore.getWorldQuaternion(new THREE.Quaternion());
+  const axis = arm.hand.getWorldPosition(new THREE.Vector3()).sub(arm.fore.getWorldPosition(new THREE.Vector3())).normalize();
+  // the turn from a straight wrist to the controller, split into roll (around the forearm) and bend
+  const delta = want.clone().multiply(H0.clone().invert());
+  const along = axis.x * delta.x + axis.y * delta.y + axis.z * delta.z;
+  const roll = new THREE.Quaternion(axis.x * along, axis.y * along, axis.z * along, delta.w);
+  if (roll.lengthSq() < 1e-12) roll.identity(); else roll.normalize();
+  if (roll.w < 0) roll.set(-roll.x, -roll.y, -roll.z, -roll.w);
+  let bend = delta.clone().multiply(roll.clone().invert());
+  if (bend.w < 0) bend.set(-bend.x, -bend.y, -bend.z, -bend.w);
+  const angle = 2 * Math.acos(Math.min(1, bend.w));
+  if (angle > limit) bend = new THREE.Quaternion().slerp(bend, limit / angle);
+  // the forearm turns about its own length, so the wrist stays where the IK put it
+  setWorldQuaternion(arm.fore, new THREE.Quaternion().slerp(roll, share).multiply(F));
+  setWorldQuaternion(arm.hand, bend.multiply(roll).multiply(H0));
+}
 
 // ---------------------------------------------------------------- two-bone IK
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();

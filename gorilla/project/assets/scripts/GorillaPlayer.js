@@ -6,6 +6,10 @@
 // body moves by however far the real hand moved away from that point. Letting go
 // while the body is moving keeps that velocity, which is how you jump and swing.
 //
+// VR works like Gorilla Tag: you have no legs. Your head is held a fixed gorilla height off the
+// ground (VR Head Height) whatever your real height, so your hands hang near the ground and you
+// run on your knuckles. Hands tap the ground with a thump and a buzz in the controller.
+//
 // Input:
 //   VR (standalone player → Enter VR): your real head and controllers.
 //   Desktop: mouse look, WASD knuckle-run, Space push off, hold left/right mouse to
@@ -50,6 +54,10 @@ export default class GorillaPlayer extends Component {
     cameraDistance: { type: 'number', default: 2.4, min: 0.5, max: 10, step: 0.1 },
 
     snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
+    vrHeadHeight: { type: 'number', default: 0.8, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground, whatever your real height (like Gorilla Tag). Lower = the ground is easier to reach' },
+    tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
+    tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
+    tapVolume: { type: 'number', default: 0.5, min: 0, max: 2, step: 0.05 },
     leftHandOffset: { type: 'vec3', default: [0, 0, -0.04] },
     rightHandOffset: { type: 'vec3', default: [0, 0, -0.04] },
 
@@ -115,6 +123,13 @@ export default class GorillaPlayer extends Component {
 
   setupXR() {
     const xr = this.engine.renderer.xr;
+    const wake = () => { const ac = (GorillaPlayer.audio ||= new AudioContext()); if (ac.state !== 'running') ac.resume().catch(() => {}); };
+    if (!GorillaPlayer._wakeHooked) {
+      GorillaPlayer._wakeHooked = true;
+      for (const e of ['pointerdown', 'keydown']) window.addEventListener(e, wake, true);
+      xr.addEventListener('sessionstart', () => xr.getSession()?.addEventListener('selectstart', wake));
+      xr.getSession()?.addEventListener('selectstart', wake);
+    }
     // The controller grips belong to the renderer and are shared by every scene: listen once, and
     // keep what they already know (their 'connected' event won't fire again after a scene change).
     this.grips = [0, 1].map((i) => {
@@ -189,6 +204,7 @@ export default class GorillaPlayer extends Component {
       return;
     }
 
+    if (this._placeVR) this.placeVRHead();
     this.rigidbodyStep(dt);
     this.locomotion(dt);
     this.placeCamera();
@@ -202,7 +218,7 @@ export default class GorillaPlayer extends Component {
     this.object.quaternion.setFromAxisAngle(UP, vr ? this.yaw : 0);
     this.standHeight = this.stanceHeight;
     this._standSamples = 0;
-    if (vr) this.readVRHead();
+    if (vr) { this.readVRHead(); this._placeVR = true; }
     else this.headOffset.set(0, this.stanceHeight, 0);
     for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i));
     this.lastHeadPosition = this.headPosition();
@@ -250,6 +266,22 @@ export default class GorillaPlayer extends Component {
     }
     return true;
   }
+
+  // VR: drop the play space so the head is at gorilla height above the ground under it
+  // (instead of falling there from your real height when VR starts or a scene loads).
+  placeVRHead() {
+    this._placeVR = false;
+    const head = this.headPosition();
+    const hit = this.physics.raycast(head.clone().addScaledVector(UP, 0.5), DOWN, 4, this.filter);
+    if (hit && hit.normal.y > 0.6) this.object.position.y += hit.point.y + this.vrHeadHeight - head.y;
+    for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i)).addScaledVector(UP, 0.05);
+    this.lastHeadPosition = this.headPosition();
+    this.lastPosition.copy(this.object.position);
+    this.velocity.set(0, 0, 0);
+  }
+
+  // How far below the head the body sphere sits: in VR, so that its bottom is VR Head Height down.
+  get bodyDrop() { return this.vr ? Math.max(0, this.vrHeadHeight - this.bodyRadius) : this.bodyOffset; }
 
   // Rotate the whole rig around the head (keeps held hands in place relative to the turn).
   turnAroundHead(angle, rotateRig) {
@@ -391,7 +423,6 @@ export default class GorillaPlayer extends Component {
     for (let s = 0; s < steps; s++) {
       this.object.position.add(disp);
       this.resolveBody();
-      if (this.vr) this.standOnGround();
     }
     if (this.grounded && this.groundFriction > 0) {
       const k = Math.max(0, 1 - this.groundFriction * dt);
@@ -403,7 +434,7 @@ export default class GorillaPlayer extends Component {
   resolveBody() {
     for (let iter = 0; iter < 3; iter++) {
       let pushed = false;
-      for (const [center, r] of [[this.headPosition(), this.headRadius], [this.headPosition().addScaledVector(UP, -this.bodyOffset), this.bodyRadius]]) {
+      for (const [center, r] of [[this.headPosition(), this.headRadius], [this.headPosition().addScaledVector(UP, -this.bodyDrop), this.bodyRadius]]) {
         for (const hit of this.physics.overlapSphere(center, r, this.filter)) {
           this.object.position.addScaledVector(hit.normal, hit.depth + 1e-4);
           center.addScaledVector(hit.normal, hit.depth + 1e-4);
@@ -415,20 +446,6 @@ export default class GorillaPlayer extends Component {
       }
       if (!pushed) break;
     }
-  }
-
-  // VR: your real floor is the game's floor. Look straight down under the head from knee height;
-  // if the play space has sunk below the ground there, stand it back on top (like having legs).
-  // Pushing with your hands still lifts you off the ground, and walking off a ledge still falls.
-  standOnGround() {
-    const KNEE = 0.5;
-    const head = this.headPosition();
-    const origin = new THREE.Vector3(head.x, this.object.position.y + KNEE, head.z);
-    const hit = this.physics.raycast(origin, DOWN, KNEE + 0.02, this.filter);
-    if (!hit || hit.normal.y < 0.6) return;
-    if (this.object.position.y < hit.point.y) this.object.position.y = hit.point.y;
-    if (this.velocity.y < 0) this.velocity.y = 0;
-    this.grounded = true;
   }
 
   // ---- the hand locomotion (port of Player.Update from GorillaLocomotion)
@@ -483,6 +500,7 @@ export default class GorillaPlayer extends Component {
     }
 
     this.storeVelocities(dt);
+    this.tapFeedback(colliding, dt);
 
     // Letting go while moving throws the body (this is the jump).
     if (colliding[0] || colliding[1]) {
@@ -507,6 +525,48 @@ export default class GorillaPlayer extends Component {
 
     this.wasTouching = colliding;
     this.touching = colliding;
+  }
+
+  // A hand that just hit something: a thump and a controller buzz, stronger the faster it hit.
+  tapFeedback(colliding, dt) {
+    this._realPrev ??= [null, null];
+    this._tapT ??= [0, 0];
+    for (let i = 0; i < 2; i++) {
+      const real = this.currentHandPosition(i);
+      const prev = this._realPrev[i];
+      const speed = prev ? real.distanceTo(prev) / dt : 0;
+      this._realPrev[i] = real;
+      this._tapT[i] += dt;
+      if (!colliding[i] || this.wasTouching[i] || this._tapT[i] < 0.08 || speed < 0.25) continue;
+      this._tapT[i] = 0;
+      const k = Math.min(1, speed / 4);
+      if (this.tapHaptics && this.vr) {
+        const act = this.gripFor(i)?.userData.source?.gamepad?.hapticActuators?.[0];
+        try { act?.pulse?.(0.25 + 0.75 * k, 25 + 35 * k); } catch { /* no haptics */ }
+      }
+      if (this.tapSounds && this.tapVolume > 0) this.playTap(k, i);
+    }
+  }
+
+  playTap(k, i) {
+    try {
+      const ac = (GorillaPlayer.audio ||= new AudioContext());
+      if (ac.state !== 'running') { ac.resume().catch(() => {}); if (ac.state !== 'running') return; }
+      const t = ac.currentTime;
+      // a short low thump: a falling sine plus a click of filtered noise
+      const o = ac.createOscillator(), og = ac.createGain();
+      o.frequency.setValueAtTime(150 + 60 * k + (i ? 12 : 0), t);
+      o.frequency.exponentialRampToValueAtTime(55, t + 0.09);
+      og.gain.setValueAtTime(this.tapVolume * (0.25 + 0.6 * k), t);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+      const n = ac.createBufferSource();
+      const buf = (GorillaPlayer.noise ||= (() => { const b = ac.createBuffer(1, ac.sampleRate * 0.05, ac.sampleRate); const d = b.getChannelData(0); for (let j = 0; j < d.length; j++) d[j] = (Math.random() * 2 - 1) * (1 - j / d.length); return b; })());
+      n.buffer = buf;
+      const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 900 + 1500 * k;
+      const ng = ac.createGain(); ng.gain.value = this.tapVolume * 0.3 * k;
+      o.connect(og).connect(ac.destination); n.connect(lp).connect(ng).connect(ac.destination);
+      o.start(t); o.stop(t + 0.13); n.start(t);
+    } catch { /* no audio */ }
   }
 
   storeVelocities(dt) {
@@ -605,7 +665,7 @@ export default class GorillaPlayer extends Component {
       this.debug[i + 2].scale.setScalar(this.minimumRaycastDistance * 1.2);
     }
     this.debug[4].position.copy(this.headPosition()); this.debug[4].scale.setScalar(this.headRadius);
-    this.debug[5].position.copy(this.headPosition()).addScaledVector(UP, -this.bodyOffset); this.debug[5].scale.setScalar(this.bodyRadius);
+    this.debug[5].position.copy(this.headPosition()).addScaledVector(UP, -this.bodyDrop); this.debug[5].scale.setScalar(this.bodyRadius);
   }
 
   // ------------------------------------------------------------------ for other scripts (GorillaAvatar)
