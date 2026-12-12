@@ -17,6 +17,7 @@ import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
+const DOWN = new THREE.Vector3(0, -1, 0);
 const D2R = Math.PI / 180;
 
 export default class GorillaPlayer extends Component {
@@ -64,8 +65,12 @@ export default class GorillaPlayer extends Component {
     this.physics = physics;
 
     this.camComp = this.getComponentInChildren('Camera');
-    this.yaw = this.object.rotation.y;
+    // The way the spawn point faces (its -Z), whatever mix of rotations it was given.
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.object.quaternion);
+    this.yaw = Math.atan2(-fwd.x, -fwd.z);
     this.object.rotation.set(0, 0, 0);
+    this.vrActive = false;
+    this.standHeight = this.stanceHeight;   // VR: the player's real standing eye height (measured)
     this.pitch = -8 * D2R;
     this.firstPerson = !this.thirdPerson;
     this.velocity = new THREE.Vector3();
@@ -87,18 +92,19 @@ export default class GorillaPlayer extends Component {
     this.jumpT = -1;
     this.releaseT = 0;
 
+    // Controllers first: the game may start while already in VR (e.g. a scene loaded from a menu).
+    this.handQuat = [new THREE.Quaternion(), new THREE.Quaternion()];
+    this.setupXR();
     // Start the hands a little above where they want to be so they land on surfaces cleanly.
     this.lastHand = [0, 1].map((i) => this.currentHandPosition(i).addScaledVector(UP, 0.15));
     this.wasTouching = [false, false];
     this.touching = [false, false];
-    this.handQuat = [new THREE.Quaternion(), new THREE.Quaternion()];
     // Set by a Menu Screen: world points a desktop hand should reach for (to press a button),
     // and whether the menu's laser pointer is using the mouse buttons.
     this.uiReach = [null, null];
     this.uiCapture = false;
     this.uiFirstPerson = false;   // a menu wants the first-person view while you use it
 
-    this.setupXR();
     if (this.showDebug) this.makeDebug();
   }
 
@@ -109,11 +115,16 @@ export default class GorillaPlayer extends Component {
 
   setupXR() {
     const xr = this.engine.renderer.xr;
+    // The controller grips belong to the renderer and are shared by every scene: listen once, and
+    // keep what they already know (their 'connected' event won't fire again after a scene change).
     this.grips = [0, 1].map((i) => {
       const grip = xr.getControllerGrip(i);
-      grip.userData.handedness = null;
-      grip.addEventListener('connected', (e) => { grip.userData.handedness = e.data.handedness; grip.userData.source = e.data; });
-      grip.addEventListener('disconnected', () => { grip.userData.handedness = null; grip.userData.source = null; });
+      if (!grip.userData.canopyListening) {
+        grip.userData.canopyListening = true;
+        grip.userData.handedness ??= null;
+        grip.addEventListener('connected', (e) => { grip.userData.handedness = e.data.handedness; grip.userData.source = e.data; });
+        grip.addEventListener('disconnected', () => { grip.userData.handedness = null; grip.userData.source = null; });
+      }
       this.object.add(grip);
       return grip;
     });
@@ -154,7 +165,7 @@ export default class GorillaPlayer extends Component {
 
   gripFor(i) {
     const want = i === 0 ? 'left' : 'right';
-    return this.grips.find((g) => g.userData.handedness === want) || null;
+    return this.grips?.find((g) => g.userData.handedness === want) || null;
   }
 
   // ------------------------------------------------------------------ frame
@@ -163,7 +174,20 @@ export default class GorillaPlayer extends Component {
     const input = this.engine.input;
 
     if (input.getKeyDown('KeyV')) this.firstPerson = !this.firstPerson;
-    if (this.vr) this.readVRHead(); else this.readDesktop(dt);
+    if (this.vr !== this.vrActive) this.onVRChanged(this.vr);
+    const headReady = this.vr ? this.readVRHead(dt) : (this.readDesktop(dt), true);
+
+    // Hold still until the world's colliders have loaded (a big level model can take a few
+    // seconds to download), so you don't fall through a floor that isn't there yet.
+    this.waitTime = (this.waitTime || 0) + dt;
+    if (!headReady || (this.physics.loading && this.waitTime < 20)) {
+      for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i));
+      this.lastHeadPosition = this.headPosition();
+      this.lastPosition.copy(this.object.position);
+      this.velocity.set(0, 0, 0);
+      this.placeCamera();
+      return;
+    }
 
     this.rigidbodyStep(dt);
     this.locomotion(dt);
@@ -171,19 +195,50 @@ export default class GorillaPlayer extends Component {
     if (this.showDebug) this.updateDebug();
   }
 
+  // Entering VR: the play space turns to face the way the player was facing, and the hands start
+  // where the controllers are. Leaving VR: back to the desktop rig.
+  onVRChanged(vr) {
+    this.vrActive = vr;
+    this.object.quaternion.setFromAxisAngle(UP, vr ? this.yaw : 0);
+    this.standHeight = this.stanceHeight;
+    this._standSamples = 0;
+    if (vr) this.readVRHead();
+    else this.headOffset.set(0, this.stanceHeight, 0);
+    for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i));
+    this.lastHeadPosition = this.headPosition();
+    this.lastPosition.copy(this.object.position);
+    this.velocity.set(0, 0, 0);
+  }
+
   // ---- VR head + snap turn
-  readVRHead() {
+  // Reads the headset straight from this frame's WebXR pose (the camera only gets it once it has
+  // been rendered, so right after a scene change it would still be at the floor).
+  // Returns false when the headset hasn't reported a pose this frame.
+  readVRHead(dt = 0) {
     const cam = this.camComp?.camera;
-    if (!cam) return;
-    // The XR system writes the headset pose into the camera; keep its entity at the rig origin.
+    if (!cam) return false;
+    // The XR system draws from the camera; keep its entity at the rig origin (the play-space floor).
     this.camComp.entity.object.position.set(0, 0, 0);
     this.camComp.entity.object.quaternion.identity();
-    this.headOffset.copy(cam.position).applyQuaternion(this.object.quaternion);
-    cam.getWorldQuaternion(this.headQuat);
+    const xr = this.engine.renderer.xr;
+    const pose = xr.getFrame?.()?.getViewerPose(xr.getReferenceSpace());
+    if (!pose) return false;
+    const { position: p, orientation: o } = pose.transform;
+    const local = new THREE.Vector3(p.x, p.y, p.z);
+    this.headOffset.copy(local).applyQuaternion(this.object.quaternion);
+    this.headQuat.copy(this.object.quaternion).multiply(new THREE.Quaternion(o.x, o.y, o.z, o.w));
     const e = new THREE.Euler().setFromQuaternion(this.headQuat, 'YXZ');
     this.yaw = e.y;
     this.pitch = e.x;
     this.firstPerson = true;
+
+    // Standing eye height: jumps straight up to the tallest reading, drifts down very slowly
+    // (so crouching doesn't shrink the avatar, but a re-centred headset settles within a minute or two).
+    const h = local.y;
+    if (h > 0.5 && h < 2.4) {
+      if ((this._standSamples = (this._standSamples || 0) + 1) < 3 || h > this.standHeight) this.standHeight = h;
+      else this.standHeight += (h - this.standHeight) * Math.min(1, dt / 60);
+    }
 
     // Snap turn with the right thumbstick
     const gp = this.gripFor(1)?.userData.source?.gamepad;
@@ -193,6 +248,7 @@ export default class GorillaPlayer extends Component {
       this.snapReady = false;
       this.turnAroundHead(-Math.sign(x) * this.snapTurnAngle * D2R, true);
     }
+    return true;
   }
 
   // Rotate the whole rig around the head (keeps held hands in place relative to the turn).
@@ -335,6 +391,7 @@ export default class GorillaPlayer extends Component {
     for (let s = 0; s < steps; s++) {
       this.object.position.add(disp);
       this.resolveBody();
+      if (this.vr) this.standOnGround();
     }
     if (this.grounded && this.groundFriction > 0) {
       const k = Math.max(0, 1 - this.groundFriction * dt);
@@ -358,6 +415,20 @@ export default class GorillaPlayer extends Component {
       }
       if (!pushed) break;
     }
+  }
+
+  // VR: your real floor is the game's floor. Look straight down under the head from knee height;
+  // if the play space has sunk below the ground there, stand it back on top (like having legs).
+  // Pushing with your hands still lifts you off the ground, and walking off a ledge still falls.
+  standOnGround() {
+    const KNEE = 0.5;
+    const head = this.headPosition();
+    const origin = new THREE.Vector3(head.x, this.object.position.y + KNEE, head.z);
+    const hit = this.physics.raycast(origin, DOWN, KNEE + 0.02, this.filter);
+    if (!hit || hit.normal.y < 0.6) return;
+    if (this.object.position.y < hit.point.y) this.object.position.y = hit.point.y;
+    if (this.velocity.y < 0) this.velocity.y = 0;
+    this.grounded = true;
   }
 
   // ---- the hand locomotion (port of Player.Update from GorillaLocomotion)

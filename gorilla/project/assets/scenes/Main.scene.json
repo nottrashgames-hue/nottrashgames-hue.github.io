@@ -200,7 +200,8 @@
               -0.5,
               -1
             ],
-            "handLift": 0.03
+            "handLift": 0.03,
+            "tintMaterial": "Body"
           }
         }
       ]

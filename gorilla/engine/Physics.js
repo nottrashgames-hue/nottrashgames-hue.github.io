@@ -26,6 +26,13 @@ export class Physics {
 
   isActive(c) { return c.enabled && c.entity.activeInHierarchy && !c.isTrigger; }
 
+  // True while a collider's model is still downloading (its surfaces don't exist yet).
+  // Players should wait for this, or they fall through floors that haven't loaded.
+  get loading() {
+    for (const c of this.colliders) if (this.isActive(c) && c.pending) return true;
+    return false;
+  }
+
   /**
    * Sweep a sphere from origin along direction.
    * @returns {{distance:number, point:THREE.Vector3, normal:THREE.Vector3, collider, entity}|null}

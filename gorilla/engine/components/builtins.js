@@ -10,9 +10,10 @@ import { LobbyScreen } from './LobbyScreen.js';
 import { CustomizeScreen } from './CustomizeScreen.js';
 import { TriangleMesh } from '../TriangleMesh.js';
 
-// Render layers: 0 = game, 1 = editor-only helpers, 2 = collider gizmos.
-export const LAYER_EDITOR = 1;
-export const LAYER_COLLIDERS = 2;
+// Render layers: 0 = game, 30 = editor-only helpers, 31 = collider gizmos.
+// (Not 1 and 2: three.js uses those in VR to show things to the left / right eye only.)
+export const LAYER_EDITOR = 30;
+export const LAYER_COLLIDERS = 31;
 
 export function editorOnly(obj, layer = LAYER_EDITOR) {
   obj.traverse((o) => { o.layers.set(layer); o.userData.editorOnly = true; o.raycast = () => {}; o.castShadow = false; });
@@ -425,6 +426,12 @@ export class MeshCollider extends ColliderBase {
     this._modelToken = 0;
   }
   get triangleCount() { return this.shape.count; }
+  // True while the model this collider is made from is still loading (no triangles yet).
+  get pending() {
+    if (this.model) return !this._modelRoot;
+    const mr = this.getComponent('ModelRenderer');
+    return !!(mr && mr.model && !mr.root);
+  }
   makeGizmo() { return new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: COLLIDER_COLOR })); }
   updateGizmo() { this.updateCache(); }
   editorUpdate() { this.updateCache(); }

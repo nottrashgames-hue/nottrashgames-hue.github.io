@@ -14,7 +14,7 @@ export default class GorillaAvatar extends Component {
   static allowMultiple = false;
   static props = {
     player: { type: 'entity', default: '', tooltip: 'The GorillaPlayer to follow (empty = nearest parent with one)' },
-    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01 },
+    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized to the player\'s real height instead.' },
     eyeOffset: { type: 'vec3', default: [0, 1.45, 0.28], tooltip: 'Where the eyes are in model space (unscaled)' },
     bodyTurnSpeed: { type: 'number', default: 540, min: 0, step: 10, tooltip: 'Degrees/second the body turns toward the head (0 = instant)' },
     headPitchLimit: { type: 'number', default: 60, min: 0, max: 90 },
@@ -112,7 +112,7 @@ export default class GorillaAvatar extends Component {
       this.bodyYaw += Math.abs(diff) > 70 * D2R ? diff - Math.sign(diff) * 70 * D2R : THREE.MathUtils.clamp(diff, -maxStep, maxStep);
     }
     const q = new THREE.Quaternion().setFromAxisAngle(UP, this.bodyYaw);
-    const s = this.modelScale;
+    const s = this.currentScale = this.scaleFor(p);
     const eye = new THREE.Vector3().fromArray(this.eyeOffset).multiplyScalar(s).applyQuaternion(q);
     this.entity.setWorldPose(p.headPosition().sub(eye), q);
     this.object.scale.setScalar(s);
@@ -137,6 +137,16 @@ export default class GorillaAvatar extends Component {
     }
   }
 }
+
+// ---------------------------------------------------------------- size
+// Desktop: Model Scale. VR: sized so the eyes are at the player's real standing eye height
+// (feet on the floor). Other players' avatars use the size their owner sent.
+GorillaAvatar.prototype.scaleFor = function (p) {
+  if (this.remoteSource) return p.scale > 0 ? p.scale : this.modelScale;
+  const eyeY = this.eyeOffset[1];
+  if (!p.vr || !(p.standHeight > 0) || !(eyeY > 0)) return this.modelScale;
+  return THREE.MathUtils.clamp(p.standHeight / eyeY, 0.2, 3);
+};
 
 // ---------------------------------------------------------------- two-bone IK
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();

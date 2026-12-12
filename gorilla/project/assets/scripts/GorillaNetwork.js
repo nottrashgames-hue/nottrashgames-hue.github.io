@@ -6,11 +6,13 @@
 // with their name above their head. Names and colours come from engine.profile (the
 // Customize Screen) and are sent again whenever they change.
 //
-// Each position update is 44 bytes: head position, look direction and both hand positions.
+// Each position update is 48 bytes: head position, look direction, both hand positions and
+// avatar size (VR players' avatars are sized to their real height).
 import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
 
-const FLOATS = 11;
+const FLOATS = 12;
+const MIN_FLOATS = 11;   // older builds sent no size
 const NAME_RE = /[^A-Za-z0-9 _.\-]/g;
 const cleanName = (n) => String(n ?? '').replace(NAME_RE, '').replace(/\s+/g, ' ').trim().slice(0, 16) || 'Player';
 const cleanColor = (c) => (/^#[0-9a-f]{6}$/i.test(String(c)) ? String(c).toLowerCase() : '#ffffff');
@@ -113,7 +115,7 @@ export default class GorillaNetwork extends Component {
     if (local) for (const k of Object.keys(local.constructor.props)) if (k !== 'player') props[k] = local[k];
     const avatar = entity.addComponent('GorillaAvatar', props);
     const src = {
-      head: new THREE.Vector3(), yaw: 0, pitch: 0, lastHand: [new THREE.Vector3(), new THREE.Vector3()],
+      head: new THREE.Vector3(), yaw: 0, pitch: 0, scale: 0, lastHand: [new THREE.Vector3(), new THREE.Vector3()],
       firstPerson: false, uiFirstPerson: false, vr: false,
       headPosition() { return this.head.clone(); },
     };
@@ -135,14 +137,15 @@ export default class GorillaNetwork extends Component {
   }
 
   receive(id, data) {
-    if (!(data instanceof ArrayBuffer) || data.byteLength < FLOATS * 4) return;
+    if (!(data instanceof ArrayBuffer) || data.byteLength < MIN_FLOATS * 4) return;
     // ignore stragglers from someone who already left (they would come back as a ghost)
     if (!this.net.peers.get(id)?.ready) return;
     if (!this.remotes.has(id)) this.spawn(id);
-    const f = new Float32Array(data, 0, FLOATS);
+    const f = new Float32Array(FLOATS);
+    f.set(new Float32Array(data, 0, Math.min(FLOATS, data.byteLength >> 2)));
     if (f.some((v) => !Number.isFinite(v))) return;
     const r = this.remotes.get(id);
-    r.snaps.push({ t: performance.now(), f: Float32Array.from(f) });
+    r.snaps.push({ t: performance.now(), f });
     if (r.snaps.length > 20) r.snaps.shift();
   }
 
@@ -161,6 +164,7 @@ export default class GorillaNetwork extends Component {
         b[0] = h.x; b[1] = h.y; b[2] = h.z; b[3] = p.yaw; b[4] = p.pitch;
         b[5] = p.lastHand[0].x; b[6] = p.lastHand[0].y; b[7] = p.lastHand[0].z;
         b[8] = p.lastHand[1].x; b[9] = p.lastHand[1].y; b[10] = p.lastHand[1].z;
+        b[11] = this.localAvatar?.currentScale || 0;
         this.net.sendState(b.buffer.slice(0));
       }
     }
@@ -179,6 +183,8 @@ export default class GorillaNetwork extends Component {
       r.src.pitch = lerp(4);
       r.src.lastHand[0].set(lerp(5), lerp(6), lerp(7));
       r.src.lastHand[1].set(lerp(8), lerp(9), lerp(10));
+      const size = b.f[11];
+      r.src.scale = size > 0.05 && size < 5 ? size : 0;
       r.entity.object.visible = true;
       if (r.tag) { r.tag.visible = true; r.tag.position.copy(r.src.head).y += this.nameHeight; }
     }
