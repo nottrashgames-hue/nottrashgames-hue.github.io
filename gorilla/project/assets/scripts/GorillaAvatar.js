@@ -99,6 +99,17 @@ export default class GorillaAvatar extends Component {
     this.head = find(this.headBone);
     this.headRest = this.head?.quaternion.clone();
 
+    // The model's arm length (shoulder → elbow → hand, in model units): in VR the player's head
+    // height is set so this avatar's arms match the player's arms.
+    this.object.updateMatrixWorld(true);
+    const unit = this.object.getWorldScale(new THREE.Vector3()).x || 1;
+    const lens = this.arms.filter(Boolean).map((a) => {
+      const [u, f, h] = [a.upper, a.fore, a.hand].map((b) => b.getWorldPosition(new THREE.Vector3()));
+      return (u.distanceTo(f) + f.distanceTo(h)) / unit;
+    });
+    const armLength = lens.length ? Math.max(...lens) : 0;
+    const p = this.playerComp;
+    if (p && !this.remoteSource && armLength > 0 && this.eyeOffset[1] > 0) p.avatarEyePerArm = this.eyeOffset[1] / armLength;
   }
 
   lateUpdate(dt) {
@@ -142,14 +153,14 @@ export default class GorillaAvatar extends Component {
 }
 
 // ---------------------------------------------------------------- size
-// Desktop: Model Scale. VR: the eyes at the player's VR Head Height (the gorilla height the
-// player's head is held at) with the feet on the ground. Other players' avatars use the size
+// Desktop: Model Scale. VR: the eyes at the player's head height (the gorilla height the
+// player's head is held at, set so this avatar's arms match the player's) with the feet on the ground. Other players' avatars use the size
 // their owner sent.
 GorillaAvatar.prototype.scaleFor = function (p) {
   if (this.remoteSource) return p.scale > 0 ? p.scale : this.modelScale;
   const eyeY = this.eyeOffset[1];
-  if (!p.vr || !(p.vrHeadHeight > 0) || !(eyeY > 0)) return this.modelScale;
-  return THREE.MathUtils.clamp(p.vrHeadHeight / eyeY, 0.05, 3);
+  if (!p.vr || !(p.headHeight > 0) || !(eyeY > 0)) return this.modelScale;
+  return THREE.MathUtils.clamp(p.headHeight / eyeY, 0.05, 3);
 };
 
 // ---------------------------------------------------------------- wrist

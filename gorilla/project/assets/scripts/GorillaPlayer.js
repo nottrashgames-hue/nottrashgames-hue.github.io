@@ -6,9 +6,9 @@
 // body moves by however far the real hand moved away from that point. Letting go
 // while the body is moving keeps that velocity, which is how you jump and swing.
 //
-// VR works like Gorilla Tag: you have no legs. Your head is held a fixed gorilla height off the
-// ground (VR Head Height) whatever your real height, so your hands hang near the ground and you
-// run on your knuckles. Hands tap the ground with a thump and a buzz in the controller.
+// VR works like Gorilla Tag: you have no legs. Your head is held a gorilla height off the ground
+// and your arms reach further than your real ones (VR Arm Scale), so your hands reach the ground
+// and you run on your knuckles. The avatar is sized so its arms match yours. Hands tap the ground with a thump and a buzz in the controller.
 //
 // Input:
 //   VR (standalone player → Enter VR): your real head and controllers.
@@ -54,7 +54,8 @@ export default class GorillaPlayer extends Component {
     cameraDistance: { type: 'number', default: 2.4, min: 0.5, max: 10, step: 0.1 },
 
     snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
-    vrHeadHeight: { type: 'number', default: 0.8, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground, whatever your real height (like Gorilla Tag). Lower = the ground is easier to reach' },
+    vrArmScale: { type: 'number', default: 1.5, min: 1, max: 2.5, step: 0.05, tooltip: 'Your real hand movements are this much bigger in the game (measured from your head): long gorilla arms. The avatar is sized so its arms are that long, so body and camera match' },
+    vrHeadHeight: { type: 'number', default: 0, min: 0, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag). 0 = automatic: the height of an avatar whose arms match yours, standing on the ground' },
     tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
     tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
     tapVolume: { type: 'number', default: 0.5, min: 0, max: 2, step: 0.05 },
@@ -104,7 +105,7 @@ export default class GorillaPlayer extends Component {
     this.handQuat = [new THREE.Quaternion(), new THREE.Quaternion()];
     this.setupXR();
     // Start the hands a little above where they want to be so they land on surfaces cleanly.
-    this.lastHand = [0, 1].map((i) => this.currentHandPosition(i).addScaledVector(UP, 0.15));
+    this.lastHand = [0, 1].map((i) => this.reachableHand(this.currentHandPosition(i).addScaledVector(UP, 0.15)));
     this.wasTouching = [false, false];
     this.touching = [false, false];
     // Set by a Menu Screen: world points a desktop hand should reach for (to press a button),
@@ -166,6 +167,8 @@ export default class GorillaPlayer extends Component {
       const q = grip.getWorldQuaternion(new THREE.Quaternion());
       p = grip.getWorldPosition(new THREE.Vector3()).add(offset.applyQuaternion(q));
       this.handQuat[i]?.copy(q);
+      // longer gorilla arms: the hand's distance from the head is scaled up
+      if (this.vrArmScale !== 1) p.sub(head).multiplyScalar(this.vrArmScale).add(head);
     } else {
       const pose = this.pose[i];
       p = head.clone()
@@ -176,6 +179,38 @@ export default class GorillaPlayer extends Component {
     const toHand = p.clone().sub(head);
     if (toHand.length() > this.maxArmLength) p = head.add(toHand.setLength(this.maxArmLength));
     return p;
+  }
+
+  // Where a hand can be put straight away: on the line from the head toward where the real hand
+  // is, stopping at the first surface. A hand is never placed under the floor or behind a wall.
+  reachableHand(target) {
+    const head = this.headPosition();
+    const to = target.clone().sub(head);
+    const len = to.length();
+    if (len < 1e-6 || !this.physics) return target;
+    const hit = this.physics.sphereCast(head, to, this.minimumRaycastDistance, len, this.filter);
+    return hit ? head.addScaledVector(to.divideScalar(len), Math.max(0, hit.distance - 0.002)) : target;
+  }
+
+  // A held hand that ended up on the far side of a surface (spawning, a scene change, a menu
+  // press through a wall) would stay stuck there: bring it back to where the real hand can reach.
+  rescueHands(ghost) {
+    const head = this.headPosition();
+    for (let i = 0; i < 2; i++) {
+      if (ghost[i]) continue;
+      const to = this.lastHand[i].clone().sub(head);
+      const len = to.length();
+      if (len < 1e-4) continue;
+      // cut off from the head, while the real hand is somewhere open and well away from it
+      // (holding the top of a ledge you're climbing is fine: there the real hand presses into it)
+      if (!this.physics.raycast(head, to, len - 1e-3, this.filter)) continue;
+      const real = this.currentHandPosition(i);
+      const toReal = real.clone().sub(head);
+      if (real.distanceTo(this.lastHand[i]) < 0.25) continue;
+      if (toReal.lengthSq() > 1e-8 && this.physics.raycast(head, toReal, toReal.length(), this.filter)) continue;
+      this.lastHand[i].copy(real);
+      this.wasTouching[i] = false;
+    }
   }
 
   gripFor(i) {
@@ -196,7 +231,7 @@ export default class GorillaPlayer extends Component {
     // seconds to download), so you don't fall through a floor that isn't there yet.
     this.waitTime = (this.waitTime || 0) + dt;
     if (!headReady || (this.physics.loading && this.waitTime < 20)) {
-      for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i));
+      for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.reachableHand(this.currentHandPosition(i)));
       this.lastHeadPosition = this.headPosition();
       this.lastPosition.copy(this.object.position);
       this.velocity.set(0, 0, 0);
@@ -220,7 +255,7 @@ export default class GorillaPlayer extends Component {
     this._standSamples = 0;
     if (vr) { this.readVRHead(); this._placeVR = true; }
     else this.headOffset.set(0, this.stanceHeight, 0);
-    for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i));
+    for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.reachableHand(this.currentHandPosition(i)));
     this.lastHeadPosition = this.headPosition();
     this.lastPosition.copy(this.object.position);
     this.velocity.set(0, 0, 0);
@@ -273,15 +308,24 @@ export default class GorillaPlayer extends Component {
     this._placeVR = false;
     const head = this.headPosition();
     const hit = this.physics.raycast(head.clone().addScaledVector(UP, 0.5), DOWN, 4, this.filter);
-    if (hit && hit.normal.y > 0.6) this.object.position.y += hit.point.y + this.vrHeadHeight - head.y;
-    for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.currentHandPosition(i)).addScaledVector(UP, 0.05);
+    if (hit && hit.normal.y > 0.6) this.object.position.y += hit.point.y + this.headHeight - head.y;
+    for (let i = 0; i < 2; i++) this.lastHand[i].copy(this.reachableHand(this.currentHandPosition(i).addScaledVector(UP, 0.05)));
     this.lastHeadPosition = this.headPosition();
     this.lastPosition.copy(this.object.position);
     this.velocity.set(0, 0, 0);
   }
 
+  // VR: how high the head is held off the ground. Automatic: an avatar whose arms are as long as
+  // your (scaled) arms, standing on the ground, has its eyes this high. Arm length is estimated
+  // from your measured standing eye height.
+  get headHeight() {
+    if (this.vrHeadHeight > 0) return this.vrHeadHeight;
+    const reach = 0.4 * this.standHeight * this.vrArmScale;
+    return THREE.MathUtils.clamp(reach * (this.avatarEyePerArm || 0.79), 0.3, 2);
+  }
+
   // How far below the head the body sphere sits: in VR, so that its bottom is VR Head Height down.
-  get bodyDrop() { return this.vr ? Math.max(0, this.vrHeadHeight - this.bodyRadius) : this.bodyOffset; }
+  get bodyDrop() { return this.vr ? Math.max(0, this.headHeight - this.bodyRadius) : this.bodyOffset; }
 
   // Rotate the whole rig around the head (keeps held hands in place relative to the turn).
   turnAroundHead(angle, rotateRig) {
@@ -457,6 +501,7 @@ export default class GorillaPlayer extends Component {
     // so pushing a button never shoves the gorilla around.
     this.uiGhostT ??= [0, 0];
     const ghost = [0, 1].map((i) => (this.uiGhostT[i] = this.uiReach?.[i] ? 0.4 : Math.max(0, this.uiGhostT[i] - dt)) > 0);
+    this.rescueHands(ghost);
 
     for (let i = 0; i < 2; i++) {
       if (ghost[i]) continue;
