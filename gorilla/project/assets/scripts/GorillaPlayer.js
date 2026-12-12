@@ -9,7 +9,8 @@
 // VR works like Gorilla Tag: you have no legs. Your head is held a gorilla height off the ground,
 // so your hands reach the ground and you run on your knuckles. Player Scale makes the whole player
 // bigger (camera and eyes, head and hand movement, colliders, avatar) like scaling the rig, so you
-// don't feel tiny; your arms stay in proportion to you. Hands tap the ground with a thump and a buzz in the controller.
+// don't feel tiny; your arms stay in proportion to you. Body Scale then sizes the gorilla body (avatar
+// and its colliders) within that rig. Hands tap the ground with a thump and a buzz in the controller.
 //
 // Input:
 //   VR (standalone player → Enter VR): your real head and controllers.
@@ -57,7 +58,8 @@ export default class GorillaPlayer extends Component {
 
     snapTurnAngle: { type: 'number', default: 45, min: 0, max: 180, header: 'VR' },
     playerScale: { type: 'number', default: 1.5, min: 0.3, max: 3, step: 0.05, tooltip: 'VR: the size of the whole player (camera, eyes, hands, colliders, avatar) compared to the world. Bigger = the world looks smaller and you feel bigger. Your arms stay in proportion to you' },
-    vrHeadHeight: { type: 'number', default: 0.75, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag), before Player Scale. Lower = the ground is easier to reach' },
+    bodyScale: { type: 'number', default: 0.65, min: 0.2, max: 2, step: 0.05, tooltip: 'VR: the size of your gorilla body compared to the rig (Player Scale stays the same). Scales the avatar and the body colliders with it: the head and body spheres, the hands, and how high the head is held' },
+    vrHeadHeight: { type: 'number', default: 0.75, min: 0.3, max: 2, step: 0.01, tooltip: 'How high your head is held off the ground (like Gorilla Tag), before Player Scale and Body Scale. Lower = the ground is easier to reach' },
     tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
     tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
     tapVolume: { type: 'number', default: 0.5, min: 0, max: 2, step: 0.05 },
@@ -331,17 +333,21 @@ export default class GorillaPlayer extends Component {
 
   // VR: how big the player is (1 on desktop), and how high the head is held off the ground.
   get rigScale() { return this.vr ? this.playerScale : 1; }
-  get headHeight() { return this.vrHeadHeight * this.rigScale; }
+  // VR: the gorilla body's size (avatar and body colliders) on top of the rig (1 on desktop).
+  get bodyScaleVR() { return this.vr ? this.bodyScale : 1; }
+  get headHeight() { return this.vrHeadHeight * this.rigScale * this.bodyScaleVR; }
   // VR: the player's arm (shoulder to hand) in the game, from their measured standing eye height.
   get armLength() { return 0.4 * this.standHeight * this.rigScale; }
 
-  // Sizes that grow with the player (colliders, reach), from their values at start.
+  // Sizes that grow with the player, from their values at start: the body's colliders (head, body,
+  // hands) follow the rig and the body scale; reach, jumps and grip follow the rig.
   applyRigScale() {
-    const s = this.rigScale;
-    if (s === this._appliedScale) return;
-    this._appliedScale = s;
+    const s = this.rigScale, b = this.bodyScaleVR;
+    if (s === this._appliedScale && b === this._appliedBody) return;
+    this._appliedScale = s; this._appliedBody = b;
     this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit', 'stickMargin'].map((k) => [k, this[k]]));
-    for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s;
+    const body = new Set(['headRadius', 'bodyRadius', 'minimumRaycastDistance']);
+    for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s * (body.has(k) ? b : 1);
     if (!this.vr && this.camComp) this.camComp.entity.object.scale.setScalar(1);
   }
 

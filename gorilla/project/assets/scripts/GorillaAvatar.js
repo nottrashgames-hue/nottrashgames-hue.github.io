@@ -14,7 +14,7 @@ export default class GorillaAvatar extends Component {
   static allowMultiple = false;
   static props = {
     player: { type: 'entity', default: '', tooltip: 'The GorillaPlayer to follow (empty = nearest parent with one)' },
-    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized so its eyes are at the player\'s head height (VR Head Height × Player Scale) with its feet on the ground.' },
+    modelScale: { type: 'number', default: 0.5, min: 0.01, step: 0.01, tooltip: 'Size on desktop. In VR the avatar is sized so its eyes are at the player\'s head height (VR Head Height × Player Scale × Body Scale) with its feet on the ground.' },
     eyeOffset: { type: 'vec3', default: [0, 1.45, 0.28], tooltip: 'Where the eyes are in model space (unscaled)' },
     bodyTurnSpeed: { type: 'number', default: 540, min: 0, step: 10, tooltip: 'Degrees/second the body turns toward the head (0 = instant)' },
     headPitchLimit: { type: 'number', default: 60, min: 0, max: 90 },
@@ -174,7 +174,7 @@ export default class GorillaAvatar extends Component {
 }
 
 // ---------------------------------------------------------------- size
-// Desktop: Model Scale. VR: the eyes at the player's head height (VR Head Height × Player Scale)
+// Desktop: Model Scale. VR: the eyes at the player's head height (VR Head Height × Player Scale × Body Scale)
 // with the feet on the ground, so the avatar grows with the player. Other players' avatars use the size
 // their owner sent.
 GorillaAvatar.prototype.scaleFor = function (p) {
