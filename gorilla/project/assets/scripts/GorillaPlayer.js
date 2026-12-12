@@ -31,6 +31,7 @@ export default class GorillaPlayer extends Component {
   static props = {
     maxArmLength: { type: 'number', default: 1.5, min: 0.2, max: 3, step: 0.01, header: 'Locomotion', tooltip: 'Hands are kept within this distance of the head' },
     unStickDistance: { type: 'number', default: 1, min: 0.1, step: 0.05, tooltip: 'A stuck hand lets go when the real hand is this far from it' },
+    stickMargin: { type: 'number', default: 0.015, min: 0, max: 0.1, step: 0.005, tooltip: 'A hand on a surface stays on it until it is lifted this far off (before Player Scale), so a shaky hand sliding along the ground doesn\'t keep letting go and grabbing again' },
     velocityLimit: { type: 'number', default: 0.4, min: 0, step: 0.05, tooltip: 'Below this speed, letting go adds no momentum' },
     maxJumpSpeed: { type: 'number', default: 6.5, min: 0, step: 0.1 },
     jumpMultiplier: { type: 'number', default: 1.1, min: 0, step: 0.05 },
@@ -331,13 +332,15 @@ export default class GorillaPlayer extends Component {
   // VR: how big the player is (1 on desktop), and how high the head is held off the ground.
   get rigScale() { return this.vr ? this.playerScale : 1; }
   get headHeight() { return this.vrHeadHeight * this.rigScale; }
+  // VR: the player's arm (shoulder to hand) in the game, from their measured standing eye height.
+  get armLength() { return 0.4 * this.standHeight * this.rigScale; }
 
   // Sizes that grow with the player (colliders, reach), from their values at start.
   applyRigScale() {
     const s = this.rigScale;
     if (s === this._appliedScale) return;
     this._appliedScale = s;
-    this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit'].map((k) => [k, this[k]]));
+    this._baseSizes ??= Object.fromEntries(['headRadius', 'bodyRadius', 'minimumRaycastDistance', 'maxArmLength', 'unStickDistance', 'maxJumpSpeed', 'velocityLimit', 'stickMargin'].map((k) => [k, this[k]]));
     for (const [k, v] of Object.entries(this._baseSizes)) this[k] = v * s;
     if (!this.vr && this.camComp) this.camComp.entity.object.scale.setScalar(1);
   }
@@ -525,7 +528,10 @@ export default class GorillaPlayer extends Component {
       if (ghost[i]) continue;
       const current = this.currentHandPosition(i);
       const travel = current.clone().sub(this.lastHand[i]).add(gravityNudge);
-      const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
+      let final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
+      // A hand that was touching stays touching while it is still within Stick Margin of the surface.
+      if (!final && this.wasTouching[i] && this.stickMargin > 0 &&
+          this.physics.overlapSphere(current, this.minimumRaycastDistance + this.stickMargin, this.filter).length) final = this.lastHand[i];
       if (final) {
         if (this.wasTouching[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
         else firstIteration[i].copy(final).sub(current);
@@ -594,13 +600,16 @@ export default class GorillaPlayer extends Component {
   tapFeedback(colliding, dt) {
     this._realPrev ??= [null, null];
     this._tapT ??= [0, 0];
+    this._offT ??= [1, 1];
     for (let i = 0; i < 2; i++) {
       const real = this.currentHandPosition(i);
       const prev = this._realPrev[i];
       const speed = prev ? real.distanceTo(prev) / dt : 0;
       this._realPrev[i] = real;
       this._tapT[i] += dt;
-      if (!colliding[i] || this.wasTouching[i] || this._tapT[i] < 0.08 || speed < 0.25) continue;
+      const off = this._offT[i];
+      this._offT[i] = colliding[i] ? 0 : off + dt;
+      if (!colliding[i] || this.wasTouching[i] || this._tapT[i] < 0.08 || off < 0.06 || speed < 0.25) continue;
       this._tapT[i] = 0;
       const k = Math.min(1, speed / 4);
       if (this.tapHaptics && this.vr) {

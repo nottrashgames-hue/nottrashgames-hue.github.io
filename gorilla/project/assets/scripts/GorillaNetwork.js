@@ -9,13 +9,13 @@
 // Voice chat: your microphone is switched on when this starts (the Lobby Screen has a mute
 // button), and each player's voice plays from their avatar's head, quieter with distance.
 //
-// Each position update is 48 bytes: head position, look direction, both hand positions and
-// avatar size (VR players' avatars are sized to their real height).
+// Each position update is 52 bytes: head position, look direction, both hand positions, avatar
+// size and arm length (VR players' avatars are sized to fit them).
 import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
 import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
 
-const FLOATS = 12;
+const FLOATS = 13;
 const MIN_FLOATS = 11;   // older builds sent no size
 const NAME_RE = /[^A-Za-z0-9 _.\-]/g;
 const cleanName = (n) => String(n ?? '').replace(NAME_RE, '').replace(/\s+/g, ' ').trim().slice(0, 16) || 'Player';
@@ -182,7 +182,7 @@ export default class GorillaNetwork extends Component {
     if (local) for (const k of Object.keys(local.constructor.props)) if (k !== 'player') props[k] = local[k];
     const avatar = entity.addComponent('GorillaAvatar', props);
     const src = {
-      head: new THREE.Vector3(), yaw: 0, pitch: 0, scale: 0, lastHand: [new THREE.Vector3(), new THREE.Vector3()],
+      head: new THREE.Vector3(), yaw: 0, pitch: 0, scale: 0, armFit: 0, lastHand: [new THREE.Vector3(), new THREE.Vector3()],
       firstPerson: false, uiFirstPerson: false, vr: false,
       headPosition() { return this.head.clone(); },
     };
@@ -235,6 +235,7 @@ export default class GorillaNetwork extends Component {
         b[5] = p.lastHand[0].x; b[6] = p.lastHand[0].y; b[7] = p.lastHand[0].z;
         b[8] = p.lastHand[1].x; b[9] = p.lastHand[1].y; b[10] = p.lastHand[1].z;
         b[11] = this.localAvatar?.currentScale || 0;
+        b[12] = this.localAvatar?.armFit || 0;
         this.net.sendState(b.buffer.slice(0));
       }
     }
@@ -255,6 +256,8 @@ export default class GorillaNetwork extends Component {
       r.src.lastHand[1].set(lerp(8), lerp(9), lerp(10));
       const size = b.f[11];
       r.src.scale = size > 0.05 && size < 5 ? size : 0;
+      const fit = b.f[12];
+      r.src.armFit = fit > 0.2 && fit < 3 ? fit : 0;
       r.entity.object.visible = true;
       if (r.tag) { r.tag.visible = true; r.tag.position.copy(r.src.head).y += this.nameHeight; }
       if (r.voice) r.voice.sound.position.copy(r.src.head);

@@ -33,6 +33,7 @@ export default class GorillaAvatar extends Component {
     handLift: { type: 'number', default: 0.03, min: -0.2, max: 0.2, step: 0.005, tooltip: 'Raise the visual hands so they sit on surfaces instead of in them' },
     forearmRoll: { type: 'number', default: 0.75, min: 0, max: 1, step: 0.05, tooltip: 'VR: how much of a hand roll the forearm does (like a real arm). The rest happens at the wrist; all at the wrist pinches it' },
     wristBendLimit: { type: 'number', default: 70, min: 10, max: 120, step: 1, tooltip: 'VR: the furthest the wrist bends (degrees), so hands never fold back unnaturally' },
+    fitArmsInVR: { type: 'bool', default: true, tooltip: 'VR: the avatar\'s arms are made the length of the player\'s arms (real arm × Player Scale), so your arms fill the model\'s arms and you don\'t feel small inside it' },
 
     tintMaterial: { type: 'string', default: 'Body', header: 'Player Colour', tooltip: 'Material that takes the player\'s chosen colour (empty = none). Your own avatar uses your saved colour; other players\' avatars use theirs.' },
   };
@@ -90,7 +91,7 @@ export default class GorillaAvatar extends Component {
     const arm = (u, f, h, hint) => {
       const bones = [find(u), find(f), find(h)];
       if (bones.some((b) => !b)) return null;
-      return { upper: bones[0], fore: bones[1], hand: bones[2], rest: bones.map((b) => b.quaternion.clone()), hint };
+      return { upper: bones[0], fore: bones[1], hand: bones[2], rest: bones.map((b) => b.quaternion.clone()), restPos: [bones[1].position.clone(), bones[2].position.clone()], hint };
     };
     this.arms = [
       arm(this.leftUpperArm, this.leftForearm, this.leftHand, 'leftElbowHint'),
@@ -98,6 +99,34 @@ export default class GorillaAvatar extends Component {
     ];
     this.head = find(this.headBone);
     this.headRest = this.head?.quaternion.clone();
+
+    // The model's arm length (shoulder → elbow → hand, model units), to fit its arms to the player's.
+    this.object.updateMatrixWorld(true);
+    const unit = this.object.getWorldScale(new THREE.Vector3()).x || 1;
+    const lens = this.arms.filter(Boolean).map((a) => {
+      const [u, f, h] = [a.upper, a.fore, a.hand].map((b) => b.getWorldPosition(new THREE.Vector3()));
+      return (u.distanceTo(f) + f.distanceTo(h)) / unit;
+    });
+    this.modelArm = lens.length ? Math.max(...lens) : 0;
+    // the right shoulder relative to the eyes (model units, model faces +Z)
+    const r = this.arms[1] || this.arms[0];
+    this.shoulderFromEye = r ? this.object.worldToLocal(r.upper.getWorldPosition(new THREE.Vector3())).sub(new THREE.Vector3().fromArray(this.eyeOffset)) : null;
+  }
+
+  // How much the arm bones are lengthened (>1) or shortened (<1) so the avatar's arms are the
+  // player's arms. Other players' avatars use what their owner sent.
+  armFitFor(p, s) {
+    if (this.remoteSource) return p.armFit > 0 ? p.armFit : 1;
+    if (!p.vr || !this.fitArmsInVR || !(this.modelArm > 0) || !(p.armLength > 0)) return 1;
+    // The player's arm, plus how far the model's shoulder is from where the player's shoulder is
+    // (gorilla shoulders sit lower), so the avatar's hands reach wherever the player's hands go.
+    let want = p.armLength;
+    if (this.shoulderFromEye) {
+      const k = p.armLength / 0.64;   // a person's shoulder sits ~0.19 m to the side, 0.25 m below and 0.06 m behind the eyes
+      const yours = new THREE.Vector3(Math.sign(this.shoulderFromEye.x || -1) * 0.19, -0.25, -0.06).multiplyScalar(k);
+      want += this.shoulderFromEye.clone().multiplyScalar(s).distanceTo(yours);
+    }
+    return THREE.MathUtils.clamp(want / (this.modelArm * s), 0.3, 2);
   }
 
   lateUpdate(dt) {
@@ -119,8 +148,12 @@ export default class GorillaAvatar extends Component {
     this.entity.setWorldPose(p.headPosition().sub(eye), q);
     this.object.scale.setScalar(s);
 
-    // Reset to the bind pose, then pose the head and solve the arms.
-    for (const a of this.arms) if (a) { a.upper.quaternion.copy(a.rest[0]); a.fore.quaternion.copy(a.rest[1]); a.hand.quaternion.copy(a.rest[2]); }
+    // Reset to the bind pose (arms fitted to the player's length), then pose the head and solve the arms.
+    const k = this.armFit = this.armFitFor(p, s);
+    for (const a of this.arms) if (a) {
+      a.upper.quaternion.copy(a.rest[0]); a.fore.quaternion.copy(a.rest[1]); a.hand.quaternion.copy(a.rest[2]);
+      a.fore.position.copy(a.restPos[0]).multiplyScalar(k); a.hand.position.copy(a.restPos[1]).multiplyScalar(k);
+    }
     if (this.head) {
       const pitch = THREE.MathUtils.clamp(-p.pitch, -this.headPitchLimit * D2R, this.headPitchLimit * D2R);
       const yawOff = Math.atan2(Math.sin(target - this.bodyYaw), Math.cos(target - this.bodyYaw));
