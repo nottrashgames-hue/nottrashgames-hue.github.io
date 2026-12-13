@@ -418,6 +418,7 @@ export function drawIcon(ctx, name, x, y, size, color) {
     case 'grid': for (const k of [-1, 0, 1]) { ctx.moveTo(k * s * 0.6, -s * 0.9); ctx.lineTo(k * s * 0.6, s * 0.9); ctx.moveTo(-s * 0.9, k * s * 0.6); ctx.lineTo(s * 0.9, k * s * 0.6); } ctx.stroke(); break;
     case 'upload': ctx.moveTo(0, s * 0.5); ctx.lineTo(0, -s * 0.85); ctx.moveTo(-s * 0.55, -s * 0.3); ctx.lineTo(0, -s * 0.85); ctx.lineTo(s * 0.55, -s * 0.3); ctx.moveTo(-s * 0.85, s * 0.45); ctx.lineTo(-s * 0.85, s * 0.9); ctx.lineTo(s * 0.85, s * 0.9); ctx.lineTo(s * 0.85, s * 0.45); ctx.stroke(); break;
     case 'save': ctx.moveTo(0, -s * 0.9); ctx.lineTo(0, s * 0.35); ctx.moveTo(-s * 0.5, -s * 0.15); ctx.lineTo(0, s * 0.35); ctx.lineTo(s * 0.5, -s * 0.15); ctx.moveTo(-s * 0.85, s * 0.45); ctx.lineTo(-s * 0.85, s * 0.9); ctx.lineTo(s * 0.85, s * 0.9); ctx.lineTo(s * 0.85, s * 0.45); ctx.stroke(); break;
+    case 'stop': ctx.rect(-s * 0.6, -s * 0.6, s * 1.2, s * 1.2); ctx.fill(); break;
     case 'close': ctx.moveTo(-s * 0.7, -s * 0.7); ctx.lineTo(s * 0.7, s * 0.7); ctx.moveTo(s * 0.7, -s * 0.7); ctx.lineTo(-s * 0.7, s * 0.7); ctx.stroke(); break;
     case 'person': ctx.arc(0, -s * 0.45, s * 0.38, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.ellipse(0, s * 0.65, s * 0.72, s * 0.45, 0, Math.PI, 0); ctx.fill(); break;
     case 'clock': ctx.arc(0, 0, s * 0.85, 0, Math.PI * 2); ctx.moveTo(0, -s * 0.5); ctx.lineTo(0, 0); ctx.lineTo(s * 0.35, s * 0.2); ctx.stroke(); break;

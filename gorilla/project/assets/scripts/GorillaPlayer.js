@@ -137,7 +137,7 @@ export default class GorillaPlayer extends Component {
 
   setupXR() {
     const xr = this.engine.renderer.xr;
-    const wake = () => { const ac = (GorillaPlayer.audio ||= new AudioContext()); if (ac.state !== 'running') ac.resume().catch(() => {}); if (this.tapSounds) this.loadTaps(ac); };
+    const wake = () => { const ac = (GorillaPlayer.audio ||= (window.canopyAudio ||= new AudioContext())); if (ac.state !== 'running') ac.resume().catch(() => {}); if (this.tapSounds) this.loadTaps(ac); };
     if (!GorillaPlayer._wakeHooked) {
       GorillaPlayer._wakeHooked = true;
       for (const e of ['pointerdown', 'keydown']) window.addEventListener(e, wake, true);
@@ -695,7 +695,7 @@ export default class GorillaPlayer extends Component {
 
   playTap(k, i) {
     try {
-      const ac = (GorillaPlayer.audio ||= new AudioContext());
+      const ac = (GorillaPlayer.audio ||= (window.canopyAudio ||= new AudioContext()));
       if (ac.state !== 'running') { ac.resume().catch(() => {}); if (ac.state !== 'running') return; }
       const t = ac.currentTime;
       const taps = this.loadTaps(ac);

@@ -67,7 +67,7 @@ async function ensureProfileOnline(engine) {
 }
 function beep(freq = 660, time = 0.12, vol = 0.15, type = 'square') {
   try {
-    const ac = (beep.ac ||= new AudioContext());
+    const ac = (window.canopyAudio ||= new AudioContext());   // shared, so the camera can record it
     if (ac.state === 'suspended') ac.resume();
     const o = ac.createOscillator(), g = ac.createGain();
     o.type = type; o.frequency.value = freq;
@@ -415,7 +415,7 @@ export class MapBrowser extends TouchPanel {
   };
 
   onAttach() {
-    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.mineTab = 'saved'; this.page = 0;
+    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.page = 0;
     this.status = ''; this.loading = false; this.confirm = null; this.busy = false; this.counts = {};
     super.onAttach();
     this.open = !this.openFromMenu;
@@ -446,7 +446,6 @@ export class MapBrowser extends TouchPanel {
     this.view = view;
     this.page = 0;
     this.confirm = null;
-    if (view === 'mine') this.mineTab = 'saved';
     this.mesh.visible = true;
     this.handLock = [true, true];     // the hand that pressed the menu button doesn't also press a map
     this._poked = [true, true];
@@ -504,7 +503,18 @@ export class MapBrowser extends TouchPanel {
     this.layout(); this.draw();
   }
 
-  get list() { return this.view !== 'mine' ? this.maps : this.mineTab === 'saved' ? this.saved : this.mine; }
+  get list() { return this.view !== 'mine' ? this.maps : this.myMaps; }
+
+  // your maps in one list: everything saved on this device, plus published maps with no copy here
+  get myMaps() {
+    const here = new Set(this.saved.map((m) => m.publishedId).filter(Boolean));
+    const online = new Map(this.mine.map((m) => [m.id, m]));
+    const out = this.saved.map((m) => ({ ...m, online: m.publishedId ? online.get(m.publishedId) || null : null }));
+    for (const m of this.mine) if (!here.has(m.id)) {
+      out.push({ id: 'online:' + m.id, remote: true, title: m.title, publishedId: m.id, online: m, updated: Date.parse(m.updated_at || m.created_at) || 0, shapeCount: Number(m.shapes) || 0 });
+    }
+    return out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  }
 
   order() {
     const n = (m) => this.counts?.[m.id] || 0;
@@ -530,22 +540,16 @@ export class MapBrowser extends TouchPanel {
       els.push({ id: 'tab:new', label: 'New', color: GREY, rect: [W - pad - 22 - 6 - 56, 11, 56, 20] });
     } else {
       els.push({ id: 'newmap', label: 'New map', icon: 'plus', color: BLUE, rect: [W - pad - 22 - 6 - 82, 11, 82, 20] });
-      els.push({ id: 'mtab:saved', label: `Saved  ${this.saved.length}`, color: GREY, rect: [78, 11, 56, 20] });
-      els.push({ id: 'mtab:published', label: `Online  ${this.mine.length}`, color: GREY, rect: [138, 11, 56, 20] });
     }
     // rows
     const top = 44, rh = 32, list = this.list.slice(this.page * this.perPage, (this.page + 1) * this.perPage);
     list.forEach((m, i) => {
       const y = top + i * (rh + 5);
       if (this.view === 'all') els.push({ id: 'map:' + m.id, map: m, rect: [pad, y, W - pad * 2, rh] });
-      else if (this.mineTab === 'saved') {
+      else {
         els.push({ id: 'srow:' + m.id, local: m, button: false, rect: [pad, y, W - pad * 2, rh] });
         els.push({ id: 'sdel:' + m.id, local: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55), rect: [W - pad - 6 - 26, y + 6, 26, rh - 12] });
         els.push({ id: 'open:' + m.id, local: m, label: 'Open', icon: 'edit', color: GREY, rect: [W - pad - 6 - 26 - 6 - 58, y + 6, 58, rh - 12] });
-      } else {
-        els.push({ id: 'row:' + m.id, map: m, button: false, rect: [pad, y, W - pad * 2, rh] });
-        els.push({ id: 'del:' + m.id, map: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55), rect: [W - pad - 6 - 26, y + 6, 26, rh - 12] });
-        els.push({ id: 'edit:' + m.id, map: m, label: 'Edit', icon: 'edit', color: GREY, rect: [W - pad - 6 - 26 - 6 - 58, y + 6, 58, rh - 12] });
       }
     });
     // footer
@@ -559,7 +563,12 @@ export class MapBrowser extends TouchPanel {
   drawContent(ctx, W, H) {
     const pad = 12;
     const title = this.view === 'mine' ? 'My maps' : 'Maps';
-    const tw = this.text(title, pad, 21, { size: 9, weight: 700, maxWidth: 62 });
+    const tw = this.text(title, pad, 21, { size: 9, weight: 700 });
+    if (this.view === 'mine') {   // what the two symbols mean
+      let x = pad + tw + 10;
+      x += this.statusIcon(x + 5, 21.5, true, 4.5) + 3; x += this.text('Published', x + 7, 21.5, { size: 4.2, weight: 500, color: LIGHT }) + 15;
+      this.statusIcon(x + 5, 21.5, false, 4.5); this.text(`Only on this ${DEVICE}`, x + 13, 21.5, { size: 4.2, weight: 500, color: LIGHT });
+    }
     if (this.view === 'all') {
       const online = Object.values(this.counts || {}).reduce((a, b) => a + b, 0);
       const sub = this.net?.status === 'online' ? `${online} playing now` : this.net?.status === 'connecting' ? 'Connecting…' : 'Offline';
@@ -568,7 +577,6 @@ export class MapBrowser extends TouchPanel {
     }
 
     for (const e of this.elements) {
-      if (e.id.startsWith('mtab:')) { const on = this.mineTab === e.id.slice(5); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
       if (e.id.startsWith('srow:')) { this.drawSavedRow(e); continue; }
       if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
       if (e.id.startsWith('map:')) { this.drawMapRow(e); continue; }
@@ -582,11 +590,9 @@ export class MapBrowser extends TouchPanel {
     if (!this.confirm && !this.list.length) {
       const cy = 44 + (H - 44 - 40) / 2;
       let head, body;
-      const savedTab = this.view === 'mine' && this.mineTab === 'saved';
-      if (this.loading && !savedTab) { head = 'Loading maps…'; body = ''; }
-      else if (this.status && !savedTab) { head = 'Something went wrong'; body = this.status; }
-      else if (this.view === 'mine' && this.mineTab === 'saved') { head = `No maps saved on this ${DEVICE}`; body = 'Press New map to start building.'; }
-      else if (this.view === 'mine') { head = "You haven't published a map yet"; body = 'Open a saved map and publish it from the Map tab.'; }
+      if (this.loading) { head = 'Loading maps…'; body = ''; }
+      else if (this.status) { head = 'Something went wrong'; body = this.status; }
+      else if (this.view === 'mine') { head = 'No maps yet'; body = 'Press New map to start building.'; }
       else { head = 'No maps yet'; body = 'Press Create on the menu to build the first one.'; }
       this.text(head, W / 2, cy - 5, { size: 6, weight: 700, align: 'center', maxWidth: W - 40 });
       if (body) this.text(body, W / 2, cy + 8, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
@@ -612,17 +618,32 @@ export class MapBrowser extends TouchPanel {
     this.text(`${m.runners || 0} ${Number(m.runners) === 1 ? 'runner' : 'runners'}`, x + w - 10, y + 22.5, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
   }
 
-  drawSavedRow(e) {
-    const [x, y, w, h] = e.rect, m = e.local, { ctx } = this;
-    this.box(x, y, w, h, { fill: PALETTE.slate, radius: 7 });
-    const tw = this.text(m.title?.trim() || 'Untitled map', x + 10, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 150, color: m.title?.trim() ? PALETTE.white : LIGHT });
-    if (m.publishedId) {   // a small "online" tag
-      const px = x + 10 + tw + 6, py = y + 6.5, pw = 28, ph = 10;
-      ctx.fillStyle = 'rgba(90,169,255,0.16)'; roundRect(ctx, px, py, pw, ph, ph / 2); ctx.fill();
-      this.text('Online', px + pw / 2, py + ph / 2, { size: 3.5, weight: 700, align: 'center', color: PALETTE.sky });
+  // published: a filled blue circle with a check. Only on this device: an empty ring.
+  statusIcon(cx, cy, published, r = 5) {
+    const { ctx } = this;
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    if (published) {
+      ctx.fillStyle = PALETTE.blue; ctx.fill();
+      ctx.beginPath(); ctx.moveTo(cx - r * 0.45, cy + r * 0.02); ctx.lineTo(cx - r * 0.1, cy + r * 0.38); ctx.lineTo(cx + r * 0.5, cy - r * 0.35);
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = Math.max(0.9, r * 0.26); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
+    } else {
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = Math.max(0.9, r * 0.22); ctx.stroke();
     }
-    const shapes = m.map?.shapes?.length || 0;
-    this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  edited ${timeAgo(m.updated)}`, x + 10, y + 22.5, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w - 120 });
+    return r * 2;
+  }
+
+  drawSavedRow(e) {
+    const [x, y, w, h] = e.rect, m = e.local;
+    this.box(x, y, w, h, { fill: PALETTE.slate, radius: 7 });
+    const published = !!m.publishedId;
+    this.statusIcon(x + 14, y + h / 2, published, 5.5);
+    const named = m.title?.trim();
+    this.text(named || 'Untitled map', x + 26, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 140, color: named ? PALETTE.white : LIGHT });
+    const shapes = m.remote ? m.shapeCount : m.map?.shapes?.length || 0;
+    const bits = [published ? 'Published' : `Only on this ${DEVICE}`, `${shapes} ${shapes === 1 ? 'shape' : 'shapes'}`];
+    if (m.online?.best_ms) bits.push(`best ${formatTime(m.online.best_ms)}`);
+    else bits.push(`edited ${timeAgo(m.updated)}`);
+    this.text(bits.join('  ·  '), x + 26, y + 22.5, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w - 140 });
   }
 
   drawMineRow(e) {
@@ -641,8 +662,8 @@ export class MapBrowser extends TouchPanel {
     this.box(dx, dy, dw, dh, { fill: PALETTE.slate, radius: 10, edge: 'rgba(255,255,255,0.12)' });
     const c = this.confirm, dw2 = 236;
     const lines = c.kind === 'local'
-      ? [`It's removed from this ${DEVICE}.`, c.online ? "The published copy stays online. This can't be undone." : "This can't be undone."]
-      : ['It disappears for everyone, along with its leaderboard.', `Your saved copy on this ${DEVICE} stays. This can't be undone.`];
+      ? [`It's removed from this ${DEVICE}.`, "This can't be undone."]
+      : [`It's taken offline for everyone, with its leaderboard, and removed from this ${DEVICE}.`, "This can't be undone."];
     this.text(`Delete “${c.title?.trim() || 'Untitled map'}”?`, dx + 14, dy + 17, { size: 6.2, weight: 700, maxWidth: dw2 - 28 });
     this.text(lines[0], dx + 14, dy + 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: dw2 - 28 });
     this.text(c.error || lines[1], dx + 14, dy + 44, { size: 4.2, weight: 500, color: this.confirm.error ? '#ff8a8f' : LIGHT, maxWidth: dw - 28 });
@@ -653,15 +674,14 @@ export class MapBrowser extends TouchPanel {
     const id = e.id;
     if (id.startsWith('tab:')) { this.sort = id.slice(4); this.page = 0; this.fetch(); return; }
     if (id === 'refresh') { this.fetch(); return; }
-    if (id.startsWith('mtab:')) { this.mineTab = id.slice(5); this.page = 0; this.layout(); return; }
     if (id === 'prev') this.page = Math.max(0, this.page - 1);
     else if (id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
     else if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
     else if (id === 'newmap') this.openMaker({ mode: 'new' });
     else if (id.startsWith('edit:')) this.openMaker({ mode: 'edit', id: e.map.id, title: e.map.title });
-    else if (id.startsWith('open:')) this.openMaker({ mode: 'local', localId: e.local.id });
+    else if (id.startsWith('open:')) this.openMaker(e.local.remote ? { mode: 'edit', id: e.local.publishedId, title: e.local.title } : { mode: 'local', localId: e.local.id });
     else if (id.startsWith('del:')) this.confirm = { kind: 'online', id: e.map.id, title: e.map.title };
-    else if (id.startsWith('sdel:')) this.confirm = { kind: 'local', id: e.local.id, title: e.local.title, online: !!e.local.publishedId };
+    else if (id.startsWith('sdel:')) this.confirm = { kind: e.local.publishedId ? 'online' : 'local', id: e.local.publishedId || e.local.id, localId: e.local.remote ? null : e.local.id, title: e.local.title };
     else if (id === 'cancel') this.confirm = null;
     else if (id === 'reallydelete') this.deleteMap();
     else if (e.map && id.startsWith('map:')) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
@@ -679,8 +699,9 @@ export class MapBrowser extends TouchPanel {
         const p = await ensureProfileOnline(this.engine);
         await this.engine.cloud.rpc('delete_map', { p_player: p.id, p_secret: p.secret, p_map: c.id });
         this.mine = this.mine.filter((m) => m.id !== c.id);
-        const copy = LocalMaps.byPublished(c.id);    // the saved copy is no longer online
-        if (copy) LocalMaps.put({ ...copy, publishedId: null, updated: copy.updated });
+        if (c.localId) LocalMaps.remove(c.localId);
+        const copy = LocalMaps.byPublished(c.id);
+        if (copy) LocalMaps.remove(copy.id);
       }
       this.saved = LocalMaps.all();
       this.confirm = null;

@@ -176,6 +176,15 @@
             ],
             "showDebug": false
           }
+        },
+        {
+          "type": "CameraTool",
+          "enabled": true,
+          "props": {
+            "desktopKey": "KeyP",
+            "selfieDistance": 1.3,
+            "videoBitrate": 6
+          }
         }
       ]
     },
