@@ -104,6 +104,57 @@ function makeLabel(text, color = '#ffffff', height = 0.22) {
   return s;
 }
 
+// ---------------------------------------------------------------- maps saved on this device
+// Every map you make lives here first (localStorage, so on a Quest it stays on the headset).
+// { id, title, map, testMs, testedSig, publishedId, updated }. publishedId: the online copy, if any.
+const LOCAL_KEY = 'canopy.localMaps';
+const DEVICE = /OculusBrowser|Quest|Pico/i.test(navigator.userAgent) || /Android/i.test(navigator.userAgent) ? 'headset' : 'device';
+const LocalMaps = {
+  all() {
+    let list;
+    try { list = JSON.parse(localStorage.getItem(LOCAL_KEY) || 'null'); } catch { list = null; }
+    if (!Array.isArray(list)) { list = this.migrate(); this.write(list); }
+    return list.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  },
+  get(id) { return this.all().find((m) => m.id === id) || null; },
+  byPublished(id) { return this.all().find((m) => m.publishedId === id) || null; },
+  put(entry) {
+    const list = this.all().filter((m) => m.id !== entry.id);
+    list.unshift({ ...entry, updated: Date.now() });
+    return this.write(list);
+  },
+  remove(id) { return this.write(this.all().filter((m) => m.id !== id)); },
+  write(list) {
+    try { localStorage.setItem(LOCAL_KEY, JSON.stringify(list)); return true; } catch { return false; }
+  },
+  newId() { return 'local-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); },
+  blank() { return { id: this.newId(), title: '', map: emptyMap(), testMs: null, testedSig: null, publishedId: null }; },
+  // the drafts from before maps were kept as a list
+  migrate() {
+    const out = [];
+    const take = (raw, publishedId = null) => {
+      try {
+        const d = JSON.parse(raw || 'null');
+        if (d?.map) out.push({ id: this.newId(), title: d.title || '', map: d.map, testMs: d.testMs ?? null, testedSig: d.testedSig ?? null, publishedId, updated: Date.now() - out.length });
+      } catch { /* ignore */ }
+    };
+    take(localStorage.getItem(DRAFT_KEY));
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k?.startsWith('canopy.mapEdit.')) take(localStorage.getItem(k), k.slice('canopy.mapEdit.'.length));
+    }
+    return out;
+  },
+};
+function timeAgo(t) {
+  const s = Math.max(0, (Date.now() - (t || 0)) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const d = Math.floor(s / 86400);
+  return d === 1 ? 'yesterday' : `${d} days ago`;
+}
+
 // ================================================================= the map in the scene
 // Builds a map's shapes (with colliders) and its spawn / start / finish markers as entities.
 class MapWorld {
@@ -352,7 +403,7 @@ function spawnPanel(scene, Cls, name, props, pos, lookAt) {
 }
 
 // ================================================================= Map Browser
-// PLAY: every published map. CREATE: your own maps, each with Edit and Delete, and New map.
+// PLAY: every published map. CREATE: your maps, saved on this device and published, with New map.
 export class MapBrowser extends TouchPanel {
   static category = 'Speedrun';
   static allowMultiple = false;
@@ -364,7 +415,7 @@ export class MapBrowser extends TouchPanel {
   };
 
   onAttach() {
-    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.page = 0;
+    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.mineTab = 'saved'; this.page = 0;
     this.status = ''; this.loading = false; this.confirm = null; this.busy = false; this.counts = {};
     super.onAttach();
     this.open = !this.openFromMenu;
@@ -395,6 +446,7 @@ export class MapBrowser extends TouchPanel {
     this.view = view;
     this.page = 0;
     this.confirm = null;
+    if (view === 'mine') this.mineTab = 'saved';
     this.mesh.visible = true;
     this.handLock = [true, true];     // the hand that pressed the menu button doesn't also press a map
     this._poked = [true, true];
@@ -437,6 +489,7 @@ export class MapBrowser extends TouchPanel {
   onDetach() { for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); super.onDetach(); }
 
   async fetch() {
+    this.saved = LocalMaps.all();
     this.loading = true; this.status = '';
     this.layout(); this.draw();
     try {
@@ -451,7 +504,7 @@ export class MapBrowser extends TouchPanel {
     this.layout(); this.draw();
   }
 
-  get list() { return this.view === 'mine' ? this.mine : this.maps; }
+  get list() { return this.view !== 'mine' ? this.maps : this.mineTab === 'saved' ? this.saved : this.mine; }
 
   order() {
     const n = (m) => this.counts?.[m.id] || 0;
@@ -464,7 +517,7 @@ export class MapBrowser extends TouchPanel {
   layout() {
     const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
     if (this.confirm) {
-      const dw = 230, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2, bw = (dw - 36) / 2;
+      const dw = 236, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2, bw = (dw - 36) / 2;
       els.push({ id: 'cancel', label: 'Cancel', color: GREY, rect: [dx + 12, dy + dh - 32, bw, 22] });
       els.push({ id: 'reallydelete', label: this.busy ? 'Deleting…' : 'Delete', color: RED, rect: [dx + 24 + bw, dy + dh - 32, bw, 22], disabled: this.busy });
       this.elements = els;
@@ -477,13 +530,19 @@ export class MapBrowser extends TouchPanel {
       els.push({ id: 'tab:new', label: 'New', color: GREY, rect: [W - pad - 22 - 6 - 56, 11, 56, 20] });
     } else {
       els.push({ id: 'newmap', label: 'New map', icon: 'plus', color: BLUE, rect: [W - pad - 22 - 6 - 82, 11, 82, 20] });
+      els.push({ id: 'mtab:saved', label: `Saved  ${this.saved.length}`, color: GREY, rect: [78, 11, 56, 20] });
+      els.push({ id: 'mtab:published', label: `Online  ${this.mine.length}`, color: GREY, rect: [138, 11, 56, 20] });
     }
     // rows
     const top = 44, rh = 32, list = this.list.slice(this.page * this.perPage, (this.page + 1) * this.perPage);
     list.forEach((m, i) => {
       const y = top + i * (rh + 5);
       if (this.view === 'all') els.push({ id: 'map:' + m.id, map: m, rect: [pad, y, W - pad * 2, rh] });
-      else {
+      else if (this.mineTab === 'saved') {
+        els.push({ id: 'srow:' + m.id, local: m, button: false, rect: [pad, y, W - pad * 2, rh] });
+        els.push({ id: 'sdel:' + m.id, local: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55), rect: [W - pad - 6 - 26, y + 6, 26, rh - 12] });
+        els.push({ id: 'open:' + m.id, local: m, label: 'Open', icon: 'edit', color: GREY, rect: [W - pad - 6 - 26 - 6 - 58, y + 6, 58, rh - 12] });
+      } else {
         els.push({ id: 'row:' + m.id, map: m, button: false, rect: [pad, y, W - pad * 2, rh] });
         els.push({ id: 'del:' + m.id, map: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55), rect: [W - pad - 6 - 26, y + 6, 26, rh - 12] });
         els.push({ id: 'edit:' + m.id, map: m, label: 'Edit', icon: 'edit', color: GREY, rect: [W - pad - 6 - 26 - 6 - 58, y + 6, 58, rh - 12] });
@@ -500,13 +559,17 @@ export class MapBrowser extends TouchPanel {
   drawContent(ctx, W, H) {
     const pad = 12;
     const title = this.view === 'mine' ? 'My maps' : 'Maps';
-    const tw = this.text(title, pad, 21, { size: 9, weight: 700 });
-    const online = Object.values(this.counts || {}).reduce((a, b) => a + b, 0);
-    const sub = this.view === 'mine' ? `${this.mine.length} published` : this.net?.status === 'online' ? `${online} playing now` : this.net?.status === 'connecting' ? 'Connecting…' : 'Offline';
-    if (this.view === 'all' && online > 0) { ctx.beginPath(); ctx.arc(pad + tw + 10, 21, 2.2, 0, Math.PI * 2); ctx.fillStyle = GREEN; ctx.fill(); }
-    this.text(sub, pad + tw + (this.view === 'all' && online > 0 ? 16 : 9), 21.5, { size: 4.6, weight: 500, color: LIGHT });
+    const tw = this.text(title, pad, 21, { size: 9, weight: 700, maxWidth: 62 });
+    if (this.view === 'all') {
+      const online = Object.values(this.counts || {}).reduce((a, b) => a + b, 0);
+      const sub = this.net?.status === 'online' ? `${online} playing now` : this.net?.status === 'connecting' ? 'Connecting…' : 'Offline';
+      if (online > 0) { ctx.beginPath(); ctx.arc(pad + tw + 10, 21, 2.2, 0, Math.PI * 2); ctx.fillStyle = GREEN; ctx.fill(); }
+      this.text(sub, pad + tw + (online > 0 ? 16 : 9), 21.5, { size: 4.6, weight: 500, color: LIGHT });
+    }
 
     for (const e of this.elements) {
+      if (e.id.startsWith('mtab:')) { const on = this.mineTab === e.id.slice(5); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
+      if (e.id.startsWith('srow:')) { this.drawSavedRow(e); continue; }
       if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
       if (e.id.startsWith('map:')) { this.drawMapRow(e); continue; }
       if (e.id.startsWith('row:')) { this.drawMineRow(e); continue; }
@@ -519,9 +582,11 @@ export class MapBrowser extends TouchPanel {
     if (!this.confirm && !this.list.length) {
       const cy = 44 + (H - 44 - 40) / 2;
       let head, body;
-      if (this.loading) { head = 'Loading maps…'; body = ''; }
-      else if (this.status) { head = 'Something went wrong'; body = this.status; }
-      else if (this.view === 'mine') { head = "You haven't published a map yet"; body = 'Press New map to start building.'; }
+      const savedTab = this.view === 'mine' && this.mineTab === 'saved';
+      if (this.loading && !savedTab) { head = 'Loading maps…'; body = ''; }
+      else if (this.status && !savedTab) { head = 'Something went wrong'; body = this.status; }
+      else if (this.view === 'mine' && this.mineTab === 'saved') { head = `No maps saved on this ${DEVICE}`; body = 'Press New map to start building.'; }
+      else if (this.view === 'mine') { head = "You haven't published a map yet"; body = 'Open a saved map and publish it from the Map tab.'; }
       else { head = 'No maps yet'; body = 'Press Create on the menu to build the first one.'; }
       this.text(head, W / 2, cy - 5, { size: 6, weight: 700, align: 'center', maxWidth: W - 40 });
       if (body) this.text(body, W / 2, cy + 8, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
@@ -547,6 +612,19 @@ export class MapBrowser extends TouchPanel {
     this.text(`${m.runners || 0} ${Number(m.runners) === 1 ? 'runner' : 'runners'}`, x + w - 10, y + 22.5, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
   }
 
+  drawSavedRow(e) {
+    const [x, y, w, h] = e.rect, m = e.local, { ctx } = this;
+    this.box(x, y, w, h, { fill: PALETTE.slate, radius: 7 });
+    const tw = this.text(m.title?.trim() || 'Untitled map', x + 10, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 150, color: m.title?.trim() ? PALETTE.white : LIGHT });
+    if (m.publishedId) {   // a small "online" tag
+      const px = x + 10 + tw + 6, py = y + 6.5, pw = 28, ph = 10;
+      ctx.fillStyle = 'rgba(90,169,255,0.16)'; roundRect(ctx, px, py, pw, ph, ph / 2); ctx.fill();
+      this.text('Online', px + pw / 2, py + ph / 2, { size: 3.5, weight: 700, align: 'center', color: PALETTE.sky });
+    }
+    const shapes = m.map?.shapes?.length || 0;
+    this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  edited ${timeAgo(m.updated)}`, x + 10, y + 22.5, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w - 120 });
+  }
+
   drawMineRow(e) {
     const [x, y, w, h] = e.rect, m = e.map;
     this.box(x, y, w, h, { fill: PALETTE.slate, radius: 7 });
@@ -559,11 +637,15 @@ export class MapBrowser extends TouchPanel {
   drawConfirm(ctx, W, H) {
     ctx.fillStyle = 'rgba(5,6,8,0.62)';
     roundRect(ctx, 0, 0, W, H, 12); ctx.fill();
-    const dw = 230, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2;
+    const dw = 236, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2;
     this.box(dx, dy, dw, dh, { fill: PALETTE.slate, radius: 10, edge: 'rgba(255,255,255,0.12)' });
-    this.text(`Delete “${this.confirm.title || 'Untitled'}”?`, dx + 14, dy + 17, { size: 6.2, weight: 700, maxWidth: dw - 28 });
-    this.text('It disappears for everyone, along with its leaderboard.', dx + 14, dy + 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: dw - 28 });
-    this.text(this.confirm.error || "This can't be undone.", dx + 14, dy + 44, { size: 4.2, weight: 500, color: this.confirm.error ? '#ff8a8f' : LIGHT, maxWidth: dw - 28 });
+    const c = this.confirm, dw2 = 236;
+    const lines = c.kind === 'local'
+      ? [`It's removed from this ${DEVICE}.`, c.online ? "The published copy stays online. This can't be undone." : "This can't be undone."]
+      : ['It disappears for everyone, along with its leaderboard.', `Your saved copy on this ${DEVICE} stays. This can't be undone.`];
+    this.text(`Delete “${c.title?.trim() || 'Untitled map'}”?`, dx + 14, dy + 17, { size: 6.2, weight: 700, maxWidth: dw2 - 28 });
+    this.text(lines[0], dx + 14, dy + 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: dw2 - 28 });
+    this.text(c.error || lines[1], dx + 14, dy + 44, { size: 4.2, weight: 500, color: this.confirm.error ? '#ff8a8f' : LIGHT, maxWidth: dw - 28 });
     for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
   }
 
@@ -571,12 +653,15 @@ export class MapBrowser extends TouchPanel {
     const id = e.id;
     if (id.startsWith('tab:')) { this.sort = id.slice(4); this.page = 0; this.fetch(); return; }
     if (id === 'refresh') { this.fetch(); return; }
+    if (id.startsWith('mtab:')) { this.mineTab = id.slice(5); this.page = 0; this.layout(); return; }
     if (id === 'prev') this.page = Math.max(0, this.page - 1);
     else if (id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
     else if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
     else if (id === 'newmap') this.openMaker({ mode: 'new' });
     else if (id.startsWith('edit:')) this.openMaker({ mode: 'edit', id: e.map.id, title: e.map.title });
-    else if (id.startsWith('del:')) this.confirm = { id: e.map.id, title: e.map.title };
+    else if (id.startsWith('open:')) this.openMaker({ mode: 'local', localId: e.local.id });
+    else if (id.startsWith('del:')) this.confirm = { kind: 'online', id: e.map.id, title: e.map.title };
+    else if (id.startsWith('sdel:')) this.confirm = { kind: 'local', id: e.local.id, title: e.local.title, online: !!e.local.publishedId };
     else if (id === 'cancel') this.confirm = null;
     else if (id === 'reallydelete') this.deleteMap();
     else if (e.map && id.startsWith('map:')) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
@@ -589,9 +674,15 @@ export class MapBrowser extends TouchPanel {
     this.busy = true; c.error = null;
     this.layout(); this.draw();
     try {
-      const p = await ensureProfileOnline(this.engine);
-      await this.engine.cloud.rpc('delete_map', { p_player: p.id, p_secret: p.secret, p_map: c.id });
-      this.mine = this.mine.filter((m) => m.id !== c.id);
+      if (c.kind === 'local') LocalMaps.remove(c.id);
+      else {
+        const p = await ensureProfileOnline(this.engine);
+        await this.engine.cloud.rpc('delete_map', { p_player: p.id, p_secret: p.secret, p_map: c.id });
+        this.mine = this.mine.filter((m) => m.id !== c.id);
+        const copy = LocalMaps.byPublished(c.id);    // the saved copy is no longer online
+        if (copy) LocalMaps.put({ ...copy, publishedId: null, updated: copy.updated });
+      }
+      this.saved = LocalMaps.all();
       this.confirm = null;
       this.page = Math.min(this.page, this.pages - 1);
     } catch (err) {
@@ -833,6 +924,7 @@ class MakerMenu extends TouchPanel {
     super.update(dt);
     const blink = this.page === 'publish' ? Math.floor(performance.now() / 500) % 2 : 0;
     if (blink !== this._blink) { this._blink = blink; this.draw(); }
+    if (this.savedAt && performance.now() - this.savedAt > 1500) { this.savedAt = 0; this.layout(); this.draw(); }
   }
 
   layout() {
@@ -875,7 +967,13 @@ class MakerMenu extends TouchPanel {
         { id: 'test', label: 'Test run', icon: 'play', color: GREEN, disabled: !ready },
         { id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, disabled: !m.tested },
       ], pad, W - pad, 6);
-      row(H - pad - 20, 20, [{ id: 'newmap', label: 'New map', icon: 'plus', color: GREY }, { id: 'mymaps', label: 'My maps', icon: 'grid', color: GREY }, { id: 'exit', label: 'Exit', icon: 'back', color: GREY }]);
+      const justSaved = this.savedAt && performance.now() - this.savedAt < 1500;
+      row(H - pad - 20, 20, [
+        { id: 'save', label: justSaved ? 'Saved' : 'Save', icon: justSaved ? null : 'save', color: justSaved ? GREEN : GREY },
+        { id: 'newmap', label: 'New map', icon: 'plus', color: GREY },
+        { id: 'mymaps', label: 'My maps', icon: 'grid', color: GREY },
+        { id: 'exit', label: 'Exit', icon: 'back', color: GREY },
+      ]);
     } else if (this.page === 'test') {
       row(112, 26, [{ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY }, { id: 'stoptest', label: 'Back to editing', icon: 'back', color: GREY }]);
       els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
@@ -948,7 +1046,7 @@ class MakerMenu extends TouchPanel {
       ctx.beginPath(); ctx.arc(W / 2, 72, 15, 0, Math.PI * 2); ctx.fillStyle = 'rgba(47,184,115,0.2)'; ctx.fill();
       ctx.beginPath(); ctx.moveTo(W / 2 - 6, 72); ctx.lineTo(W / 2 - 1.5, 76.5); ctx.lineTo(W / 2 + 7, 67.5);
       ctx.strokeStyle = '#5fe0a0'; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
-      this.text(m.editId ? 'Republished' : 'Published', W / 2, 104, { size: 8, weight: 700, align: 'center' });
+      this.text(m.wasUpdate ? 'Republished' : 'Published', W / 2, 104, { size: 8, weight: 700, align: 'center' });
       this.text(m.title, W / 2, 119, { size: 4.8, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
     } else if (this.page === 'confirm-new') {
       this.text('Start a new map?', W / 2, 80, { size: 7, weight: 700, align: 'center' });
@@ -1054,17 +1152,17 @@ export class MapMaker extends Component {
     this.title = '';
     this.world = new MapWorld(this.scene, true);
     this.hud = new Hud(p);
-    // what to open: New map = the map you were last making; Edit = one of your published maps
+    // what to open: a blank map, one saved on this device, or one of your published maps
     const open = window.canopyMakerOpen || { mode: 'new' };
     window.canopyMakerOpen = null;
-    this.editId = open.mode === 'edit' && open.id ? open.id : null;
-    this.draftKey = this.editId ? `canopy.mapEdit.${this.editId}` : DRAFT_KEY;
-    let draft = null;
-    try { draft = JSON.parse(localStorage.getItem(this.draftKey) || 'null'); } catch { /* ignore */ }
-    this.draft = draft?.map ? draft : { map: emptyMap(), testMs: null, testedSig: null, title: open.title || '' };
-    this.title = this.draft.title || '';
-    this.world.load(this.draft.map);
-    if (this.editId && !draft?.map) this.fetchPublished(open);
+    let entry = null, fetch = false;
+    if (open.mode === 'local') entry = LocalMaps.get(open.localId);
+    else if (open.mode === 'edit' && open.id) {
+      entry = LocalMaps.byPublished(open.id);
+      if (!entry) { entry = { ...LocalMaps.blank(), publishedId: open.id, title: open.title || '' }; fetch = true; }
+    }
+    this.openMap(entry || LocalMaps.blank());
+    if (fetch) this.fetchPublished(open);
     this.makeGizmo();
     this.makeLasers();
     this.grid = new THREE.GridHelper(400, 400, 0xffffff, 0xffffff);
@@ -1074,6 +1172,29 @@ export class MapMaker extends Component {
     const sp = this.world.markers.spawn?.entity.object.position;
     p.teleport(sp ? sp.clone().add(new THREE.Vector3(0, 0.6, 3)) : new THREE.Vector3(0, 1, 4), 0);
     this.info(p.vr ? 'Press Y for the menu' : 'Press Tab for the menu', LIGHT, 4000);
+  }
+
+  // show this saved map (a LocalMaps entry) in the editor
+  openMap(entry) {
+    if (this.gizmo) this.select(null); else this.selected = null;
+    this.draft = entry;
+    this.title = entry.title || '';
+    this.world.load(entry.map || emptyMap());
+    this.blankSig = !entry.publishedId && !entry.title && !(entry.map?.shapes?.length > 1) ? this.signature : null;
+    this.undoStack = [];
+    this.publishedId = entry.publishedId || null;
+  }
+
+  // nothing done to a new map: don't keep it
+  get isBlank() { return !!this.blankSig && !this.title.trim() && !this.draft.publishedId && this.signature === this.blankSig; }
+
+  // write it to this device now
+  saveNow() {
+    clearTimeout(this._saveTimer);
+    this.draft.map = this.world.serialize();
+    this.draft.title = this.title;
+    if (this.isBlank) return true;
+    return LocalMaps.put(this.draft);
   }
 
   // editing a published map with no local copy yet: download it
@@ -1089,8 +1210,9 @@ export class MapMaker extends Component {
       this.select(null);
       this.world.load(map);
       this.title = m.title || open.title || '';
-      this.draft = { map: this.world.serialize(), testMs: null, testedSig: null, title: this.title };
-      this.saveDraft();
+      this.draft.map = this.world.serialize(); this.draft.title = this.title;
+      this.draft.testMs = null; this.draft.testedSig = null;
+      this.saveNow();
       const sp = this.world.markers.spawn?.entity.object.position;
       if (sp) this.player.teleport(sp.clone().add(new THREE.Vector3(0, 0.6, 3)), 0);
       this.info(`Editing ${this.title}`, LIGHT, 2500);
@@ -1102,6 +1224,7 @@ export class MapMaker extends Component {
   }
 
   // ------------------------------------------------------------------ state
+  get editId() { return this.draft?.publishedId || null; }
   get rigScale() { return this.player?.vr ? this.player.playerScale : 1; }
   get signature() { return JSON.stringify(this.world.serialize()); }
   get tested() { return !!this.draft.testMs && this.draft.testedSig === this.signature; }
@@ -1125,11 +1248,7 @@ export class MapMaker extends Component {
 
   saveDraft() {
     clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => {
-      this.draft.map = this.world.serialize();
-      this.draft.title = this.title;
-      try { localStorage.setItem(this.draftKey, JSON.stringify(this.draft)); } catch { /* full */ }
-    }, 300);
+    this._saveTimer = setTimeout(() => this.saveNow(), 300);
   }
 
   pushUndo() {
@@ -1342,8 +1461,12 @@ export class MapMaker extends Component {
     else if (id === 'rename') { menu.page = 'publish'; this.publishError = null; }
     else if (id === 'publishpage') { if (this.mode === 'test') this.stopTest(true); menu = this.menu; if (menu) menu.page = 'publish'; this.publishError = null; }
     else if (id === 'back') menu.page = 'map';
-    else if (id === 'newmap') menu.page = 'confirm-new';
-    else if (id === 'reallynew') this.startOver(menu);
+    else if (id === 'newmap' || id === 'reallynew') this.startOver(menu);
+    else if (id === 'save') {
+      const ok = this.saveNow();
+      this.info(ok ? `Saved on this ${DEVICE}` : "Couldn't save: storage is full", ok ? '#5fe0a0' : RED, 2000);
+      menu.savedAt = ok ? performance.now() : 0;
+    }
     else if (id === 'exit' || id === 'mymaps') { window.canopyOpenBrowser = 'mine'; this.go(SCENES.menu); }
     else if (id === 'keep') menu.page = 'build';
     else if (id === 'playit' && this.publishedId) { pickMap({ id: this.publishedId, title: this.title, author: this.engine.profile.name }); this.go(SCENES.play); }
@@ -1354,28 +1477,20 @@ export class MapMaker extends Component {
     if (this.menu) { this.menu.layout(); this.menu.draw(); }
   }
 
-  // a blank map (as a new map, even if you were editing a published one)
+  // a new, blank map (the one you were on stays saved on this device)
   startOver(menu) {
-    this.pushUndo();
-    this.select(null);
-    if (this.editId) {    // keep the edit as it is and switch to the new-map draft
-      this.draft.map = this.world.serialize();
-      try { localStorage.setItem(this.draftKey, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ }
-      this.editId = null; this.draftKey = DRAFT_KEY; this.undoStack = [];
-    }
-    this.world.load(emptyMap());
-    this.draft = { map: emptyMap(), testMs: null, testedSig: null, title: '' };
-    this.title = '';
-    this.publishedId = null;
-    this.saveDraft();
+    this.saveNow();
+    this.openMap(LocalMaps.blank());
+    const sp = this.world.markers.spawn?.entity.object.position;
+    if (sp) this.player.teleport(sp.clone().add(new THREE.Vector3(0, 0.6, 3)), 0);
     menu.page = 'build';
+    this.info('New map', LIGHT, 1500);
   }
 
   go(path) {
     if (this.leaving) return;
     this.leaving = true;
-    this.draft.map = this.world.serialize();
-    try { localStorage.setItem(this.draftKey, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ }
+    this.saveNow();
     setTimeout(() => this.engine.loadScene(path).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
   }
 
@@ -1745,13 +1860,16 @@ export class MapMaker extends Component {
       const p = await ensureProfileOnline(this.engine);
       const scene = { ...this.world.serialize(), testMs: this.draft.testMs };
       const args = { p_player: p.id, p_secret: p.secret, p_title: this.title.trim(), p_scene: scene };
+      this.wasUpdate = !!this.editId;
       if (this.editId) args.p_map_id = this.editId;      // republish: the server clears its leaderboard
       const id = await this.engine.cloud.rpc('publish_map', args);
       this.publishedId = id;
+      this.draft.publishedId = id;                       // from now on this saved map republishes
+      this.saveNow();
       // the maker's test run is the first time on the board
       try { await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: id, p_time_ms: Math.round(this.draft.testMs) }); } catch (err) { console.warn(err.message); }
       if (this.menu) this.menu.page = 'published';
-      this.info(this.editId ? 'Republished' : 'Published', '#5fe0a0', 3000);
+      this.info(this.wasUpdate ? 'Republished' : 'Published', '#5fe0a0', 3000);
     } catch (err) {
       this.publishError = err.message;
     }
@@ -1761,7 +1879,7 @@ export class MapMaker extends Component {
 
   onDetach() {
     clearTimeout(this._saveTimer);
-    if (this.world && !this.leaving) { try { this.draft.map = this.world.serialize(); localStorage.setItem(this.draftKey, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ } }
+    if (this.world && this.draft && !this.leaving) this.saveNow();
     this.hud?.dispose();
     this.gizmo?.removeFromParent();
     for (const L of this.lasers || []) { L.line.removeFromParent(); L.dot.removeFromParent(); }
