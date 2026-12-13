@@ -8,7 +8,7 @@
 // Server URL: empty = Supabase Realtime when the project has assets/cloud.json (players
 // anywhere, also on Quest), otherwise this app's own server. 'local' = always this app's own
 // server (only windows on this computer). Or the wss:// address of your multiplayer-server/.
-import { TouchPanel, PALETTE, tone } from './TouchPanel.js';
+import { TouchPanel, PALETTE, tone, roundRect } from './TouchPanel.js';
 
 const { green: GREEN, blue: BLUE, slate: GREY, red: RED } = PALETTE;
 
@@ -98,9 +98,9 @@ export class LobbyScreen extends TouchPanel {
     }
     // quick join + microphone (voice chat) toggle
     const micW = rw * 0.36, qw = rw - micW - rowGap;
-    els.push({ id: 'quick', label: 'QUICK JOIN', color: GREEN, rect: [rx, H - pad - qh, qw, qh] });
+    els.push({ id: 'quick', label: 'Quick join', color: GREEN, rect: [rx, H - pad - qh, qw, qh] });
     const v = this.net?.voice || 'off';
-    const mic = { on: ['MIC ON', BLUE], muted: ['MUTED', RED], asking: ['MIC...', GREY], blocked: ['NO MIC', GREY], off: ['MIC OFF', GREY] }[v] || ['MIC', GREY];
+    const mic = { on: ['Mic on', BLUE], muted: ['Muted', RED], asking: ['Mic…', GREY], blocked: ['No mic', GREY], off: ['Mic off', GREY] }[v] || ['Mic', GREY];
     els.push({ id: 'mic', label: mic[0], color: mic[1], rect: [rx + qw + rowGap, H - pad - qh, micW, qh], disabled: v === 'asking' });
     this.elements = els;
   }
@@ -123,15 +123,14 @@ export class LobbyScreen extends TouchPanel {
       if (e.id === 'display') {
         this.box(x, y, w, h, { fill: tone(this.background, -0.45), inset: true });
         const blink = !this.code && Math.floor(performance.now() / 500) % 2;
-        this.text(this.code || 'ENTER CODE', x + w / 2, y + h / 2 + 1, { align: 'center', color: this.code ? PALETTE.white : PALETTE.grey, maxWidth: w - 10, size: h * 0.55, shadow: null });
-        if (blink) { ctx.fillStyle = this.accent; ctx.fillRect(x + w - 10, y + 5, 3, h - 10); }
+        this.text(this.code || 'Enter code', x + w / 2, y + h / 2 + 1, { align: 'center', color: this.code ? PALETTE.white : PALETTE.grey, maxWidth: w - 10, size: h * 0.55, shadow: null });
+        if (blink) { ctx.fillStyle = this.accent; ctx.fillRect(x + w - 10, y + 6, 1.5, h - 12); }
       } else if (e.id === 'listTitle') {
-        this.text('PUBLIC LOBBIES', x + w / 2, y + h / 2, { align: 'center', color: PALETTE.light, maxWidth: w, size: h * 0.5 });
+        this.caption('Public lobbies', x + w / 2, y + h / 2, { align: 'center' });
       } else if (e.id.startsWith('empty:')) {
-        // dotted outline: an empty slot
-        ctx.fillStyle = tone(this.background, 0.18);
-        for (let px = x + 2; px < x + w - 2; px += 3) { ctx.fillRect(px, y, 1, 1); ctx.fillRect(px, y + h - 1, 1, 1); }
-        for (let py = y + 2; py < y + h - 2; py += 3) { ctx.fillRect(x, py, 1, 1); ctx.fillRect(x + w - 1, py, 1, 1); }
+        // an empty slot: a faint dashed outline
+        ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.lineWidth = 1;
+        roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 5); ctx.stroke(); ctx.restore();
         if (e.id === 'empty:0' && net?.connected) this.text('No other lobbies yet', x + w / 2, y + h / 2, { align: 'center', color: PALETTE.grey, maxWidth: w - 8, shadow: null });
       } else if (e.lobby) {
         this.drawButton(e, { label: e.here ? `${e.label} YOU` : e.label, disabled: false, selected: e.here });

@@ -453,16 +453,18 @@
           "props": {
             "width": 1.133,
             "height": 0.804,
-            "playLabel": "PLAY",
-            "playColor": "#38b764",
+            "playLabel": "Play",
+            "playColor": "#2fb873",
             "playScene": "",
-            "createLabel": "CREATE",
-            "createColor": "#3b5dc9",
-            "createScene": "assets/scenes/Create.scene.json",
-            "accent": "#ffcd75",
-            "background": "#1a1c2c",
+            "createLabel": "Create",
+            "createColor": "#3a6ff0",
+            "createScene": "",
+            "accent": "#f0c04a",
+            "background": "#121419",
             "clickSounds": true,
-            "firstPersonNearby": true
+            "firstPersonNearby": true,
+            "playHint": "Browse maps and race the clock",
+            "createHint": "Build, edit and publish your maps"
           }
         },
         {
@@ -472,8 +474,8 @@
             "width": 1.133,
             "height": 0.804,
             "openFromMenu": true,
-            "accent": "#ffcd75",
-            "background": "#1a1c2c",
+            "accent": "#f0c04a",
+            "background": "#121419",
             "clickSounds": true,
             "firstPersonNearby": true
           }
@@ -507,8 +509,8 @@
           "props": {
             "width": 1.1,
             "height": 0.8,
-            "accent": "#ffcd75",
-            "background": "#1a1c2c",
+            "accent": "#f0c04a",
+            "background": "#121419",
             "clickSounds": true,
             "firstPersonNearby": true
           }

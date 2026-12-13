@@ -5,22 +5,23 @@
   <title>Gorilla Game</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon-192.png">
-  <meta name="theme-color" content="#1a1c2c">
+  <meta name="theme-color" content="#121419">
   <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
     canvas { display: block; width: 100%; height: 100%; outline: none; }
-    /* pixel-art look, matching the in-game panels */
-    #hint { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: #1a1c2c; color: #f4f4f4;
-      padding: 7px 12px; border: 3px solid #0d0e17; box-shadow: 0 0 0 2px #ffcd75; border-radius: 0;
-      font: 700 12px Consolas, "Courier New", monospace; -webkit-font-smoothing: none; pointer-events: none; max-width: 80vw; text-align: center; }
-    /* three.js VR button: square, chunky, bevelled */
-    #VRButton { border-radius: 0 !important; border: 3px solid #0d0e17 !important; background: #3b5dc9 !important; opacity: 1 !important;
-      font: 700 13px Consolas, "Courier New", monospace !important; letter-spacing: 1px; color: #f4f4f4 !important;
-      box-shadow: inset 0 -4px 0 #283f8a, inset 0 3px 0 #6f8ae0 !important; padding: 10px 14px !important; top: 16px !important; bottom: auto !important; }
-    #VRButton:hover { background: #4b6ddb !important; }
-    #VRButton[disabled], #VRButton:not([style*="cursor: pointer"]) { background: #333c57 !important; box-shadow: inset 0 -4px 0 #22283a !important; color: #94b0c2 !important; }
+    /* matches the in-game panels: dark, rounded, quiet */
+    #hint { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: rgba(18,20,25,0.82); color: #c9ced6;
+      padding: 9px 16px; border: 1px solid rgba(255,255,255,0.08); border-radius: 999px; backdrop-filter: blur(8px);
+      font: 500 13px/1.35 "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; pointer-events: none; max-width: 80vw; text-align: center;
+      box-shadow: 0 6px 24px rgba(0,0,0,0.35); }
+    #hint b { color: #eef0f3; font-weight: 600; }
+    #VRButton { border-radius: 999px !important; border: 1px solid rgba(255,255,255,0.1) !important; background: #3a6ff0 !important; opacity: 1 !important;
+      font: 600 13px "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif !important; letter-spacing: 0.2px; color: #fff !important;
+      box-shadow: 0 6px 24px rgba(0,0,0,0.35) !important; padding: 10px 20px !important; top: 16px !important; bottom: auto !important; text-transform: none; }
+    #VRButton:hover { background: #4b7cf5 !important; }
+    #VRButton[disabled], #VRButton:not([style*="cursor: pointer"]) { background: rgba(18,20,25,0.82) !important; color: #8e96a3 !important; }
     #err { position: fixed; top: 10px; left: 10px; right: 10px; color: #ff8080; font: 12px monospace; white-space: pre-wrap; pointer-events: none; }
   </style>
   <script type="importmap">
@@ -29,7 +30,7 @@
 </head>
 <body>
   <canvas id="c" tabindex="0"></canvas>
-  <div id="hint">Click to play · WASD run · Space jump · hold mouse buttons to grab with a hand · V camera · Esc release mouse</div>
+  <div id="hint"><b>Click to play</b> · WASD to run · Space to jump · hold the mouse buttons to grab · V for camera · Esc to let go of the mouse</div>
   <div id="err"></div>
   <script type="module">
     import { Engine, flattenTree } from '/gorilla/engine/Engine.js';
@@ -59,7 +60,14 @@
     engine.input.enabled = true;
     document.title = scenePath.split('/').pop().replace('.scene.json', '') + ' - Canopy Player';
 
-    if (navigator.xr) document.body.appendChild(VRButton.createButton(engine.renderer));
+    if (navigator.xr) {
+      const vrb = document.body.appendChild(VRButton.createButton(engine.renderer));
+      // softer wording than three.js's capitals
+      const words = { 'ENTER VR': 'Enter VR', 'EXIT VR': 'Exit VR', 'VR NOT SUPPORTED': 'VR not available', 'VR NOT ALLOWED': 'VR blocked' };
+      const fix = () => { const w = words[vrb.textContent]; if (w) vrb.textContent = w; };
+      new MutationObserver(fix).observe(vrb, { childList: true, characterData: true, subtree: true });
+      fix();
+    }
 
     // Installed as a Quest app (a packaged web app): go straight into VR, no 2D page first.
     if (window.getDigitalGoodsService !== undefined && navigator.xr?.isSessionSupported) {

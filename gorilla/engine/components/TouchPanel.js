@@ -9,19 +9,20 @@
 // and react in onPress(element). Elements with drag:true (sliders) get onDrag(element, x, y)
 // every frame while a hand holds them, with x, y in canvas pixels.
 //
-// The look is pixel art: a low-resolution canvas shown with hard pixel edges, a bitmap font
-// (PixelFont), flat colours with a one-pixel bevel, and notched corners instead of round ones.
-// Draw with the helpers below (box, text, drawButton) so everything stays on the pixel grid.
+// The look: a dark, flat surface with rounded corners, quiet neutral controls, one accent colour
+// and a clean sans-serif. Layout is in canvas units (320 across); the canvas is drawn at a higher
+// resolution so text stays sharp up close. Draw with the helpers below (box, text, drawButton).
 import * as THREE from 'three';
 import { Component } from '../Component.js';
 import { PixelFont } from '../ui/PixelFont.js';
 
-const CW = 320;                  // canvas width in pixels (height follows the panel's shape)
+const CW = 320;                  // canvas width in layout units (height follows the panel's shape)
+const RES = 3;                   // canvas pixels per layout unit
 
-// The colours the panels use (a small retro palette).
+// The colours the panels use.
 export const PALETTE = {
-  bg: '#1a1c2c', slate: '#333c57', grey: '#566c86', light: '#94b0c2', white: '#f4f4f4', ink: '#0d0e17',
-  green: '#38b764', blue: '#3b5dc9', sky: '#41a6f6', red: '#b13e53', orange: '#ef7d57', yellow: '#ffcd75',
+  bg: '#121419', slate: '#1c1f26', grey: '#2a2e37', light: '#8e96a3', white: '#eef0f3', ink: '#07080a',
+  green: '#2fb873', blue: '#3a6ff0', sky: '#5aa9ff', red: '#d9434b', orange: '#e8833a', yellow: '#f0c04a',
 };
 
 // hex colour helpers: mix towards white (k > 0) or black (k < 0)
@@ -49,17 +50,18 @@ export class TouchPanel extends Component {
     this.hover = null;           // id of the button under a hand / your aim
     this.flash = null;           // { id, until } short highlight after a press
     this.elements = [];
-    this.canvas = document.createElement('canvas');
-    this.ctx = this.canvas.getContext('2d');
-    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.surface = document.createElement('canvas');      // the real canvas (RES x the layout size)
+    this.canvas = { width: CW, height: 64 };               // layout size: what subclasses lay out in
+    this.ctx = this.surface.getContext('2d');
+    this.texture = new THREE.CanvasTexture(this.surface);
     this.texture.colorSpace = THREE.SRGBColorSpace;
-    this.texture.anisotropy = 4;
-    this.texture.magFilter = THREE.NearestFilter;     // hard pixel edges up close
-    // alphaTest: the notched corners are see-through
-    this.material = new THREE.MeshBasicMaterial({ map: this.texture, toneMapped: false, fog: false, alphaTest: 0.5 });
+    this.texture.anisotropy = 8;
+    this.texture.minFilter = THREE.LinearMipmapLinearFilter;
+    // the rounded corners are see-through
+    this.material = new THREE.MeshBasicMaterial({ map: this.texture, toneMapped: false, fog: false, transparent: true, alphaTest: 0.02 });
     this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.material);
     this.object.add(this.mesh);
-    this.reticle = new THREE.Mesh(new THREE.RingGeometry(0.009, 0.016, 4, 1, Math.PI / 4), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, depthTest: false, transparent: true }));
+    this.reticle = new THREE.Mesh(new THREE.RingGeometry(0.007, 0.011, 24), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, depthTest: false, transparent: true, opacity: 0.9 }));
     this.reticle.renderOrder = 10;
     this.reticle.visible = false;
     this.object.add(this.reticle);
@@ -73,6 +75,7 @@ export class TouchPanel extends Component {
     const ch = Math.max(64, Math.round(CW * this.height / this.width));
     if (this.canvas.width !== CW || this.canvas.height !== ch) {
       this.canvas.width = CW; this.canvas.height = ch;
+      this.surface.width = CW * RES; this.surface.height = ch * RES;
       this.texture.dispose();   // size changed: re-upload
     }
     this.layout();
@@ -102,85 +105,105 @@ export class TouchPanel extends Component {
   static css(c, a = 1) { return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`; }
   static font(weight, px) { return `${weight} ${Math.round(px)}px system-ui, "Segoe UI", sans-serif`; }
 
-  // A filled rectangle whose corners are cut off in steps of one pixel (n steps).
+  // A filled rounded rectangle (n = corner radius in layout units). Kept under its old name.
   notched(x, y, w, h, n, color) {
     const { ctx } = this;
     ctx.fillStyle = color;
-    n = Math.max(0, Math.min(n, Math.floor(w / 2), Math.floor(h / 2)));
-    for (let i = 0; i < n; i++) {
-      ctx.fillRect(x + n - i, y + i, w - 2 * (n - i), 1);
-      ctx.fillRect(x + n - i, y + h - 1 - i, w - 2 * (n - i), 1);
-    }
-    ctx.fillRect(x, y + n, w, h - 2 * n);
+    roundRect(ctx, x, y, w, h, Math.max(0, Math.min(n * 2, w / 2, h / 2)));
+    ctx.fill();
   }
 
-  // A pixel box: dark outline, flat fill, light top-left edge and a darker bottom (raised).
-  // pressed: sunk in (dark top edge instead). inset: a well (e.g. a text box).
-  box(x, y, w, h, { fill, edge = PALETTE.ink, notch = 2, pressed = false, inset = false } = {}) {
-    [x, y, w, h] = [x, y, w, h].map(Math.round);
+  // A control surface: flat fill, rounded corners. inset: a well (text box, track). pressed: a
+  // little darker. edge: an outline colour (ink = none).
+  box(x, y, w, h, { fill, edge = PALETTE.ink, notch = 2, pressed = false, inset = false, radius } = {}) {
     const { ctx } = this;
-    this.notched(x, y, w, h, notch, edge);
-    const n = Math.max(0, notch - 1);
-    this.notched(x + 1, y + 1, w - 2, h - 2, n, fill);
-    const light = tone(fill, 0.28), dark = tone(fill, -0.35);
-    const m = Math.max(1, n);
-    if (inset || pressed) {
-      ctx.fillStyle = dark;
-      ctx.fillRect(x + 1 + m, y + 1, w - 2 - 2 * m, 2);
-      ctx.fillRect(x + 1, y + 1 + m, 1, h - 2 - 2 * m);
-    } else {
-      ctx.fillStyle = light;
-      ctx.fillRect(x + 1 + m, y + 1, w - 2 - 2 * m, 1);
-      ctx.fillRect(x + 1, y + 1 + m, 1, h - 2 - 2 * m);
-      ctx.fillStyle = dark;
-      ctx.fillRect(x + 1 + m, y + h - 3, w - 2 - 2 * m, 2);
-      ctx.fillRect(x + w - 2, y + 1 + m, 1, h - 2 - 2 * m);
+    const r = Math.max(0, Math.min(radius ?? Math.min(6, notch * 2 + 2), w / 2, h / 2));
+    ctx.fillStyle = inset ? mix(fill, '#000000', 0.35) : pressed ? tone(fill, -0.12) : fill;
+    roundRect(ctx, x, y, w, h, r);
+    ctx.fill();
+    if (inset) { ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.lineWidth = 1; roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, r); ctx.stroke(); }
+    else if (!pressed) {   // a hairline of light along the top edge gives the surface a little lift
+      ctx.save(); roundRect(ctx, x, y, w, h, r); ctx.clip();
+      ctx.fillStyle = 'rgba(255,255,255,0.09)'; ctx.fillRect(x, y, w, 0.7);
+      ctx.restore();
+    }
+    if (edge && edge !== PALETTE.ink) {
+      ctx.strokeStyle = edge === PALETTE.white ? 'rgba(255,255,255,0.55)' : edge;
+      ctx.lineWidth = 1.2;
+      roundRect(ctx, x + 0.6, y + 0.6, w - 1.2, h - 1.2, Math.max(0, r - 0.6));
+      ctx.stroke();
     }
   }
 
-  // Pixel text. size: wanted capital height in canvas pixels (rounded down to a whole scale),
-  // or scale directly. maxWidth shrinks it (and at scale 1 cuts it with '..') to fit.
-  text(str, x, y, { size, scale, color = PALETTE.white, align = 'left', shadow = PALETTE.ink, maxWidth } = {}) {
-    let s = scale || Math.max(1, Math.floor((size || 7) / PixelFont.CAP));
+  // Text. size: capital height in layout units (or scale: 1 = 7 units). maxWidth shrinks it a
+  // little, then cuts it with '…'. weight: 400 regular, 600 semibold, 700 bold.
+  text(str, x, y, { size, scale, color = PALETTE.white, align = 'left', shadow = null, maxWidth, weight = 600, tracking = 0 } = {}) {
+    let s = scale || (size || 7) / PixelFont.CAP;
+    str = String(str ?? '');
     if (maxWidth) {
-      s = Math.min(s, PixelFont.fit(str, maxWidth));
-      if (PixelFont.measure(str, s) > maxWidth) str = PixelFont.clip(str, maxWidth, s);
+      const w = PixelFont.measure(str, s, weight);
+      if (w > maxWidth) {
+        s = Math.max(s * 0.8, s * maxWidth / w);
+        if (PixelFont.measure(str, s, weight) > maxWidth) str = PixelFont.clip(str, maxWidth, s, weight);
+      }
     }
-    return PixelFont.draw(this.ctx, str, x, y, { scale: s, color, align, shadow });
+    return PixelFont.draw(this.ctx, str, x, y, { scale: s, color, align, shadow, weight, tracking });
+  }
+
+  // A small label above a group of controls (quiet, spaced capitals).
+  caption(str, x, y, { color = PALETTE.light, align = 'left' } = {}) {
+    return this.text(String(str).toUpperCase(), x, y, { size: 4.2, color, align, weight: 700, tracking: 0.6 });
   }
 
   draw() {
     const { ctx } = this, W = this.canvas.width, H = this.canvas.height;
+    ctx.setTransform(RES, 0, 0, RES, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    const B = this.background, A = this.accent;
-    // frame: ink outline, accent line, then the panel
-    this.notched(0, 0, W, H, 4, PALETTE.ink);
-    this.notched(1, 1, W - 2, H - 2, 3, A);
-    this.notched(3, 3, W - 6, H - 6, 2, tone(A, -0.45));
-    this.notched(4, 4, W - 8, H - 8, 1, B);
-    // a faint 2-pixel checker along the top and bottom, like an old console menu
-    ctx.fillStyle = tone(B, 0.06);
-    for (let x = 6; x < W - 6; x += 4) { ctx.fillRect(x, 6, 2, 2); ctx.fillRect(x + 2, H - 8, 2, 2); }
+    const B = this.background;
+    // the panel: dark, rounded, with a hairline edge and a soft top light
+    const r = 12;
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, tone(B, 0.05)); g.addColorStop(1, tone(B, -0.08));
+    ctx.fillStyle = g;
+    roundRect(ctx, 0, 0, W, H, r); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.09)'; ctx.lineWidth = 1;
+    roundRect(ctx, 0.5, 0.5, W - 1, H - 1, r - 0.5); ctx.stroke();
     ctx.textBaseline = 'middle';
     this.drawContent(ctx, W, H);
     this.texture.needsUpdate = true;
   }
 
-  // A pixel button with a label. scale/size set the text size (default: as big as fits).
-  drawButton(e, { color, label = e.label, size, scale, disabled = false, selected = false } = {}) {
-    const [x, y, w, h] = e.rect.map(Math.round);
+  // A button with a label. Neutral buttons are grey; coloured ones are for the main action.
+  // scale/size set the text size (default: fits the button).
+  drawButton(e, { color, label = e.label, size, scale, disabled = false, selected = false, icon = e.icon } = {}) {
+    const [x, y, w, h] = e.rect;
     const C = color || e.color || PALETTE.grey;
     const now = performance.now();
     const hot = !disabled && this.hover === e.id;
     const flash = this.flash?.id === e.id && this.flash.until > now;
-    const pressed = flash || (selected && !disabled);
-    const fill = disabled ? mix(C, PALETTE.bg, 0.55) : flash ? tone(C, 0.35) : hot ? tone(C, 0.15) : C;
-    this.box(x, y, w, h, { fill, edge: hot || flash ? PALETTE.white : PALETTE.ink, pressed });
-    if (!label) return;
-    let s = scale || (size ? Math.max(1, Math.floor(size / PixelFont.CAP)) : PixelFont.fit(label, w - 8, (h - 6) * 0.8));
-    s = Math.min(s, PixelFont.fit(label, w - 6, h - 6));
-    const ty = y + Math.floor(h / 2) + (pressed ? 1 : -1);
-    PixelFont.draw(this.ctx, label, x + w / 2, ty, { scale: s, align: 'center', color: disabled ? tone(C, -0.1) : PALETTE.white, shadow: disabled ? null : tone(fill, -0.6) });
+    let fill = disabled ? mix(C, this.background, 0.6) : flash ? tone(C, 0.22) : hot ? tone(C, 0.1) : selected ? tone(C, 0.14) : C;
+    this.box(x, y, w, h, { fill, edge: hot ? PALETTE.white : PALETTE.ink, radius: Math.min(7, h / 2.6) });
+    if (selected && !disabled) {   // a small accent bar along the bottom
+      this.ctx.fillStyle = this.accent;
+      roundRect(this.ctx, x + w * 0.3, y + h - 3, w * 0.4, 1.6, 0.8); this.ctx.fill();
+    }
+    if (!label && !icon) return;
+    const lum = luminance(fill);
+    const textColor = disabled ? mix(PALETTE.white, this.background, 0.55) : lum > 0.62 ? PALETTE.ink : PALETTE.white;
+    const iconRoom = icon ? Math.min(h * 0.42, 9) + 4 : 0;
+    let s = scale || (size ? size / PixelFont.CAP : PixelFont.fit(label || 'M', w - 14 - iconRoom, h * 0.3, 0.8));
+    s = Math.min(s, PixelFont.fit(label || 'M', w - 8 - iconRoom, h - 6));
+    const cy = y + h / 2;
+    if (icon) {
+      const is = Math.min(h * 0.42, 9);
+      if (!label) { drawIcon(this.ctx, icon, x + w / 2, cy, is, textColor); return; }
+      const tw = PixelFont.measure(label, s);
+      const total = is + 4 + tw;
+      drawIcon(this.ctx, icon, x + (w - total) / 2 + is / 2, cy, is, textColor);
+      PixelFont.draw(this.ctx, label, x + (w - total) / 2 + is + 4, cy, { scale: s, color: textColor });
+      return;
+    }
+    PixelFont.draw(this.ctx, label, x + w / 2, cy, { scale: s, align: 'center', color: textColor });
   }
 
   // ------------------------------------------------------------------ hit testing
@@ -354,6 +377,52 @@ export class TouchPanel extends Component {
     });
     return hover;
   }
+}
+
+function luminance(hex) {
+  const c = new THREE.Color(hex).convertLinearToSRGB();
+  return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+}
+
+// Simple line icons (size = height in layout units, centred on x, y).
+export function drawIcon(ctx, name, x, y, size, color) {
+  const s = size / 2;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.strokeStyle = color; ctx.fillStyle = color;
+  ctx.lineWidth = Math.max(1, size * 0.13); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  switch (name) {
+    case 'plus': ctx.moveTo(-s, 0); ctx.lineTo(s, 0); ctx.moveTo(0, -s); ctx.lineTo(0, s); ctx.stroke(); break;
+    case 'back': ctx.moveTo(s * 0.4, -s * 0.8); ctx.lineTo(-s * 0.4, 0); ctx.lineTo(s * 0.4, s * 0.8); ctx.stroke(); break;
+    case 'next': ctx.moveTo(-s * 0.4, -s * 0.8); ctx.lineTo(s * 0.4, 0); ctx.lineTo(-s * 0.4, s * 0.8); ctx.stroke(); break;
+    case 'play': ctx.moveTo(-s * 0.55, -s * 0.8); ctx.lineTo(s * 0.75, 0); ctx.lineTo(-s * 0.55, s * 0.8); ctx.closePath(); ctx.fill(); break;
+    case 'edit': ctx.moveTo(-s * 0.8, s * 0.8); ctx.lineTo(-s * 0.7, s * 0.3); ctx.lineTo(s * 0.45, -s * 0.85); ctx.lineTo(s * 0.85, -s * 0.45); ctx.lineTo(-s * 0.3, s * 0.7); ctx.closePath(); ctx.stroke(); break;
+    case 'trash': ctx.moveTo(-s * 0.85, -s * 0.55); ctx.lineTo(s * 0.85, -s * 0.55); ctx.moveTo(-s * 0.3, -s * 0.55); ctx.lineTo(-s * 0.25, -s * 0.85); ctx.lineTo(s * 0.25, -s * 0.85); ctx.lineTo(s * 0.3, -s * 0.55);
+      ctx.moveTo(-s * 0.6, -s * 0.4); ctx.lineTo(-s * 0.5, s * 0.85); ctx.lineTo(s * 0.5, s * 0.85); ctx.lineTo(s * 0.6, -s * 0.4); ctx.stroke(); break;
+    case 'refresh': ctx.arc(0, 0, s * 0.75, -Math.PI * 0.35, Math.PI * 1.35); ctx.stroke(); ctx.beginPath();
+      ctx.moveTo(s * 0.45, -s * 0.95); ctx.lineTo(s * 0.6, -s * 0.45); ctx.lineTo(s * 0.1, -s * 0.4); ctx.stroke(); break;
+    case 'undo': ctx.arc(s * 0.1, s * 0.1, s * 0.65, Math.PI * 1.1, Math.PI * 0.45, false); ctx.stroke(); ctx.beginPath();
+      ctx.moveTo(-s * 0.85, -s * 0.5); ctx.lineTo(-s * 0.55, s * 0.05); ctx.lineTo(-s * 0.05, -s * 0.25); ctx.stroke(); break;
+    case 'copy': ctx.strokeRect(-s * 0.75, -s * 0.45, s * 1.15, s * 1.25); ctx.beginPath(); ctx.moveTo(-s * 0.35, -s * 0.75); ctx.lineTo(s * 0.75, -s * 0.75); ctx.lineTo(s * 0.75, s * 0.45); ctx.stroke(); break;
+    case 'cube': ctx.moveTo(0, -s); ctx.lineTo(s * 0.87, -s * 0.5); ctx.lineTo(s * 0.87, s * 0.5); ctx.lineTo(0, s); ctx.lineTo(-s * 0.87, s * 0.5); ctx.lineTo(-s * 0.87, -s * 0.5); ctx.closePath();
+      ctx.moveTo(-s * 0.87, -s * 0.5); ctx.lineTo(0, 0); ctx.lineTo(s * 0.87, -s * 0.5); ctx.moveTo(0, 0); ctx.lineTo(0, s); ctx.stroke(); break;
+    case 'sphere': ctx.arc(0, 0, s * 0.9, 0, Math.PI * 2); ctx.stroke(); ctx.beginPath(); ctx.ellipse(0, 0, s * 0.9, s * 0.32, 0, 0, Math.PI * 2); ctx.stroke(); break;
+    case 'pyramid': ctx.moveTo(0, -s); ctx.lineTo(s * 0.95, s * 0.75); ctx.lineTo(-s * 0.95, s * 0.75); ctx.closePath(); ctx.moveTo(0, -s); ctx.lineTo(s * 0.15, s * 0.75); ctx.stroke(); break;
+    case 'flag': ctx.moveTo(-s * 0.6, s); ctx.lineTo(-s * 0.6, -s); ctx.lineTo(s * 0.8, -s * 0.5); ctx.lineTo(-s * 0.6, 0); ctx.stroke(); break;
+    case 'pin': ctx.arc(0, -s * 0.25, s * 0.55, Math.PI * 0.85, Math.PI * 0.15); ctx.lineTo(0, s); ctx.closePath(); ctx.stroke(); break;
+    case 'dot': ctx.arc(0, 0, s * 0.55, 0, Math.PI * 2); ctx.fill(); break;
+    case 'move': for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { ctx.moveTo(0, 0); ctx.lineTo(dx * s, dy * s); ctx.moveTo(dx * s - dy * s * 0.35 - dx * s * 0.35, dy * s - dx * s * 0.35 - dy * s * 0.35); ctx.lineTo(dx * s, dy * s); ctx.lineTo(dx * s + dy * s * 0.35 - dx * s * 0.35, dy * s + dx * s * 0.35 - dy * s * 0.35); } ctx.stroke(); break;
+    case 'rotate': ctx.arc(0, 0, s * 0.75, Math.PI * 0.2, Math.PI * 1.75); ctx.stroke(); ctx.beginPath(); ctx.moveTo(s * 0.9, -s * 0.15); ctx.lineTo(s * 0.62, s * 0.38); ctx.lineTo(s * 0.2, s * 0.05); ctx.stroke(); break;
+    case 'scale': ctx.strokeRect(-s * 0.85, -s * 0.1, s * 0.95, s * 0.95); ctx.beginPath(); ctx.moveTo(-s * 0.1, s * 0.1); ctx.lineTo(s * 0.85, -s * 0.85); ctx.moveTo(s * 0.3, -s * 0.85); ctx.lineTo(s * 0.85, -s * 0.85); ctx.lineTo(s * 0.85, -s * 0.3); ctx.stroke(); break;
+    case 'grid': for (const k of [-1, 0, 1]) { ctx.moveTo(k * s * 0.6, -s * 0.9); ctx.lineTo(k * s * 0.6, s * 0.9); ctx.moveTo(-s * 0.9, k * s * 0.6); ctx.lineTo(s * 0.9, k * s * 0.6); } ctx.stroke(); break;
+    case 'upload': ctx.moveTo(0, s * 0.5); ctx.lineTo(0, -s * 0.85); ctx.moveTo(-s * 0.55, -s * 0.3); ctx.lineTo(0, -s * 0.85); ctx.lineTo(s * 0.55, -s * 0.3); ctx.moveTo(-s * 0.85, s * 0.45); ctx.lineTo(-s * 0.85, s * 0.9); ctx.lineTo(s * 0.85, s * 0.9); ctx.lineTo(s * 0.85, s * 0.45); ctx.stroke(); break;
+    case 'close': ctx.moveTo(-s * 0.7, -s * 0.7); ctx.lineTo(s * 0.7, s * 0.7); ctx.moveTo(s * 0.7, -s * 0.7); ctx.lineTo(-s * 0.7, s * 0.7); ctx.stroke(); break;
+    case 'person': ctx.arc(0, -s * 0.45, s * 0.38, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.ellipse(0, s * 0.65, s * 0.72, s * 0.45, 0, Math.PI, 0); ctx.fill(); break;
+    case 'clock': ctx.arc(0, 0, s * 0.85, 0, Math.PI * 2); ctx.moveTo(0, -s * 0.5); ctx.lineTo(0, 0); ctx.lineTo(s * 0.35, s * 0.2); ctx.stroke(); break;
+    default: ctx.arc(0, 0, s * 0.4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
 }
 
 export function roundRect(ctx, x, y, w, h, r) {

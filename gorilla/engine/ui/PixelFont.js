@@ -1,130 +1,63 @@
-// A small bitmap font (5x7 letters, lowercase with descenders) for pixel-art UI on canvases.
-// Every letter is drawn as whole pixels, scaled by a whole number, so it stays crisp.
+// The text used by in-game panels, name tags and HUDs: a clean sans-serif drawn on a canvas.
+// (Named PixelFont for history: panels used to be pixel art. The API is unchanged.)
 //
-//   import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
-//   PixelFont.draw(ctx, 'Hello', x, y, { scale: 2, color: '#fff', align: 'center', shadow: '#000' });
+//   PixelFont.draw(ctx, 'Hello', x, y, { scale: 2, color: '#fff', align: 'center', weight: 600 });
 //   PixelFont.measure('Hello', 2)          // width in canvas pixels
-//   PixelFont.fit('Hello', maxW, maxH)     // the biggest whole scale that fits (at least 1)
+//   PixelFont.fit('Hello', maxW, maxH)     // the biggest scale that fits
 //
-// y is the middle of the capital letters (like textBaseline 'middle'), or their top with
-// baseline: 'top'. Characters it doesn't know are drawn as '?'.
+// Sizes: scale 1 = capital letters 7 canvas pixels tall (scale can be fractional).
 
-// Rows top to bottom: 7 above the baseline, then up to 2 below it (g j p q y , ;).
-const G = {
-  ' ': '...|...|...|...|...|...|...',
-  A: '.###.|#...#|#...#|#####|#...#|#...#|#...#', B: '####.|#...#|#...#|####.|#...#|#...#|####.',
-  C: '.###.|#...#|#....|#....|#....|#...#|.###.', D: '####.|#...#|#...#|#...#|#...#|#...#|####.',
-  E: '#####|#....|#....|####.|#....|#....|#####', F: '#####|#....|#....|####.|#....|#....|#....',
-  G: '.###.|#...#|#....|#.###|#...#|#...#|.####', H: '#...#|#...#|#...#|#####|#...#|#...#|#...#',
-  I: '###|.#.|.#.|.#.|.#.|.#.|###', J: '..###|...#.|...#.|...#.|...#.|#..#.|.##..',
-  K: '#...#|#..#.|#.#..|##...|#.#..|#..#.|#...#', L: '#....|#....|#....|#....|#....|#....|#####',
-  M: '#...#|##.##|#.#.#|#.#.#|#...#|#...#|#...#', N: '#...#|#...#|##..#|#.#.#|#..##|#...#|#...#',
-  O: '.###.|#...#|#...#|#...#|#...#|#...#|.###.', P: '####.|#...#|#...#|####.|#....|#....|#....',
-  Q: '.###.|#...#|#...#|#...#|#.#.#|#..#.|.##.#', R: '####.|#...#|#...#|####.|#.#..|#..#.|#...#',
-  S: '.####|#....|#....|.###.|....#|....#|####.', T: '#####|..#..|..#..|..#..|..#..|..#..|..#..',
-  U: '#...#|#...#|#...#|#...#|#...#|#...#|.###.', V: '#...#|#...#|#...#|#...#|#...#|.#.#.|..#..',
-  W: '#...#|#...#|#...#|#.#.#|#.#.#|#.#.#|.#.#.', X: '#...#|#...#|.#.#.|..#..|.#.#.|#...#|#...#',
-  Y: '#...#|#...#|.#.#.|..#..|..#..|..#..|..#..', Z: '#####|....#|...#.|..#..|.#...|#....|#####',
-  a: '.....|.....|.###.|....#|.####|#...#|.####', b: '#....|#....|#.##.|##..#|#...#|#...#|####.',
-  c: '.....|.....|.###.|#....|#....|#...#|.###.', d: '....#|....#|.##.#|#..##|#...#|#...#|.####',
-  e: '.....|.....|.###.|#...#|#####|#....|.###.', f: '..##|.#..|.#..|###.|.#..|.#..|.#..',
-  g: '.....|.....|.####|#...#|#...#|#...#|.####|....#|.###.', h: '#....|#....|#.##.|##..#|#...#|#...#|#...#',
-  i: '.#.|...|##.|.#.|.#.|.#.|###', j: '...#|....|..##|...#|...#|...#|...#|#..#|.##.',
-  k: '#...|#...|#..#|#.#.|##..|#.#.|#..#', l: '##.|.#.|.#.|.#.|.#.|.#.|###',
-  m: '.....|.....|##.#.|#.#.#|#.#.#|#.#.#|#.#.#', n: '.....|.....|#.##.|##..#|#...#|#...#|#...#',
-  o: '.....|.....|.###.|#...#|#...#|#...#|.###.', p: '.....|.....|####.|#...#|#...#|#...#|####.|#....|#....',
-  q: '.....|.....|.####|#...#|#...#|#...#|.####|....#|....#', r: '....|....|#.##|##..|#...|#...|#...',
-  s: '.....|.....|.####|#....|.###.|....#|####.', t: '.#..|.#..|###.|.#..|.#..|.#.#|..#.',
-  u: '.....|.....|#...#|#...#|#...#|#..##|.##.#', v: '.....|.....|#...#|#...#|#...#|.#.#.|..#..',
-  w: '.....|.....|#...#|#...#|#.#.#|#.#.#|.#.#.', x: '.....|.....|#...#|.#.#.|..#..|.#.#.|#...#',
-  y: '.....|.....|#...#|#...#|#...#|#...#|.####|....#|.###.', z: '.....|.....|#####|...#.|..#..|.#...|#####',
-  0: '.###.|#...#|#..##|#.#.#|##..#|#...#|.###.', 1: '.#.|##.|.#.|.#.|.#.|.#.|###',
-  2: '.###.|#...#|....#|...#.|..#..|.#...|#####', 3: '####.|....#|....#|.###.|....#|....#|####.',
-  4: '...#.|..##.|.#.#.|#..#.|#####|...#.|...#.', 5: '#####|#....|####.|....#|....#|#...#|.###.',
-  6: '..##.|.#...|#....|####.|#...#|#...#|.###.', 7: '#####|....#|...#.|..#..|.#...|.#...|.#...',
-  8: '.###.|#...#|#...#|.###.|#...#|#...#|.###.', 9: '.###.|#...#|#...#|.####|....#|...#.|.##..',
-  '.': '.|.|.|.|.|.|#', ',': '..|..|..|..|..|.#|.#|#.', ':': '.|.|#|.|.|#|.', ';': '..|..|.#|..|..|.#|.#|#.',
-  '!': '#|#|#|#|#|.|#', '?': '.###.|#...#|....#|...#.|..#..|.....|..#..', "'": '#|#|.|.|.|.|.',
-  '"': '#.#|#.#|...|...|...|...|...', '-': '....|....|....|####|....|....|....', '_': '.....|.....|.....|.....|.....|.....|#####',
-  '+': '.....|..#..|..#..|#####|..#..|..#..|.....', '=': '....|....|####|....|####|....|....',
-  '/': '....#|....#|...#.|..#..|.#...|#....|#....', '\\': '#....|#....|.#...|..#..|...#.|....#|....#',
-  '(': '..#|.#.|#..|#..|#..|.#.|..#', ')': '#..|.#.|..#|..#|..#|.#.|#..', '[': '###|#..|#..|#..|#..|#..|###', ']': '###|..#|..#|..#|..#|..#|###',
-  '<': '...#|..#.|.#..|#...|.#..|..#.|...#', '>': '#...|.#..|..#.|...#|..#.|.#..|#...',
-  '#': '.#.#.|.#.#.|#####|.#.#.|#####|.#.#.|.#.#.', '%': '##..#|##..#|...#.|..#..|.#...|#..##|#..##',
-  '&': '.##..|#..#.|#.#..|.#...|#.#.#|#..#.|.##.#', '*': '.....|..#..|#.#.#|.###.|#.#.#|..#..|.....',
-  '@': '.###.|#...#|#.###|#.#.#|#.###|#....|.###.', '$': '..#..|.####|#.#..|.###.|..#.#|####.|..#..',
-  '^': '.#.|#.#|...|...|...|...|...', '~': '.....|.....|.#...|#.#.#|...#.|.....|.....', '|': '#|#|#|#|#|#|#',
-  '`': '#.|.#|..|..|..|..|..', '{': '..#|.#.|.#.|#..|.#.|.#.|..#', '}': '#..|.#.|.#.|..#|.#.|.#.|#..',
-  '·': '.|.|.|#|.|.|.', '✓': '.....|....#|....#|...#.|#.#..|.#...|.....',
-  '←': '.....|..#..|.#...|#####|.#...|..#..|.....', '→': '.....|..#..|...#.|#####|...#.|..#..|.....',
-  '♪': '..##|..#.|..#.|..#.|###.|###.|.#..',
-};
+const CAP = 7;                 // capital height at scale 1, in canvas pixels
+const CAP_RATIO = 0.71;        // capital height / font size for the fonts below
+const FAMILY = '"Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif';
 
-// Each glyph: width and its pixel runs [x, y, length] (horizontal runs, fewer rectangles to draw).
-const GLYPHS = new Map();
-for (const [ch, src] of Object.entries(G)) {
-  const rows = src.split('|');
-  const width = Math.max(...rows.map((r) => r.length));
-  const runs = [];
-  rows.forEach((row, y) => {
-    let x = 0;
-    while (x < row.length) {
-      if (row[x] !== '#') { x++; continue; }
-      let n = 0;
-      while (row[x + n] === '#') n++;
-      runs.push([x, y, n]);
-      x += n;
-    }
-  });
-  GLYPHS.set(ch, { width, runs });
-}
-
-const CAP = 7;          // capital height in font pixels
-const GAP = 1;          // space between letters
+const probe = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
 
 function clean(text) {
-  return String(text ?? '').replace(/…/g, '...').replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/⌫/g, '←');
+  return String(text ?? '').replace(/⌫/g, '←');
+}
+
+function fontFor(scale, weight = 600) {
+  return `${weight} ${(CAP * scale) / CAP_RATIO}px ${FAMILY}`;
 }
 
 export const PixelFont = {
   CAP,
+  FAMILY,
+  font: fontFor,
   // width of text in canvas pixels at this scale
-  measure(text, scale = 1) {
-    const t = clean(text);
-    let w = 0;
-    for (const ch of t) w += ((GLYPHS.get(ch) || GLYPHS.get('?')).width + GAP);
-    return Math.max(0, w - GAP) * scale;
+  measure(text, scale = 1, weight = 600) {
+    if (!probe) return String(text ?? '').length * CAP * scale * 0.6;
+    probe.font = fontFor(scale, weight);
+    return probe.measureText(clean(text)).width;
   },
-  // the biggest whole scale at which text fits in maxW x maxH (capitals only count for height)
-  fit(text, maxW, maxH = Infinity, maxScale = 12) {
-    const w = this.measure(text, 1) || 1;
-    return Math.max(1, Math.min(maxScale, Math.floor(maxW / w), Math.floor(maxH / CAP)));
+  // the biggest scale at which text fits in maxW x maxH (capitals only count for height)
+  fit(text, maxW, maxH = Infinity, maxScale = 12, weight = 600) {
+    const w = this.measure(text, 1, weight) || 1;
+    return Math.max(0.5, Math.min(maxScale, maxW / w, maxH / CAP));
   },
-  // cut text with '..' so it is at most maxW wide
-  clip(text, maxW, scale = 1) {
+  // cut text with '…' so it is at most maxW wide
+  clip(text, maxW, scale = 1, weight = 600) {
     let t = clean(text);
-    if (this.measure(t, scale) <= maxW) return t;
-    while (t.length > 1 && this.measure(t + '..', scale) > maxW) t = t.slice(0, -1);
-    return t + '..';
+    if (this.measure(t, scale, weight) <= maxW) return t;
+    while (t.length > 1 && this.measure(t + '…', scale, weight) > maxW) t = t.slice(0, -1);
+    return t.trimEnd() + '…';
   },
-  draw(ctx, text, x, y, { scale = 1, color = '#ffffff', align = 'left', baseline = 'middle', shadow = null, shadowOffset = null } = {}) {
+  // y is the middle of the capitals (baseline 'middle') or their top (baseline 'top')
+  draw(ctx, text, x, y, { scale = 1, color = '#ffffff', align = 'left', baseline = 'middle', shadow = null, weight = 600, tracking = 0 } = {}) {
     const t = clean(text);
-    const s = Math.max(1, Math.round(scale));
-    const w = this.measure(t, s);
-    let left = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
-    let top = baseline === 'top' ? y : y - (CAP * s) / 2;
-    left = Math.round(left); top = Math.round(top);
-    const pass = (dx, dy, fill) => {
-      ctx.fillStyle = fill;
-      let cx = left + dx;
-      for (const ch of t) {
-        const g = GLYPHS.get(ch) || GLYPHS.get('?');
-        for (const [gx, gy, n] of g.runs) ctx.fillRect(cx + gx * s, top + dy + gy * s, n * s, s);
-        cx += (g.width + GAP) * s;
-      }
-    };
-    if (shadow) { const o = shadowOffset ?? s; pass(o, o, shadow); }
-    pass(0, 0, color);
+    const cap = CAP * scale;
+    ctx.save();
+    ctx.font = fontFor(scale, weight);
+    ctx.textAlign = align;
+    ctx.textBaseline = 'alphabetic';
+    if ('letterSpacing' in ctx) ctx.letterSpacing = `${tracking}px`;
+    if (shadow) { ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = Math.max(1, cap * 0.35); ctx.shadowOffsetY = cap * 0.08; }
+    ctx.fillStyle = color;
+    const base = baseline === 'top' ? y + cap : y + cap / 2;
+    ctx.fillText(t, x, base);
+    const w = ctx.measureText(t).width;
+    ctx.restore();
     return w;
   },
 };

@@ -2,12 +2,12 @@
   "version": 1,
   "settings": {
     "sky": {
-      "type": "panorama",
+      "type": "gradient",
       "color": "#9ccbee",
-      "topColor": "#3f7fd2",
-      "horizonColor": "#cfe5f4",
-      "bottomColor": "#5b6150",
-      "sunSize": 1.5,
+      "topColor": "#1d5ad1",
+      "horizonColor": "#b3dcff",
+      "bottomColor": "#7fb2ee",
+      "sunSize": 1.2,
       "matchFog": true,
       "texture": "assets/textures/NightSkyHDRI008_2K_TONEMAPPED.jpg",
       "rotation": 0,

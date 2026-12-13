@@ -137,33 +137,32 @@ export default class GorillaNetwork extends Component {
 
   makeTag() {
     const canvas = document.createElement('canvas');
-    canvas.width = 204; canvas.height = 26;          // pixel-art name tag: 5 mm pixels, fits 16 letters
+    canvas.width = 816; canvas.height = 104;           // about 1 m x 13 cm, drawn sharp
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
-    tex.magFilter = THREE.NearestFilter;
+    tex.anisotropy = 4;
     const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false }));
-    sprite.scale.set(canvas.width * 0.005, canvas.height * 0.005, 1);
+    sprite.scale.set(canvas.width * 0.00125, canvas.height * 0.00125, 1);
     sprite.renderOrder = 5;
     sprite.userData.canvas = canvas;
     return sprite;
   }
 
+  // a dark rounded pill with the name in it
   drawTag(sprite, name) {
     const canvas = sprite.userData.canvas, ctx = canvas.getContext('2d');
     const W = canvas.width, H = canvas.height;
     ctx.clearRect(0, 0, W, H);
-    const scale = 2;
-    const text = PixelFont.clip(name, W - 10, scale);
-    const w = Math.min(W, PixelFont.measure(text, scale) + 6 + 2 * scale * 2), h = 7 * scale + 8 + (scale > 1 ? 2 : 0);
-    const x = Math.floor((W - w) / 2), y = Math.floor((H - h) / 2);
-    // dark box with notched corners and a 1-pixel outline
-    ctx.fillStyle = '#0d0e17';
-    ctx.fillRect(x + 1, y, w - 2, h); ctx.fillRect(x, y + 1, w, h - 2);
-    ctx.fillStyle = '#262b44';
-    ctx.fillRect(x + 1, y + 1, w - 2, h - 2);
-    ctx.fillStyle = '#333c57';
-    ctx.fillRect(x + 2, y + 1, w - 4, 1);
-    PixelFont.draw(ctx, text, W / 2, y + h / 2, { scale, align: 'center', color: '#f4f4f4', shadow: '#0d0e17' });
+    const scale = 5.4, padX = 30;
+    const text = PixelFont.clip(name || 'Player', W - padX * 2 - 8, scale, 600);
+    const w = Math.min(W - 4, PixelFont.measure(text, scale, 600) + padX * 2), h = H - 28;
+    const x = (W - w) / 2, y = (H - h) / 2, r = h / 2;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+    ctx.fillStyle = 'rgba(12,14,18,0.72)'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.stroke();
+    PixelFont.draw(ctx, text, W / 2, H / 2, { scale, align: 'center', color: '#eef0f3', weight: 600 });
     sprite.material.map.needsUpdate = true;
   }
 

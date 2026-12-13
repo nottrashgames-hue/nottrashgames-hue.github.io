@@ -21,6 +21,7 @@
 // ModelRenderer + GorillaAvatar for the body.
 import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
+import { assetUrl } from '/gorilla/engine/Assets.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const DOWN = new THREE.Vector3(0, -1, 0);
@@ -66,6 +67,8 @@ export default class GorillaPlayer extends Component {
     tapHaptics: { type: 'bool', default: true, tooltip: 'Buzz the controller when a hand hits something' },
     tapSounds: { type: 'bool', default: true, tooltip: 'A thump when a hand hits something' },
     tapVolume: { type: 'number', default: 0.5, min: 0, max: 2, step: 0.05 },
+    tapSoundFiles: { type: 'string', default: 'assets/audio/hand-tap-{n}.wav', tooltip: 'Hit sounds: {n} runs from 1 to Tap Sound Count, one picked at random per hit. Empty = a built-in thump' },
+    tapSoundCount: { type: 'int', default: 8, min: 0, max: 32 },
     leftHandOffset: { type: 'vec3', default: [0, 0, -0.04] },
     rightHandOffset: { type: 'vec3', default: [0, 0, -0.04] },
 
@@ -134,7 +137,7 @@ export default class GorillaPlayer extends Component {
 
   setupXR() {
     const xr = this.engine.renderer.xr;
-    const wake = () => { const ac = (GorillaPlayer.audio ||= new AudioContext()); if (ac.state !== 'running') ac.resume().catch(() => {}); };
+    const wake = () => { const ac = (GorillaPlayer.audio ||= new AudioContext()); if (ac.state !== 'running') ac.resume().catch(() => {}); if (this.tapSounds) this.loadTaps(ac); };
     if (!GorillaPlayer._wakeHooked) {
       GorillaPlayer._wakeHooked = true;
       for (const e of ['pointerdown', 'keydown']) window.addEventListener(e, wake, true);
@@ -672,11 +675,43 @@ export default class GorillaPlayer extends Component {
     }
   }
 
+  // the hit sound files, decoded once and shared
+  loadTaps(ac) {
+    const key = `${this.tapSoundFiles}|${this.tapSoundCount}`;
+    if (GorillaPlayer._tapKey === key) return GorillaPlayer.taps;
+    GorillaPlayer._tapKey = key;
+    GorillaPlayer.taps = [];
+    if (!this.tapSoundFiles || !this.tapSoundCount) return GorillaPlayer.taps;
+    const list = GorillaPlayer.taps;
+    for (let n = 1; n <= this.tapSoundCount; n++) {
+      fetch(assetUrl(this.tapSoundFiles.replace('{n}', n)))
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status))))
+        .then((b) => ac.decodeAudioData(b))
+        .then((buf) => { if (GorillaPlayer.taps === list) list.push(buf); })
+        .catch(() => { /* missing: the built-in thump plays instead */ });
+    }
+    return list;
+  }
+
   playTap(k, i) {
     try {
       const ac = (GorillaPlayer.audio ||= new AudioContext());
       if (ac.state !== 'running') { ac.resume().catch(() => {}); if (ac.state !== 'running') return; }
       const t = ac.currentTime;
+      const taps = this.loadTaps(ac);
+      if (taps.length) {
+        // a random hit (not the same one twice in a row), pitched a touch per hand, louder when faster
+        let n = Math.floor(Math.random() * taps.length);
+        if (taps.length > 1 && n === this._lastTap) n = (n + 1) % taps.length;
+        this._lastTap = n;
+        const src = ac.createBufferSource(), g = ac.createGain();
+        src.buffer = taps[n];
+        src.playbackRate.value = (i ? 1.03 : 0.97) * (0.94 + Math.random() * 0.12);
+        g.gain.value = this.tapVolume * (0.3 + 0.9 * k);
+        src.connect(g).connect(ac.destination);
+        src.start(t);
+        return;
+      }
       // a short low thump: a falling sine plus a click of filtered noise
       const o = ac.createOscillator(), og = ac.createGain();
       o.frequency.setValueAtTime(150 + 60 * k + (i ? 12 : 0), t);

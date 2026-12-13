@@ -24,7 +24,7 @@
 // test mode (the map can't change after the test). Maps are saved on Supabase (maps / runs tables).
 import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
-import { TouchPanel, PALETTE, tone } from '/gorilla/engine/components/TouchPanel.js';
+import { TouchPanel, PALETTE, tone, mix, roundRect, drawIcon } from '/gorilla/engine/components/TouchPanel.js';
 import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
 
 const SCENES = {
@@ -34,7 +34,7 @@ const SCENES = {
 };
 const DRAFT_KEY = 'canopy.mapDraft';
 const PICK_KEY = 'canopy.mapPick';
-const COLORS = ['#94b0c2', '#f4f4f4', '#566c86', '#333c57', '#b13e53', '#ef7d57', '#ffcd75', '#a7f070', '#38b764', '#41a6f6', '#3b5dc9', '#7a4a2a'];
+const COLORS = ['#c9ced6', '#f4f4f2', '#6b7280', '#2f343d', '#d9434b', '#e8833a', '#f0c04a', '#9bd65c', '#2fb873', '#5aa9ff', '#3a6ff0', '#8b5cf6', '#7a4a2a'];
 const KEYS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
 const GRID = 0.25;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -88,14 +88,17 @@ function emptyMap() {
   };
 }
 
-// A text label drawn with the pixel font that always faces you.
-function makeLabel(text, color = '#ffffff', height = 0.25) {
-  const font = 3, pad = 4;
-  const w = PixelFont.measure(text, font) + pad * 2, h = PixelFont.CAP * font + pad * 2 + 2;
+// A floating label (a dark pill with a coloured dot) that always faces you.
+function makeLabel(text, color = '#ffffff', height = 0.22) {
+  const scale = 6.5, h = 104, pad = 30, dot = 11;
+  const tw = PixelFont.measure(text, scale, 700);
+  const w = Math.ceil(pad + dot * 2 + 16 + tw + pad);
   const c = document.createElement('canvas'); c.width = w; c.height = h;
-  const ctx = c.getContext('2d'); ctx.textBaseline = 'middle';
-  PixelFont.draw(ctx, text, w / 2, h / 2, { scale: font, color, align: 'center', shadow: '#0d0e17' });
-  const tex = new THREE.CanvasTexture(c); tex.magFilter = THREE.NearestFilter; tex.colorSpace = THREE.SRGBColorSpace;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = 'rgba(12,14,18,0.78)'; roundRect(ctx, 0, 0, w, h, h / 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(pad + dot, h / 2, dot, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+  PixelFont.draw(ctx, text, pad + dot * 2 + 16, h / 2, { scale, color: '#eef0f3', weight: 700 });
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
   const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, toneMapped: false, transparent: true, depthWrite: false }));
   s.scale.set(height * w / h, height, 1);
   return s;
@@ -158,7 +161,7 @@ class MapWorld {
         pad.position.y = 0.03;
         const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.4, 4).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
         arrow.position.set(0, 0.12, -0.3);
-        const label = makeLabel('SPAWN', '#41a6f6', 0.18); label.position.y = 0.6;
+        const label = makeLabel('Spawn', '#5aa9ff', 0.18); label.position.y = 0.6;
         e.object.add(pad, arrow, label);
         it.pick = [pad, arrow];
         it.visuals = [pad, arrow, label];
@@ -168,7 +171,7 @@ class MapWorld {
         const core = new THREE.Mesh(new THREE.SphereGeometry(0.35, 16, 8), new THREE.MeshBasicMaterial({ color, toneMapped: false }));
         const ring = new THREE.Mesh(new THREE.TorusGeometry(1.02, 0.025, 6, 48), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
         ring.rotation.x = Math.PI / 2;
-        const label = makeLabel(kind === 'start' ? 'START' : 'FINISH', kind === 'start' ? '#a7f070' : '#ffcd75', 0.3);
+        const label = makeLabel(kind === 'start' ? 'Start' : 'Finish', kind === 'start' ? '#5fe0a0' : '#f0c04a', 0.3);
         e.object.add(orb, core, ring);
         e.object.add(label);
         it.orb = orb; it.core = core; it.ring = ring; it.label = label;
@@ -272,11 +275,11 @@ class RunClock {
       if (pb) this.best = ms;
       beep(660, 0.12); setTimeout(() => beep(990, 0.25), 120);
       buzz(p, 1, 150);
-      this.message = { text: `FINISH ${formatTime(ms)}${pb ? ' BEST!' : ''}`, color: YELLOW, until: performance.now() + 5000 };
+      this.message = { text: `Finished in ${formatTime(ms)}${pb ? '  ·  new best' : ''}`, color: YELLOW, until: performance.now() + 5000 };
       this.onFinish?.(ms, pb);
     }
     // fell off the map: back to the spawn
-    if (p.headPosition().y < this.bottom - 25) this.respawn('FELL OFF');
+    if (p.headPosition().y < this.bottom - 25) this.respawn('Fell off');
   }
 
   respawn(why = null) {
@@ -296,14 +299,14 @@ class RunClock {
   }
 }
 
-// A small timer display that follows your view.
+// A small timer / message display that follows your view.
 class Hud {
   constructor(player) {
     this.canvas = document.createElement('canvas');
-    this.canvas.width = 192; this.canvas.height = 40;
+    this.canvas.width = 720; this.canvas.height = 120;
     this.ctx = this.canvas.getContext('2d');
-    this.tex = new THREE.CanvasTexture(this.canvas); this.tex.magFilter = THREE.NearestFilter; this.tex.colorSpace = THREE.SRGBColorSpace;
-    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.192, 0.04), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, fog: false }));
+    this.tex = new THREE.CanvasTexture(this.canvas); this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.21, 0.035), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, fog: false }));
     this.mesh.renderOrder = 999;
     this.mesh.position.set(0, -0.11, -0.45);
     this.mesh.frustumCulled = false;
@@ -321,15 +324,16 @@ class Hud {
     this.mesh.visible = !!msg;
     if (key === this.text) return;
     this.text = key;
-    const { ctx, canvas } = this;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const { ctx, canvas } = this, W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
     if (!msg) { this.tex.needsUpdate = true; return; }
-    ctx.textBaseline = 'middle';
-    const s = Math.min(3, PixelFont.fit(msg.text, canvas.width - 12, canvas.height - 10));
-    const w = PixelFont.measure(msg.text, s) + 14;
-    ctx.fillStyle = 'rgba(13,14,23,0.7)';
-    ctx.fillRect(Math.round((canvas.width - w) / 2), 4, Math.round(w), canvas.height - 8);
-    PixelFont.draw(ctx, msg.text, canvas.width / 2, canvas.height / 2, { scale: s, color: msg.color, align: 'center', shadow: '#0d0e17' });
+    const s = Math.min(6.2, PixelFont.fit(msg.text, W - 90, H - 50, 12, 700));
+    const tw = PixelFont.measure(msg.text, s, 700);
+    const w = Math.min(W - 4, tw + 72), h = H - 16;
+    const x = (W - w) / 2, y = 8;
+    ctx.fillStyle = 'rgba(12,14,18,0.72)'; roundRect(ctx, x, y, w, h, h / 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + 30, H / 2, 9, 0, Math.PI * 2); ctx.fillStyle = msg.color; ctx.fill();
+    PixelFont.draw(ctx, msg.text, x + 50, H / 2, { scale: s, color: '#eef0f3', weight: 700 });
     this.tex.needsUpdate = true;
   }
   dispose() { this.mesh.removeFromParent(); this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.tex.dispose(); }
@@ -348,18 +352,20 @@ function spawnPanel(scene, Cls, name, props, pos, lookAt) {
 }
 
 // ================================================================= Map Browser
+// PLAY: every published map. CREATE: your own maps, each with Edit and Delete, and New map.
 export class MapBrowser extends TouchPanel {
   static category = 'Speedrun';
   static allowMultiple = false;
   static props = {
     width: { type: 'number', default: 1.8, min: 0.4, max: 10, step: 0.01 },
     height: { type: 'number', default: 1.2, min: 0.3, max: 10, step: 0.01 },
-    openFromMenu: { type: 'bool', default: true, tooltip: 'Hidden until the Menu Screen\'s PLAY button is pressed (put both on the same screen). Off = always showing' },
+    openFromMenu: { type: 'bool', default: true, tooltip: 'Hidden until the Menu Screen\'s PLAY (all maps) or CREATE (your maps) is pressed. Put both on the same screen. Off = always showing all maps' },
     ...TouchPanel.panelProps,
   };
 
   onAttach() {
-    this.sort = 'popular'; this.maps = []; this.page = 0; this.status = 'Loading maps...';
+    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.page = 0;
+    this.status = ''; this.loading = false; this.confirm = null; this.busy = false; this.counts = {};
     super.onAttach();
     this.open = !this.openFromMenu;
     this.mesh.visible = this.open;
@@ -369,20 +375,28 @@ export class MapBrowser extends TouchPanel {
 
   start() {
     super.start();
-    this.counts = {};
-    this._onMenu = (e) => { if (e.detail?.button === 'play' && this.openFromMenu) this.show(); };
+    this._onMenu = (e) => {
+      if (!this.openFromMenu) return;
+      const b = e.detail?.button;
+      if (b === 'play') this.show('all'); else if (b === 'create') this.show('mine');
+    };
     window.addEventListener('menu-button', this._onMenu);
-    if (this.open) this.show();
-    else if (window.canopyOpenBrowser) { window.canopyOpenBrowser = false; this.show(); }
+    const want = window.canopyOpenBrowser;
+    window.canopyOpenBrowser = false;
+    if (want) this.show(want === 'mine' ? 'mine' : 'all');
+    else if (this.open) this.show('all');
   }
 
-  // take over the panel (the Menu Screen's buttons go away until MENU is pressed)
-  show() {
+  // take over the panel (the Menu Screen's buttons come back with Menu)
+  show(view = 'all') {
     const menu = this.menuScreen;
     if (menu && this.openFromMenu) { menu.enabled = false; menu.mesh.visible = false; menu.reticle.visible = false; }
     this.open = true;
+    this.view = view;
+    this.page = 0;
+    this.confirm = null;
     this.mesh.visible = true;
-    this.handLock = [true, true];     // the hand that pressed PLAY doesn't also press a map
+    this.handLock = [true, true];     // the hand that pressed the menu button doesn't also press a map
     this._poked = [true, true];
     this.listen();
     this.fetch();
@@ -414,7 +428,7 @@ export class MapBrowser extends TouchPanel {
       net.on('directory', () => {
         if (pending) return;
         pending = true;
-        setTimeout(() => { pending = false; this.counts = net.mapCounts(); this.order(); this.layout(); this.draw(); }, 300);
+        setTimeout(() => { pending = false; this.counts = net.mapCounts(); if (this.view === 'all') { this.order(); this.layout(); } this.draw(); }, 300);
       }),
       net.on('status', () => this.draw()),
     ];
@@ -423,93 +437,173 @@ export class MapBrowser extends TouchPanel {
   onDetach() { for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); super.onDetach(); }
 
   async fetch() {
-    this.status = 'Loading maps...'; this.layout(); this.draw();
+    this.loading = true; this.status = '';
+    this.layout(); this.draw();
     try {
-      const rows = await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 60, p_offset: 0 });
-      this.maps = rows || [];
-      this.status = this.maps.length ? '' : 'No maps yet. Press CREATE in the menu to make the first one!';
+      if (this.view === 'mine') this.mine = (await this.engine.cloud.rpc('list_my_maps', { p_player: this.engine.profile.id })) || [];
+      else this.maps = (await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 60, p_offset: 0 })) || [];
     } catch (err) {
-      this.maps = [];
-      this.status = `Could not load maps: ${err.message}`;
+      this.status = `Couldn't load maps: ${err.message}`;
     }
-    this.page = 0;
+    this.loading = false;
+    this.page = Math.min(this.page, this.pages - 1);
     this.order();
     this.layout(); this.draw();
   }
 
+  get list() { return this.view === 'mine' ? this.mine : this.maps; }
+
   order() {
     const n = (m) => this.counts?.[m.id] || 0;
-    if (this.sort === 'popular') this.maps.sort((a, b) => n(b) - n(a) || Number(b.runners) - Number(a.runners) || (a.created_at < b.created_at ? 1 : -1));
+    if (this.view === 'all' && this.sort === 'popular') this.maps.sort((a, b) => n(b) - n(a) || Number(b.runners) - Number(a.runners) || (a.created_at < b.created_at ? 1 : -1));
   }
 
-  get perPage() { return this.canvas.height < 200 ? 4 : 5; }
-  get pages() { return Math.max(1, Math.ceil(this.maps.length / this.perPage)); }
+  get perPage() { return Math.max(1, Math.floor((this.canvas.height - 44 - 40 + 5) / 37)); }
+  get pages() { return Math.max(1, Math.ceil(this.list.length / this.perPage)); }
 
   layout() {
-    const W = this.canvas.width, H = this.canvas.height;
-    const pad = 10, top = 34, rowH = Math.floor((H - top - 40) / this.perPage);
-    const els = [
-      { id: 'tab:popular', label: 'POPULAR', color: BLUE, rect: [W - pad - 168, 9, 64, 18] },
-      { id: 'tab:new', label: 'NEW', color: BLUE, rect: [W - pad - 100, 9, 40, 18] },
-      { id: 'refresh', label: 'RELOAD', color: GREY, rect: [W - pad - 56, 9, 56, 18] },
-    ];
-    const list = this.maps.slice(this.page * this.perPage, (this.page + 1) * this.perPage);
-    list.forEach((m, i) => els.push({ id: 'map:' + m.id, map: m, rect: [pad, top + i * rowH, W - pad * 2, rowH - 3] }));
-    const by = H - 30;
-    els.push({ id: 'back', label: '< MENU', color: RED, rect: [pad, by, 70, 22] });
-    els.push({ id: 'prev', label: '<', color: GREY, rect: [W - pad - 104, by, 30, 22], disabled: this.page <= 0 });
-    els.push({ id: 'pageinfo', button: false, rect: [W - pad - 72, by, 40, 22] });
-    els.push({ id: 'next', label: '>', color: GREY, rect: [W - pad - 30, by, 30, 22], disabled: this.page >= this.pages - 1 });
-    els.push({ id: 'create', label: 'MAKE A MAP', color: BLUE, rect: [pad + 76, by, 90, 22] });
+    const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
+    if (this.confirm) {
+      const dw = 230, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2, bw = (dw - 36) / 2;
+      els.push({ id: 'cancel', label: 'Cancel', color: GREY, rect: [dx + 12, dy + dh - 32, bw, 22] });
+      els.push({ id: 'reallydelete', label: this.busy ? 'Deleting…' : 'Delete', color: RED, rect: [dx + 24 + bw, dy + dh - 32, bw, 22], disabled: this.busy });
+      this.elements = els;
+      return;
+    }
+    // header
+    els.push({ id: 'refresh', icon: 'refresh', color: GREY, rect: [W - pad - 22, 11, 22, 20] });
+    if (this.view === 'all') {
+      els.push({ id: 'tab:popular', label: 'Popular', color: GREY, rect: [W - pad - 22 - 6 - 112, 11, 56, 20] });
+      els.push({ id: 'tab:new', label: 'New', color: GREY, rect: [W - pad - 22 - 6 - 56, 11, 56, 20] });
+    } else {
+      els.push({ id: 'newmap', label: 'New map', icon: 'plus', color: BLUE, rect: [W - pad - 22 - 6 - 82, 11, 82, 20] });
+    }
+    // rows
+    const top = 44, rh = 32, list = this.list.slice(this.page * this.perPage, (this.page + 1) * this.perPage);
+    list.forEach((m, i) => {
+      const y = top + i * (rh + 5);
+      if (this.view === 'all') els.push({ id: 'map:' + m.id, map: m, rect: [pad, y, W - pad * 2, rh] });
+      else {
+        els.push({ id: 'row:' + m.id, map: m, button: false, rect: [pad, y, W - pad * 2, rh] });
+        els.push({ id: 'del:' + m.id, map: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55), rect: [W - pad - 6 - 26, y + 6, 26, rh - 12] });
+        els.push({ id: 'edit:' + m.id, map: m, label: 'Edit', icon: 'edit', color: GREY, rect: [W - pad - 6 - 26 - 6 - 58, y + 6, 58, rh - 12] });
+      }
+    });
+    // footer
+    const fy = H - pad - 20;
+    els.push({ id: 'back', label: 'Menu', icon: 'back', color: GREY, rect: [pad, fy, 64, 20] });
+    els.push({ id: 'prev', icon: 'back', color: GREY, rect: [W - pad - 48, fy, 22, 20], disabled: this.page <= 0 });
+    els.push({ id: 'next', icon: 'next', color: GREY, rect: [W - pad - 22, fy, 22, 20], disabled: this.page >= this.pages - 1 });
     this.elements = els;
   }
 
   drawContent(ctx, W, H) {
-    this.text('MAPS', 12, 18, { size: 14, color: this.accent });
-    const net = this.net;
+    const pad = 12;
+    const title = this.view === 'mine' ? 'My maps' : 'Maps';
+    const tw = this.text(title, pad, 21, { size: 9, weight: 700 });
     const online = Object.values(this.counts || {}).reduce((a, b) => a + b, 0);
-    this.text(net?.status === 'online' ? `${online} PLAYING` : net?.status === 'connecting' ? 'CONNECTING...' : 'OFFLINE', 62, 18, { size: 7, color: net?.status === 'online' ? GREEN : LIGHT });
+    const sub = this.view === 'mine' ? `${this.mine.length} published` : this.net?.status === 'online' ? `${online} playing now` : this.net?.status === 'connecting' ? 'Connecting…' : 'Offline';
+    if (this.view === 'all' && online > 0) { ctx.beginPath(); ctx.arc(pad + tw + 10, 21, 2.2, 0, Math.PI * 2); ctx.fillStyle = GREEN; ctx.fill(); }
+    this.text(sub, pad + tw + (this.view === 'all' && online > 0 ? 16 : 9), 21.5, { size: 4.6, weight: 500, color: LIGHT });
+
     for (const e of this.elements) {
-      if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? BLUE : GREY }); continue; }
-      if (e.map) { this.drawMapRow(e); continue; }
-      if (e.id === 'pageinfo') { const [x, y, w, h] = e.rect; this.text(`${this.page + 1}/${this.pages}`, x + w / 2, y + h / 2, { align: 'center', color: LIGHT }); continue; }
+      if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
+      if (e.id.startsWith('map:')) { this.drawMapRow(e); continue; }
+      if (e.id.startsWith('row:')) { this.drawMineRow(e); continue; }
       this.drawButton(e, { disabled: e.disabled });
     }
-    if (this.status) this.text(this.status, W / 2, H / 2, { align: 'center', color: LIGHT, maxWidth: W - 30 });
+    // page counter
+    if (!this.confirm) this.text(`${this.page + 1} / ${this.pages}`, W - pad - 60, H - pad - 10, { size: 4.4, align: 'right', color: LIGHT, weight: 500 });
+
+    // empty / loading / error
+    if (!this.confirm && !this.list.length) {
+      const cy = 44 + (H - 44 - 40) / 2;
+      let head, body;
+      if (this.loading) { head = 'Loading maps…'; body = ''; }
+      else if (this.status) { head = 'Something went wrong'; body = this.status; }
+      else if (this.view === 'mine') { head = "You haven't published a map yet"; body = 'Press New map to start building.'; }
+      else { head = 'No maps yet'; body = 'Press Create on the menu to build the first one.'; }
+      this.text(head, W / 2, cy - 5, { size: 6, weight: 700, align: 'center', maxWidth: W - 40 });
+      if (body) this.text(body, W / 2, cy + 8, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
+    }
+    if (this.confirm) this.drawConfirm(ctx, W, H);
   }
 
   drawMapRow(e) {
-    const [x, y, w, h] = e.rect.map(Math.round), m = e.map;
-    const hot = this.hover === e.id, flash = this.flash?.id === e.id;
-    this.box(x, y, w, h, { fill: flash ? tone(SLATE, 0.3) : hot ? tone(SLATE, 0.15) : SLATE, edge: hot ? PALETTE.white : PALETTE.ink });
-    const n = this.counts?.[m.id] || 0;
-    this.text(m.title || 'Untitled', x + 8, y + h * 0.36, { scale: 2, color: PALETTE.white, maxWidth: w - 124 });
-    this.text(`by ${m.author || 'someone'}`, x + 8, y + h * 0.78, { scale: 1, color: m.author_color || LIGHT, maxWidth: w - 120 });
-    // players in this map right now
-    const px = x + w - 108;
-    this.box(px, y + 4, 44, h - 8, { fill: n ? tone(GREEN, -0.35) : tone(SLATE, -0.3), inset: true, notch: 1 });
-    this.personIcon(px + 7, y + h / 2, n ? '#a7f070' : GREY);
-    this.text(String(n), px + 30, y + h / 2, { align: 'center', size: 7, color: n ? '#a7f070' : LIGHT });
-    this.text(m.best_ms ? formatTime(m.best_ms) : 'NO RUNS', x + w - 8, y + h * 0.33, { align: 'right', scale: 1, color: YELLOW });
-    this.text(`${m.runners || 0} RUNNERS`, x + w - 8, y + h * 0.72, { align: 'right', scale: 1, color: LIGHT });
+    const [x, y, w, h] = e.rect, m = e.map, { ctx } = this;
+    const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
+    this.box(x, y, w, h, { fill: flash ? tone(PALETTE.slate, 0.14) : hot ? tone(PALETTE.slate, 0.07) : PALETTE.slate, edge: hot ? PALETTE.white : PALETTE.ink, radius: 7 });
+    this.text(m.title || 'Untitled', x + 10, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 140 });
+    ctx.beginPath(); ctx.arc(x + 12, y + 22.5, 2, 0, Math.PI * 2); ctx.fillStyle = m.author_color || LIGHT; ctx.fill();
+    this.text(m.author || 'someone', x + 17, y + 22.5, { size: 4.3, weight: 500, color: LIGHT, maxWidth: w - 150 });
+    // players in this map now
+    const n = this.counts?.[m.id] || 0, px = x + w - 128, py = y + 9, pw = 34, ph = 14;
+    ctx.fillStyle = n ? 'rgba(47,184,115,0.18)' : 'rgba(255,255,255,0.05)';
+    roundRect(ctx, px, py, pw, ph, ph / 2); ctx.fill();
+    drawIcon(ctx, 'person', px + 10, py + ph / 2, 7, n ? '#5fe0a0' : LIGHT);
+    this.text(String(n), px + 22, py + ph / 2, { size: 4.6, weight: 700, color: n ? '#5fe0a0' : LIGHT });
+    // best time and runners
+    this.text(m.best_ms ? formatTime(m.best_ms) : '—', x + w - 10, y + 11.5, { size: 5, weight: 700, align: 'right' });
+    this.text(`${m.runners || 0} ${Number(m.runners) === 1 ? 'runner' : 'runners'}`, x + w - 10, y + 22.5, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
   }
 
-  personIcon(x, cy, color) {
-    const { ctx } = this;
-    ctx.fillStyle = color;
-    ctx.fillRect(Math.round(x + 2), Math.round(cy - 6), 4, 4);       // head
-    ctx.fillRect(Math.round(x), Math.round(cy - 1), 8, 6);           // body
+  drawMineRow(e) {
+    const [x, y, w, h] = e.rect, m = e.map;
+    this.box(x, y, w, h, { fill: PALETTE.slate, radius: 7 });
+    this.text(m.title || 'Untitled', x + 10, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 120 });
+    const bits = [`${m.shapes || 0} shapes`, `${m.runners || 0} ${Number(m.runners) === 1 ? 'runner' : 'runners'}`];
+    if (m.best_ms) bits.push(`best ${formatTime(m.best_ms)}`);
+    this.text(bits.join('  ·  '), x + 10, y + 22.5, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w - 120 });
+  }
+
+  drawConfirm(ctx, W, H) {
+    ctx.fillStyle = 'rgba(5,6,8,0.62)';
+    roundRect(ctx, 0, 0, W, H, 12); ctx.fill();
+    const dw = 230, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2;
+    this.box(dx, dy, dw, dh, { fill: PALETTE.slate, radius: 10, edge: 'rgba(255,255,255,0.12)' });
+    this.text(`Delete “${this.confirm.title || 'Untitled'}”?`, dx + 14, dy + 17, { size: 6.2, weight: 700, maxWidth: dw - 28 });
+    this.text('It disappears for everyone, along with its leaderboard.', dx + 14, dy + 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: dw - 28 });
+    this.text(this.confirm.error || "This can't be undone.", dx + 14, dy + 44, { size: 4.2, weight: 500, color: this.confirm.error ? '#ff8a8f' : LIGHT, maxWidth: dw - 28 });
+    for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
   }
 
   onPress(e) {
-    if (e.id.startsWith('tab:')) { this.sort = e.id.slice(4); this.fetch(); return; }
-    if (e.id === 'refresh') { this.fetch(); return; }
-    if (e.id === 'prev') this.page = Math.max(0, this.page - 1);
-    else if (e.id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
-    else if (e.id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
-    else if (e.id === 'create') this.go(SCENES.create);
-    else if (e.map) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
+    const id = e.id;
+    if (id.startsWith('tab:')) { this.sort = id.slice(4); this.page = 0; this.fetch(); return; }
+    if (id === 'refresh') { this.fetch(); return; }
+    if (id === 'prev') this.page = Math.max(0, this.page - 1);
+    else if (id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
+    else if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
+    else if (id === 'newmap') this.openMaker({ mode: 'new' });
+    else if (id.startsWith('edit:')) this.openMaker({ mode: 'edit', id: e.map.id, title: e.map.title });
+    else if (id.startsWith('del:')) this.confirm = { id: e.map.id, title: e.map.title };
+    else if (id === 'cancel') this.confirm = null;
+    else if (id === 'reallydelete') this.deleteMap();
+    else if (e.map && id.startsWith('map:')) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
     this.layout();
+  }
+
+  async deleteMap() {
+    const c = this.confirm;
+    if (!c || this.busy) return;
+    this.busy = true; c.error = null;
+    this.layout(); this.draw();
+    try {
+      const p = await ensureProfileOnline(this.engine);
+      await this.engine.cloud.rpc('delete_map', { p_player: p.id, p_secret: p.secret, p_map: c.id });
+      this.mine = this.mine.filter((m) => m.id !== c.id);
+      this.confirm = null;
+      this.page = Math.min(this.page, this.pages - 1);
+    } catch (err) {
+      c.error = `Couldn't delete: ${err.message}`;
+    }
+    this.busy = false;
+    this.layout(); this.draw();
+  }
+
+  openMaker(open) {
+    window.canopyMakerOpen = open;
+    this.go(SCENES.create);
   }
 
   go(path) {
@@ -527,48 +621,64 @@ class LeaderboardPanel extends TouchPanel {
     ...TouchPanel.panelProps,
   };
 
-  onAttach() { this.rows = []; this.page = 0; this.owner = null; this.status = 'Loading...'; super.onAttach(); }
+  onAttach() { this.rows = []; this.page = 0; this.owner = null; this.status = 'Loading…'; super.onAttach(); }
 
   get pages() { return Math.max(1, Math.ceil(this.rows.length / 10)); }
 
   layout() {
-    const W = this.canvas.width, H = this.canvas.height, pad = 10, by = H - 28;
+    const W = this.canvas.width, H = this.canvas.height, pad = 12, fy = H - pad - 20;
     this.elements = [
-      { id: 'prev', label: '<', color: GREY, rect: [W - pad - 70, 36, 24, 18], disabled: this.page <= 0 },
-      { id: 'next', label: '>', color: GREY, rect: [W - pad - 24, 36, 24, 18], disabled: this.page >= this.pages - 1 },
-      { id: 'respawn', label: 'RESPAWN', color: BLUE, rect: [pad, by, 80, 20] },
-      { id: 'leave', label: 'LEAVE MAP', color: RED, rect: [W - pad - 86, by, 86, 20] },
+      { id: 'prev', icon: 'back', color: GREY, rect: [W - pad - 46, 45, 20, 16], disabled: this.page <= 0 },
+      { id: 'next', icon: 'next', color: GREY, rect: [W - pad - 20, 45, 20, 16], disabled: this.page >= this.pages - 1 },
+      { id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [W - pad - 64 - 6 - 78, fy, 78, 20] },
+      { id: 'leave', label: 'Leave', icon: 'back', color: GREY, rect: [W - pad - 64, fy, 64, 20] },
     ];
   }
 
   drawContent(ctx, W, H) {
-    const o = this.owner;
-    this.text(o?.title || 'MAP', 12, 16, { scale: 2, color: this.accent, maxWidth: W - 24 });
-    this.text(o?.author ? `by ${o.author}` : '', 12, 31, { scale: 1, color: LIGHT, maxWidth: 120 });
-    const net = this.engine.network;
-    const L = net.lobby;
+    const o = this.owner, pad = 12;
+    this.text(o?.title || 'Map', pad, 18, { size: 9, weight: 700, maxWidth: W - 130 });
+    this.text(o?.author ? `by ${o.author}` : '', pad, 31, { size: 4.4, weight: 500, color: LIGHT, maxWidth: W - 130 });
+    // which server you're on
+    const net = this.engine.network, L = net.lobby;
     const inMap = o?.mapId ? net.mapCounts()[o.mapId] || (L ? L.count : 0) : 0;
-    this.text(L ? `SERVER ${L.code}  ${L.count}/${L.max}  ·  ${inMap} IN MAP` : net.status === 'online' ? 'JOINING A SERVER...' : 'OFFLINE', 12, 44, { scale: 1, color: L ? GREEN : LIGHT, maxWidth: W - 100 });
-    this.text('TOP 50', W - 10 - 78, 45, { align: 'right', scale: 1, color: YELLOW });
+    const serverText = L ? `Server ${L.code}  ·  ${L.count}/${L.max}` : net.status === 'online' ? 'Joining a server…' : 'Offline';
+    const sw = this.text(serverText, W - pad, 18, { size: 4.6, weight: 600, align: 'right', color: L ? PALETTE.white : LIGHT });
+    ctx.beginPath(); ctx.arc(W - pad - sw - 6, 18, 2, 0, Math.PI * 2); ctx.fillStyle = L ? GREEN : LIGHT; ctx.fill();
+    if (L) this.text(`${inMap} in this map`, W - pad, 31, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
+
     // the board
-    const top = 60, rowH = 12, me = this.engine.profile.id;
+    this.caption('Top 50', pad, 53);
+    this.text(`${this.page + 1} / ${this.pages}`, W - pad - 52, 53, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
+    const top = 64, rh = 12.6, me = this.engine.profile.id;
     const list = this.rows.slice(this.page * 10, this.page * 10 + 10);
-    if (!list.length) this.text(this.status || 'No runs yet. Be the first!', W / 2, top + 50, { align: 'center', color: LIGHT, maxWidth: W - 30 });
+    if (!list.length) {
+      this.text(this.status || 'No runs yet', W / 2, top + 50, { size: 5.5, weight: 700, align: 'center' });
+      if (!this.status) this.text('Touch the green orb to start the clock.', W / 2, top + 63, { size: 4.3, weight: 500, align: 'center', color: LIGHT });
+    }
+    const medal = ['#f0c04a', '#c9d1dc', '#d39062'];
     list.forEach((r, i) => {
-      const y = top + i * rowH;
-      if (r.player_id === me) { ctx.fillStyle = tone(BLUE, -0.3); ctx.fillRect(10, y, W - 20, rowH - 1); }
-      this.text(`#${r.rank}`, 14, y + rowH / 2, { scale: 1, color: r.rank <= 3 ? YELLOW : LIGHT });
-      ctx.fillStyle = r.color || '#ffffff'; ctx.fillRect(44, y + 3, 6, 6);
-      this.text(r.name || 'Player', 56, y + rowH / 2, { scale: 1, color: PALETTE.white, maxWidth: W - 150 });
-      this.text(formatTime(r.time_ms), W - 14, y + rowH / 2, { align: 'right', scale: 1, color: PALETTE.white });
+      const y = top + i * rh;
+      if (r.player_id === me) {
+        ctx.fillStyle = 'rgba(240,192,74,0.13)'; roundRect(ctx, pad - 4, y, W - pad * 2 + 8, rh - 1, 4); ctx.fill();
+        ctx.fillStyle = this.accent; roundRect(ctx, pad - 4, y + 2, 1.6, rh - 5, 0.8); ctx.fill();
+      } else if (i % 2) { ctx.fillStyle = 'rgba(255,255,255,0.025)'; roundRect(ctx, pad - 4, y, W - pad * 2 + 8, rh - 1, 4); ctx.fill(); }
+      const cy = y + rh / 2 - 0.5;
+      this.text(String(r.rank), pad + 12, cy, { size: 4.6, weight: 700, align: 'right', color: medal[r.rank - 1] || LIGHT });
+      ctx.beginPath(); ctx.arc(pad + 21, cy, 2.2, 0, Math.PI * 2); ctx.fillStyle = r.color || '#ffffff'; ctx.fill();
+      this.text(r.name || 'Player', pad + 28, cy, { size: 4.6, weight: 600, maxWidth: W - 130 });
+      this.text(formatTime(r.time_ms), W - pad, cy, { size: 4.6, weight: 600, align: 'right' });
     });
-    this.text(`${this.page + 1}/${this.pages}`, W - 10 - 35, 45, { align: 'center', scale: 1, color: LIGHT });
     // you
     const mine = this.rows.find((r) => r.player_id === me);
-    const y = H - 44;
-    const clock = o?.clock;
-    const yours = mine ? `YOUR BEST ${formatTime(mine.time_ms)} (#${mine.rank})` : clock?.best ? `YOUR BEST ${formatTime(clock.best)}` : 'TOUCH THE GREEN ORB TO START';
-    this.text(yours, W / 2, y, { align: 'center', scale: 1, color: mine ? '#a7f070' : LIGHT, maxWidth: W - 20 });
+    const clock = o?.clock, fy = H - pad - 10;
+    if (mine) {
+      this.caption('Your best', pad, fy - 5);
+      this.text(`${formatTime(mine.time_ms)}  ·  #${mine.rank}`, pad, fy + 4, { size: 5.2, weight: 700 });
+    } else if (clock?.best) {
+      this.caption('Your best', pad, fy - 5);
+      this.text(formatTime(clock.best), pad, fy + 4, { size: 5.2, weight: 700 });
+    }
     for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
   }
 
@@ -624,7 +734,7 @@ export class SpeedrunMap extends Component {
     } catch (err) {
       console.error(err.message);
       this.error = err.message;
-      this.hud?.set({ text: 'MAP FAILED TO LOAD', color: RED });
+      this.hud?.set({ text: "Couldn't load this map", color: RED });
       setTimeout(() => this.leave(), 3000);
     }
   }
@@ -661,14 +771,14 @@ export class SpeedrunMap extends Component {
       if (mine && this.clock.message) this.clock.message = { ...this.clock.message, text: `${this.clock.message.text} #${mine.rank}` };
     } catch (err) {
       console.warn('Run not saved:', err.message);
-      if (this.clock) this.clock.message = { text: `NOT SAVED: ${err.message}`.slice(0, 40), color: ORANGE, until: performance.now() + 4000 };
+      if (this.clock) this.clock.message = { text: `Not saved: ${err.message}`.slice(0, 48), color: ORANGE, until: performance.now() + 4000 };
     }
   }
 
   update(dt) {
     if (!this.inited) { const p = findComp(this.scene, 'GorillaPlayer'); if (p && !p._started) return; this.init(); }
     this.t += dt;
-    if (!this.ready) { this.hud?.set({ text: 'LOADING MAP...', color: LIGHT }); return; }
+    if (!this.ready) { this.hud?.set({ text: 'Loading map…', color: LIGHT }); return; }
     this.world.animate(this.t);
     this.clock.update();
     this.hud?.set(this.clock.hudText());
@@ -697,6 +807,7 @@ export class SpeedrunMap extends Component {
 }
 
 // ================================================================= the map maker's menu
+// Two tabs: Build (add, place, tool, colour, edit) and Map (name, markers, test run, publish).
 class MakerMenu extends TouchPanel {
   static props = {
     width: { type: 'number', default: 0.62 },
@@ -705,56 +816,90 @@ class MakerMenu extends TouchPanel {
   };
 
   onAttach() {
-    this.maker = null; this.page = 'main'; this.laserHover = null; this.shift = true;
+    this.maker = null; this.page = 'build'; this.laserHover = null; this.shift = true;
     super.onAttach();
-    this.material.depthTest = false;      // always on top of the map and the gizmo
-    this.material.transparent = true;     // drawn last (after labels and the gizmo)
-    this.mesh.renderOrder = 200;
-    this.reticle.renderOrder = 201;
+    // drawn over the map and the gizmo, but your hands still show in front of it
+    const m = this.material;
+    m.transparent = false; m.alphaTest = 0.5;
+    m.depthTest = true; m.depthFunc = THREE.AlwaysDepth; m.depthWrite = true;
+    this.mesh.renderOrder = 900;
+    this.reticle.renderOrder = 901;
   }
+
   // VR: poke it with a hand or click it with the laser. Desktop: the laser (view centre + left click) only.
   updateTouch(player, vr) { return (vr ? super.updateTouch(player, vr) : null) || this.laserHover; }
 
+  update(dt) {
+    super.update(dt);
+    const blink = this.page === 'publish' ? Math.floor(performance.now() / 500) % 2 : 0;
+    if (blink !== this._blink) { this._blink = blink; this.draw(); }
+  }
+
   layout() {
-    const W = this.canvas.width, H = this.canvas.height, m = this.maker;
+    const W = this.canvas.width, H = this.canvas.height, m = this.maker, pad = 10, els = [];
     if (!m) { this.elements = []; return; }
-    const pad = 8, gap = 4, els = [];
-    const row = (y, h, items, x0 = pad, x1 = W - pad) => {
+    const row = (y, h, items, x0 = pad, x1 = W - pad, gap = 5) => {
       const n = items.length, w = (x1 - x0 - gap * (n - 1)) / n;
       items.forEach((it, i) => { if (it) els.push({ ...it, rect: [x0 + i * (w + gap), y, w, h] }); });
     };
-    if (this.page === 'main') {
-      const h = 24, y0 = 26, step = h + 6, lx = pad + 40;
-      row(y0, h, [{ id: 'add:cube', label: 'CUBE', color: BLUE }, { id: 'add:sphere', label: 'SPHERE', color: BLUE }, { id: 'add:pyramid', label: 'PYRAMID', color: BLUE }], lx);
-      row(y0 + step, h, [{ id: 'mark:spawn', label: 'SPAWN', color: '#2a7bbf' }, { id: 'mark:start', label: 'START', color: tone(GREEN, -0.15) }, { id: 'mark:end', label: 'FINISH', color: '#b8892d' }], lx);
-      row(y0 + step * 2, h, [{ id: 'tool:move', label: 'MOVE', color: GREY }, { id: 'tool:rotate', label: 'ROTATE', color: GREY }, { id: 'tool:scale', label: 'SCALE', color: GREY }, { id: 'snap', label: 'SNAP', color: GREY }], lx);
-      const cw = (W - lx - pad - gap * (COLORS.length - 1)) / COLORS.length;
-      COLORS.forEach((c, i) => els.push({ id: 'color:' + c, color: c, swatch: true, rect: [lx + i * (cw + gap), y0 + step * 3, cw, h - 4] }));
-      row(y0 + step * 4, h, [{ id: 'undo', label: 'UNDO', color: GREY }, { id: 'copy', label: 'COPY', color: GREY, disabled: !m.selected || m.selected.kind !== 'shape' }, { id: 'delete', label: 'DELETE', color: RED, disabled: !m.selected }], lx);
-      row(H - pad - 26, 26, [{ id: 'test', label: 'TEST', color: GREEN, disabled: !m.missing().every((x) => x === 'TEST') }, { id: 'publish', label: 'PUBLISH', color: ORANGE }, { id: 'newmap', label: 'NEW', color: GREY }, { id: 'exit', label: 'EXIT', color: RED }]);
+    const tabs = () => row(10, 18, [{ id: 'tab:build', label: 'Build', color: GREY }, { id: 'tab:map', label: 'Map', color: GREY }], pad, pad + 110, 4);
+    if (this.page === 'build') {
+      tabs();
+      // add shapes | place markers: six tiles in one row
+      const ty = 45, th = 38, gap = 5, split = 8, tw = (W - pad * 2 - gap * 4 - split) / 6;
+      const tiles = [
+        { id: 'add:cube', label: 'Cube', icon: 'cube' }, { id: 'add:sphere', label: 'Sphere', icon: 'sphere' }, { id: 'add:pyramid', label: 'Pyramid', icon: 'pyramid' },
+        { id: 'mark:spawn', label: 'Spawn', icon: 'pin', tint: PALETTE.sky }, { id: 'mark:start', label: 'Start', icon: 'flag', tint: '#5fe0a0' }, { id: 'mark:end', label: 'Finish', icon: 'flag', tint: PALETTE.yellow },
+      ];
+      tiles.forEach((t, i) => els.push({ ...t, tile: true, color: GREY, rect: [pad + i * (tw + gap) + (i >= 3 ? split - gap : 0) + (i >= 3 ? gap : 0) - (i >= 3 ? gap : 0), ty, tw, th] }));
+      // tool: a segmented control, and snapping
+      const sy = 104, segW = 196;
+      row(sy, 22, [{ id: 'tool:move', label: 'Move', icon: 'move', color: GREY, seg: true }, { id: 'tool:rotate', label: 'Rotate', icon: 'rotate', color: GREY, seg: true }, { id: 'tool:scale', label: 'Scale', icon: 'scale', color: GREY, seg: true }], pad, pad + segW, 2);
+      els.push({ id: 'snap', label: m.snap ? 'Snap on' : 'Snap off', icon: 'grid', color: GREY, rect: [pad + segW + 8, sy, W - pad * 2 - segW - 8, 22] });
+      // colour swatches
+      const cy = 151, n = COLORS.length, step = (W - pad * 2) / n;
+      COLORS.forEach((c, i) => els.push({ id: 'color:' + c, color: c, swatch: true, rect: [pad + i * step + step / 2 - 8, cy - 8, 16, 16] }));
+      // edit the selection
+      const none = !m.selected;
+      row(190, 22, [{ id: 'undo', label: 'Undo', icon: 'undo', color: GREY, disabled: !m.undoStack.length }, { id: 'copy', label: 'Duplicate', icon: 'copy', color: GREY, disabled: none || m.selected.kind !== 'shape' }, { id: 'delete', label: 'Delete', icon: 'trash', color: none ? GREY : mix(RED, PALETTE.slate, 0.3), disabled: none }]);
+    } else if (this.page === 'map') {
+      tabs();
+      // the name: tap to rename
+      els.push({ id: 'rename', button: true, rect: [pad, 44, W - pad * 2, 26] });
+      // markers: tap to place one in front of you (or move it there)
+      const cw = (W - pad * 2 - 12) / 3;
+      ['spawn', 'start', 'end'].forEach((k, i) => els.push({ id: 'mark:' + k, marker: k, rect: [pad + i * (cw + 6), 92, cw, 42] }));
+      // what to do next
+      const ready = !m.missing().some((x) => x !== 'TEST');
+      row(146, 30, [
+        { id: 'test', label: 'Test run', icon: 'play', color: GREEN, disabled: !ready },
+        { id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, disabled: !m.tested },
+      ], pad, W - pad, 6);
+      row(H - pad - 20, 20, [{ id: 'newmap', label: 'New map', icon: 'plus', color: GREY }, { id: 'mymaps', label: 'My maps', icon: 'grid', color: GREY }, { id: 'exit', label: 'Exit', icon: 'back', color: GREY }]);
     } else if (this.page === 'test') {
-      row(40, 40, [{ id: 'respawn', label: 'RESPAWN', color: BLUE }, { id: 'stoptest', label: 'BACK TO EDITING', color: ORANGE }]);
-      row(90, 30, [{ id: 'publish', label: 'PUBLISH', color: GREEN, disabled: !m.tested }]);
+      row(112, 26, [{ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY }, { id: 'stoptest', label: 'Back to editing', icon: 'back', color: GREY }]);
+      els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
     } else if (this.page === 'publish') {
-      const top = 48, kh = 20, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
+      els.push({ id: 'back', icon: 'back', color: GREY, rect: [pad, 10, 22, 18] });
+      const top = 64, kh = 21, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
       KEYS.forEach((keys, r) => {
         const off = (10 - keys.length) * (kw + kgap) / 2 - (r === 3 ? (kw + kgap) * 0.75 : 0);
         [...keys].forEach((ch, c) => {
           const label = /[A-Z]/.test(ch) && !this.shift ? ch.toLowerCase() : ch;
           els.push({ id: 'key:' + label, key: label, label, color: GREY, rect: [pad + off + c * (kw + kgap), top + r * (kh + kgap), kw, kh] });
         });
-        if (r === 3) els.push({ id: 'del', label: '←', color: RED, rect: [pad + off + keys.length * (kw + kgap), top + r * (kh + kgap), kw * 1.5 + kgap, kh] });
+        if (r === 3) els.push({ id: 'del', label: '←', color: GREY, rect: [pad + off + keys.length * (kw + kgap), top + r * (kh + kgap), kw * 1.5 + kgap, kh] });
       });
       const y = top + 4 * (kh + kgap);
       els.push({ id: 'shift', label: this.shift ? 'ABC' : 'abc', color: GREY, rect: [pad, y, kw * 2 + kgap, kh] });
-      els.push({ id: 'key: ', key: ' ', label: 'SPACE', color: GREY, rect: [pad + (kw + kgap) * 2, y, kw * 8 + kgap * 7, kh] });
+      els.push({ id: 'key: ', key: ' ', label: 'space', color: GREY, rect: [pad + (kw + kgap) * 2, y, kw * 8 + kgap * 7, kh] });
       const can = m.canPublish();
-      row(H - pad - 26, 26, [{ id: 'back', label: 'BACK', color: GREY }, { id: 'dopublish', label: m.publishing ? 'PUBLISHING...' : 'PUBLISH', color: GREEN, disabled: !can.ok || m.publishing }]);
+      els.push({ id: 'dopublish', label: m.publishing ? 'Publishing…' : m.editId ? 'Republish' : 'Publish', icon: m.publishing ? null : 'upload', color: BLUE, rect: [W - pad - 110, H - pad - 22, 110, 22], disabled: !can.ok || m.publishing });
     } else if (this.page === 'published') {
-      row(70, 34, [{ id: 'playit', label: 'PLAY IT', color: GREEN }, { id: 'keep', label: 'KEEP EDITING', color: GREY }]);
-      row(112, 28, [{ id: 'browser', label: 'MAP BROWSER', color: BLUE }]);
+      row(140, 26, [{ id: 'playit', label: 'Play it', icon: 'play', color: GREEN }, { id: 'keep', label: 'Keep editing', icon: 'edit', color: GREY }]);
+      row(172, 22, [{ id: 'mymaps', label: 'My maps', icon: 'grid', color: GREY }]);
     } else if (this.page === 'confirm-new') {
-      row(80, 34, [{ id: 'back', label: 'CANCEL', color: GREY }, { id: 'reallynew', label: 'START OVER', color: RED }]);
+      row(130, 24, [{ id: 'back', label: 'Cancel', color: GREY }, { id: 'reallynew', label: 'Start over', color: RED }], pad + 30, W - pad - 30);
     }
     this.elements = els;
   }
@@ -762,54 +907,109 @@ class MakerMenu extends TouchPanel {
   drawContent(ctx, W, H) {
     const m = this.maker;
     if (!m) return;
-    const pad = 8;
-    if (this.page === 'main') {
-      this.text('MAP MAKER', pad + 2, 14, { size: 7, color: this.accent });
-      this.text(`${m.world.items.filter((i) => i.kind === 'shape').length} SHAPES  ·  SIZE x${m.rigScale.toFixed(1)}`, W - pad - 2, 14, { align: 'right', scale: 1, color: LIGHT });
-      const labels = ['ADD', 'PLACE', 'TOOL', 'COLOR', 'EDIT'];
-      labels.forEach((l, i) => this.text(l, pad + 2, 26 + i * 30 + 12, { scale: 1, color: LIGHT }));
-      // requirements to publish
+    const pad = 10;
+    const header = () => {
+      const name = m.title.trim() || (m.editId ? 'Untitled map' : 'New map');
+      this.text(name, W - pad, 16, { size: 5.2, weight: 700, align: 'right', maxWidth: W - 140 });
+      const shapes = m.world.items.filter((i) => i.kind === 'shape').length;
+      this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  you ×${m.rigScale.toFixed(1)}`, W - pad, 26, { size: 4, weight: 500, align: 'right', color: LIGHT });
+    };
+    if (this.page === 'build') {
+      header();
+      this.caption('Add', pad, 38);
+      this.caption('Place', pad + 3 * ((W - pad * 2 - 5 * 4 - 8) / 6 + 5) + 3, 38);
+      this.caption('Tool', pad, 97);
+      this.caption('Colour', pad, 136);
+      this.caption('Edit', pad, 183);
+      this.text(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select' : 'WASD to fly  ·  click to select and drag  ·  Z to undo', W / 2, H - 13, { size: 4.2, weight: 500, align: 'center', color: LIGHT, maxWidth: W - pad * 2 });
+    } else if (this.page === 'map') {
+      this.caption('Name', pad, 39);
+      this.caption('Markers', pad, 87);
       const miss = m.missing();
-      const y = H - pad - 26 - 10;
-      const parts = [['SPAWN', 'SPAWN'], ['START', 'START'], ['FINISH', 'FINISH'], ['TEST', 'BEATEN']];
-      let x = pad + 2;
-      for (const [k, label] of parts) {
-        const ok = !miss.includes(k);
-        x += this.text(`${ok ? '✓' : '-'}${label}`, x, y, { scale: 1, color: ok ? '#a7f070' : ORANGE }) + 8;
-      }
-      if (m.tested) this.text(formatTime(m.draft.testMs), W - pad - 2, y, { align: 'right', scale: 1, color: YELLOW });
+      let note, tint = LIGHT;
+      if (miss.some((x) => x !== 'TEST')) note = `Add the ${miss.filter((x) => x !== 'TEST').map((x) => x.toLowerCase()).join(' and ')}, then give it a run`;
+      else if (!m.tested) note = 'Beat your own map once to unlock publishing';
+      else if (m.editId) { note = `Your run: ${formatTime(m.draft.testMs)}  ·  republishing clears its leaderboard`; tint = '#f2b36b'; }
+      else { note = `Your run: ${formatTime(m.draft.testMs)}  ·  ready when you are`; tint = '#5fe0a0'; }
+      this.text(note, W / 2, 189, { size: 4.4, weight: 500, align: 'center', color: tint, maxWidth: W - pad * 2 });
     } else if (this.page === 'test') {
-      this.text('TEST RUN', W / 2, 16, { align: 'center', size: 7, color: this.accent });
-      this.text(m.tested ? `BEATEN IN ${formatTime(m.draft.testMs)} - READY TO PUBLISH` : 'TOUCH START, THEN REACH FINISH', W / 2, 30, { align: 'center', scale: 1, color: m.tested ? '#a7f070' : LIGHT, maxWidth: W - 20 });
+      this.text('Test run', W / 2, 74, { size: 8, weight: 700, align: 'center' });
+      this.text(m.tested ? `Beaten in ${formatTime(m.draft.testMs)}. You can publish it.` : 'Touch the green orb, then reach the finish.', W / 2, 90, { size: 4.6, weight: 500, align: 'center', color: m.tested ? '#5fe0a0' : LIGHT, maxWidth: W - 30 });
     } else if (this.page === 'publish') {
-      this.text('NAME YOUR MAP', pad + 2, 12, { scale: 1, color: this.accent });
+      this.text(m.editId ? 'Republish map' : 'Name your map', pad + 30, 19, { size: 6, weight: 700 });
       const can = m.canPublish();
-      this.text(can.ok ? (m.publishError || 'Everyone will be able to play it') : can.why, W - pad - 2, 12, { align: 'right', scale: 1, color: can.ok && !m.publishError ? LIGHT : ORANGE, maxWidth: W - 110 });
-      this.box(pad, 20, W - pad * 2, 24, { fill: tone(this.background, -0.45), inset: true });
-      const tw = this.text(m.title || '', W / 2, 33, { align: 'center', size: 12, maxWidth: W - 30 });
-      if (Math.floor(performance.now() / 500) % 2) { ctx.fillStyle = this.accent; ctx.fillRect(Math.round(W / 2 + tw / 2 + 2), 27, 2, 12); }
+      const note = m.publishError || (!can.ok && can.why !== 'Type a name' ? can.why : m.editId ? 'Scores on this map will be cleared' : 'Everyone will be able to play it');
+      this.text(note, W - pad, 19.5, { size: 4.1, weight: 500, align: 'right', color: m.publishError || m.editId ? '#f2b36b' : LIGHT, maxWidth: W - 150 });
+      this.box(pad, 32, W - pad * 2, 24, { fill: this.background, inset: true, radius: 6 });
+      const tw = m.title ? this.text(m.title, pad + 10, 44, { size: 6.5, weight: 600, maxWidth: W - pad * 2 - 24 }) : this.text('Map name', pad + 10, 44, { size: 6.5, weight: 500, color: '#555d6b' });
+      if (this._blink) { ctx.fillStyle = this.accent; ctx.fillRect(pad + 10 + (m.title ? tw + 1.5 : 0), 37, 1.4, 14); }
+      this.text(`${m.title.length}/28`, pad, H - pad - 11, { size: 4, weight: 500, color: LIGHT });
     } else if (this.page === 'published') {
-      this.text('PUBLISHED!', W / 2, 30, { align: 'center', size: 14, color: '#a7f070' });
-      this.text(m.title, W / 2, 52, { align: 'center', scale: 1, color: LIGHT, maxWidth: W - 20 });
+      ctx.beginPath(); ctx.arc(W / 2, 72, 15, 0, Math.PI * 2); ctx.fillStyle = 'rgba(47,184,115,0.2)'; ctx.fill();
+      ctx.beginPath(); ctx.moveTo(W / 2 - 6, 72); ctx.lineTo(W / 2 - 1.5, 76.5); ctx.lineTo(W / 2 + 7, 67.5);
+      ctx.strokeStyle = '#5fe0a0'; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
+      this.text(m.editId ? 'Republished' : 'Published', W / 2, 104, { size: 8, weight: 700, align: 'center' });
+      this.text(m.title, W / 2, 119, { size: 4.8, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
     } else if (this.page === 'confirm-new') {
-      this.text('START A NEW MAP?', W / 2, 34, { align: 'center', size: 7, color: this.accent });
-      this.text('This one goes away (UNDO brings it back)', W / 2, 56, { align: 'center', scale: 1, color: LIGHT });
+      this.text('Start a new map?', W / 2, 80, { size: 7, weight: 700, align: 'center' });
+      this.text('This clears what you are building now. Undo brings it back.', W / 2, 98, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
     }
     for (const e of this.elements) {
-      if (e.swatch) {
-        const [x, y, w, h] = e.rect.map(Math.round);
-        const on = m.color === e.color;
-        this.box(x, y, w, h, { fill: e.color, edge: this.hover === e.id || on ? PALETTE.white : PALETTE.ink, pressed: on, notch: 1 });
-        continue;
+      if (e.swatch) { this.drawSwatch(e, m); continue; }
+      if (e.tile) { this.drawTile(e, m); continue; }
+      if (e.marker) { this.drawMarker(e, m); continue; }
+      if (e.id === 'rename') { this.drawName(e, m); continue; }
+      const selected = (e.id === 'tool:' + m.tool) || (e.id === 'snap' && m.snap) || (e.id === 'shift' && this.shift) || (e.id === 'tab:' + this.page);
+      this.drawButton(e, { disabled: e.disabled, selected: selected && !e.seg && !e.id.startsWith('tab:'), color: (e.seg || e.id.startsWith('tab:')) && selected ? tone(GREY, 0.18) : e.color });
+      if ((e.seg || e.id.startsWith('tab:')) && selected) {   // the chosen segment: an accent underline
+        const [x, y, w, h] = e.rect;
+        ctx.fillStyle = this.accent; roundRect(ctx, x + w * 0.25, y + h - 2.6, w * 0.5, 1.6, 0.8); ctx.fill();
       }
-      const sel = (e.id === 'tool:' + m.tool) || (e.id === 'snap' && m.snap) || (e.id === 'shift' && this.shift);
-      this.drawButton(e, { disabled: e.disabled, selected: sel });
     }
   }
 
-  update(dt) {
-    super.update(dt);
-    if (this.page === 'publish' && Math.floor(performance.now() / 500) % 2 !== this._blink) { this._blink = Math.floor(performance.now() / 500) % 2; this.draw(); }
+  drawTile(e, m) {
+    const [x, y, w, h] = e.rect, { ctx } = this;
+    const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
+    this.box(x, y, w, h, { fill: flash ? tone(GREY, 0.22) : hot ? tone(GREY, 0.1) : GREY, edge: hot ? PALETTE.white : PALETTE.ink, radius: 7 });
+    drawIcon(ctx, e.icon, x + w / 2, y + 15, 11, e.tint || PALETTE.white);
+    this.text(e.label, x + w / 2, y + 30, { size: 4.2, weight: 600, align: 'center', maxWidth: w - 4 });
+    if (e.id.startsWith('mark:')) {   // placed already: a small check dot
+      const placed = !!m.world.markers[e.id.slice(5)];
+      ctx.beginPath(); ctx.arc(x + w - 6, y + 6, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = placed ? '#5fe0a0' : 'rgba(255,255,255,0.15)'; ctx.fill();
+    }
+  }
+
+  drawSwatch(e, m) {
+    const [x, y, w] = e.rect, { ctx } = this, r = w / 2, cx = x + r, cy = y + r;
+    const on = m.color === e.color, hot = this.hover === e.id;
+    if (on || hot) { ctx.beginPath(); ctx.arc(cx, cy, r + 2.2, 0, Math.PI * 2); ctx.strokeStyle = on ? PALETTE.white : 'rgba(255,255,255,0.4)'; ctx.lineWidth = 1.4; ctx.stroke(); }
+    ctx.beginPath(); ctx.arc(cx, cy, r - (on ? 0.8 : 0), 0, Math.PI * 2); ctx.fillStyle = e.color; ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 0.8; ctx.stroke();
+  }
+
+  drawName(e, m) {
+    const [x, y, w, h] = e.rect, hot = this.hover === e.id;
+    this.box(x, y, w, h, { fill: this.background, inset: true, radius: 7, edge: hot ? PALETTE.white : PALETTE.ink });
+    if (m.title.trim()) this.text(m.title, x + 10, y + h / 2, { size: 6.4, weight: 700, maxWidth: w - 40 });
+    else this.text('Untitled map', x + 10, y + h / 2, { size: 6.4, weight: 600, color: '#59606d' });
+    drawIcon(this.ctx, 'edit', x + w - 13, y + h / 2, 8, hot ? PALETTE.white : LIGHT);
+  }
+
+  drawMarker(e, m) {
+    const [x, y, w, h] = e.rect, { ctx } = this, k = e.marker;
+    const placed = !!m.world.markers[k];
+    const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
+    const tint = { spawn: PALETTE.sky, start: '#5fe0a0', end: PALETTE.yellow }[k];
+    if (placed) this.box(x, y, w, h, { fill: flash ? tone(GREY, 0.2) : hot ? tone(GREY, 0.1) : GREY, radius: 8, edge: hot ? PALETTE.white : PALETTE.ink });
+    else {   // not there yet: an open outline
+      ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = hot ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1;
+      roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 8); ctx.stroke(); ctx.restore();
+    }
+    drawIcon(ctx, k === 'spawn' ? 'pin' : 'flag', x + 14, y + 15, 10, placed ? tint : LIGHT);
+    this.text({ spawn: 'Spawn', start: 'Start', end: 'Finish' }[k], x + 24, y + 15, { size: 5.2, weight: 700, color: placed ? PALETTE.white : LIGHT });
+    this.text(placed ? 'Move here' : 'Place here', x + 10, y + 31, { size: 4, weight: 500, color: placed ? LIGHT : tint });
   }
 
   onPress(e) {
@@ -854,20 +1054,51 @@ export class MapMaker extends Component {
     this.title = '';
     this.world = new MapWorld(this.scene, true);
     this.hud = new Hud(p);
+    // what to open: New map = the map you were last making; Edit = one of your published maps
+    const open = window.canopyMakerOpen || { mode: 'new' };
+    window.canopyMakerOpen = null;
+    this.editId = open.mode === 'edit' && open.id ? open.id : null;
+    this.draftKey = this.editId ? `canopy.mapEdit.${this.editId}` : DRAFT_KEY;
     let draft = null;
-    try { draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch { /* ignore */ }
-    this.draft = draft?.map ? draft : { map: emptyMap(), testMs: null, testedSig: null, title: '' };
+    try { draft = JSON.parse(localStorage.getItem(this.draftKey) || 'null'); } catch { /* ignore */ }
+    this.draft = draft?.map ? draft : { map: emptyMap(), testMs: null, testedSig: null, title: open.title || '' };
     this.title = this.draft.title || '';
     this.world.load(this.draft.map);
+    if (this.editId && !draft?.map) this.fetchPublished(open);
     this.makeGizmo();
     this.makeLasers();
-    this.grid = new THREE.GridHelper(400, 400, 0x566c86, 0x333c57);
-    this.grid.material.transparent = true; this.grid.material.opacity = 0.35; this.grid.material.depthWrite = false;
+    this.grid = new THREE.GridHelper(400, 400, 0xffffff, 0xffffff);
+    this.grid.material.transparent = true; this.grid.material.opacity = 0.16; this.grid.material.depthWrite = false;
     this.object.add(this.grid);
     // start next to the spawn, looking at it
     const sp = this.world.markers.spawn?.entity.object.position;
     p.teleport(sp ? sp.clone().add(new THREE.Vector3(0, 0.6, 3)) : new THREE.Vector3(0, 1, 4), 0);
-    this.info('Y / TAB: MENU', LIGHT, 4000);
+    this.info(p.vr ? 'Press Y for the menu' : 'Press Tab for the menu', LIGHT, 4000);
+  }
+
+  // editing a published map with no local copy yet: download it
+  async fetchPublished(open) {
+    this.loadingMap = true;
+    this.info('Loading your map…', LIGHT, 10000);
+    try {
+      const rows = await this.engine.cloud.rpc('get_map', { p_id: this.editId });
+      const m = rows?.[0];
+      if (!m) throw new Error('map not found');
+      if (!this.world) return;
+      const { testMs, ...map } = m.scene || {};
+      this.select(null);
+      this.world.load(map);
+      this.title = m.title || open.title || '';
+      this.draft = { map: this.world.serialize(), testMs: null, testedSig: null, title: this.title };
+      this.saveDraft();
+      const sp = this.world.markers.spawn?.entity.object.position;
+      if (sp) this.player.teleport(sp.clone().add(new THREE.Vector3(0, 0.6, 3)), 0);
+      this.info(`Editing ${this.title}`, LIGHT, 2500);
+    } catch (err) {
+      this.info(`Couldn't load: ${err.message}`, RED, 5000);
+    }
+    this.loadingMap = false;
+    if (this.menu) { this.menu.layout(); this.menu.draw(); }
   }
 
   // ------------------------------------------------------------------ state
@@ -886,7 +1117,7 @@ export class MapMaker extends Component {
 
   canPublish() {
     const miss = this.missing();
-    if (miss.length) return { ok: false, why: miss[0] === 'TEST' ? 'Beat it in TEST first' : `Place the ${miss[0]} first` };
+    if (miss.length) return { ok: false, why: miss[0] === 'TEST' ? 'Beat it in a test run first' : `Place the ${miss[0].toLowerCase()} first` };
     if (!this.title.trim()) return { ok: false, why: 'Type a name' };
     if (!this.engine.cloud.enabled) return { ok: false, why: 'Online saving is off' };
     return { ok: true };
@@ -897,7 +1128,7 @@ export class MapMaker extends Component {
     this._saveTimer = setTimeout(() => {
       this.draft.map = this.world.serialize();
       this.draft.title = this.title;
-      try { localStorage.setItem(DRAFT_KEY, JSON.stringify(this.draft)); } catch { /* full */ }
+      try { localStorage.setItem(this.draftKey, JSON.stringify(this.draft)); } catch { /* full */ }
     }, 300);
   }
 
@@ -908,11 +1139,11 @@ export class MapMaker extends Component {
 
   undo() {
     const prev = this.undoStack.pop();
-    if (!prev) { this.info('NOTHING TO UNDO', LIGHT); return; }
+    if (!prev) { this.info('Nothing to undo', LIGHT); return; }
     this.select(null);
     this.world.load(prev);
     this.saveDraft();
-    this.info('UNDO', LIGHT, 800);
+    this.info('Undone', LIGHT, 800);
   }
 
   info(text, color = LIGHT, ms = 1800) { this.msg = { text, color, until: performance.now() + ms }; }
@@ -979,7 +1210,7 @@ export class MapMaker extends Component {
     if (this.mode === 'test') {
       if (menuPressed) this.toggleMenu('test');
       this.clock.update();
-      this.hud.set(this.clock.hudText() || (this.msg?.until > performance.now() ? this.msg : null));
+      this.hud.set(this.menu ? null : this.clock.hudText() || (this.msg?.until > performance.now() ? this.msg : null));
       this.updateMenuPose();
       this.updateLasers(true);
       return;
@@ -992,7 +1223,7 @@ export class MapMaker extends Component {
     this.updateMenuPose();
     this.updateLasers(false);
     this.updateGizmo();
-    this.hud.set(this.msg?.until > performance.now() ? this.msg : null);
+    this.hud.set(!this.menu && this.msg?.until > performance.now() ? this.msg : null);   // the menu shows its own state
     if (input.getKeyDown('Delete') || input.getKeyDown('Backspace')) this.deleteSelected();
   }
 
@@ -1037,14 +1268,16 @@ export class MapMaker extends Component {
   }
 
   // ------------------------------------------------------------------ menu
-  toggleMenu(page = 'main') {
+  toggleMenu(page = this.lastPage || 'build') {
     if (this.menu) { this.closeMenu(); return; }
+    this.handsOnTop();
     const p = this.player, s = this.rigScale;
     const e = this.scene.createEntity('Maker Menu');
     const menu = e.addComponent(MakerMenu, { accent: YELLOW });
     menu.maker = this;
     menu.page = page;
     this.menu = menu;
+    if (this.gizmo) this.gizmo.visible = false;
     // place it in front of your head, kept relative to the rig (so it comes along when you fly)
     const look = this.lookDir(); look.y = 0;
     if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
@@ -1061,9 +1294,17 @@ export class MapMaker extends Component {
   closeMenu() {
     if (!this.menu) return;
     const e = this.menu.entity;
+    if (['build', 'map'].includes(this.menu.page)) this.lastPage = this.menu.page;
     this.menu = null;
+    if (this.gizmo) this.gizmo.visible = !!this.selected && this.mode === 'edit';
     if (e.scene) this.scene.destroy(e);
     this.player.uiFirstPerson = false;
+  }
+
+  // your hands (the avatar) draw after the menu, so they show in front of it
+  handsOnTop() {
+    const av = findComp(this.scene, 'GorillaAvatar');
+    av?.entity.object.traverse((o) => { if (o.isMesh) o.renderOrder = 1000; });
   }
 
   updateMenuPose() {
@@ -1097,13 +1338,14 @@ export class MapMaker extends Component {
     else if (id === 'test') this.startTest();
     else if (id === 'stoptest') this.stopTest();
     else if (id === 'respawn') this.clock?.respawn();
-    else if (id === 'publish') { if (this.mode === 'test') this.stopTest(true); menu = this.menu; if (menu) menu.page = 'publish'; this.publishError = null; }
-    else if (id === 'back') menu.page = 'main';
+    else if (id.startsWith('tab:')) menu.page = id.slice(4);
+    else if (id === 'rename') { menu.page = 'publish'; this.publishError = null; }
+    else if (id === 'publishpage') { if (this.mode === 'test') this.stopTest(true); menu = this.menu; if (menu) menu.page = 'publish'; this.publishError = null; }
+    else if (id === 'back') menu.page = 'map';
     else if (id === 'newmap') menu.page = 'confirm-new';
-    else if (id === 'reallynew') { this.pushUndo(); this.select(null); this.world.load(emptyMap()); this.draft.testMs = null; this.draft.testedSig = null; this.title = ''; this.saveDraft(); menu.page = 'main'; }
-    else if (id === 'exit') this.go(SCENES.menu);
-    else if (id === 'browser') { this.go(SCENES.menu); window.canopyOpenBrowser = true; }
-    else if (id === 'keep') menu.page = 'main';
+    else if (id === 'reallynew') this.startOver(menu);
+    else if (id === 'exit' || id === 'mymaps') { window.canopyOpenBrowser = 'mine'; this.go(SCENES.menu); }
+    else if (id === 'keep') menu.page = 'build';
     else if (id === 'playit' && this.publishedId) { pickMap({ id: this.publishedId, title: this.title, author: this.engine.profile.name }); this.go(SCENES.play); }
     else if (e.key !== undefined) { if (this.title.length < 28 && !(e.key === ' ' && (!this.title || this.title.endsWith(' ')))) this.title += e.key; this.saveDraft(); }
     else if (id === 'del') { this.title = this.title.slice(0, -1); this.saveDraft(); }
@@ -1112,11 +1354,28 @@ export class MapMaker extends Component {
     if (this.menu) { this.menu.layout(); this.menu.draw(); }
   }
 
+  // a blank map (as a new map, even if you were editing a published one)
+  startOver(menu) {
+    this.pushUndo();
+    this.select(null);
+    if (this.editId) {    // keep the edit as it is and switch to the new-map draft
+      this.draft.map = this.world.serialize();
+      try { localStorage.setItem(this.draftKey, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ }
+      this.editId = null; this.draftKey = DRAFT_KEY; this.undoStack = [];
+    }
+    this.world.load(emptyMap());
+    this.draft = { map: emptyMap(), testMs: null, testedSig: null, title: '' };
+    this.title = '';
+    this.publishedId = null;
+    this.saveDraft();
+    menu.page = 'build';
+  }
+
   go(path) {
     if (this.leaving) return;
     this.leaving = true;
     this.draft.map = this.world.serialize();
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ }
+    try { localStorage.setItem(this.draftKey, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ }
     setTimeout(() => this.engine.loadScene(path).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
   }
 
@@ -1266,7 +1525,7 @@ export class MapMaker extends Component {
     this.gizmoPicks = [];
     this.handleMeshes = [];
     const it = this.selected;
-    g.visible = !!it && this.mode === 'edit';
+    g.visible = !!it && this.mode === 'edit' && !this.menu;
     if (!it) return;
     const mat = (color) => new THREE.MeshBasicMaterial({ color, depthTest: false, depthWrite: false, transparent: true, opacity: 0.95, toneMapped: false });
     const pickMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -1437,7 +1696,7 @@ export class MapMaker extends Component {
   // ------------------------------------------------------------------ test and publish
   startTest() {
     const miss = this.missing().filter((m) => m !== 'TEST');
-    if (miss.length) { this.info(`PLACE THE ${miss[0]} FIRST`, ORANGE); return; }
+    if (miss.length) { this.info(`Place the ${miss[0].toLowerCase()} first`, ORANGE); return; }
     const p = this.player;
     this.closeMenu();
     this.select(null);
@@ -1454,10 +1713,10 @@ export class MapMaker extends Component {
       if (!this.draft.testMs || this.draft.testedSig !== this.testSig || ms < this.draft.testMs) this.draft.testMs = ms;
       this.draft.testedSig = this.testSig;
       this.saveDraft();
-      this.clock.message = { text: `BEATEN ${formatTime(ms)} - Y: PUBLISH`, color: '#a7f070', until: performance.now() + 6000 };
+      this.clock.message = { text: `Beaten in ${formatTime(ms)}  ·  Y to publish`, color: '#5fe0a0', until: performance.now() + 6000 };
     });
     this.clock.respawn();
-    this.clock.message = { text: 'TEST: TOUCH THE START ORB', color: LIGHT, until: performance.now() + 3000 };
+    this.clock.message = { text: 'Test run: touch the start orb', color: LIGHT, until: performance.now() + 3000 };
     for (const L of this.lasers) L.line.visible = L.dot.visible = false;
   }
 
@@ -1485,12 +1744,14 @@ export class MapMaker extends Component {
     try {
       const p = await ensureProfileOnline(this.engine);
       const scene = { ...this.world.serialize(), testMs: this.draft.testMs };
-      const id = await this.engine.cloud.rpc('publish_map', { p_player: p.id, p_secret: p.secret, p_title: this.title.trim(), p_scene: scene });
+      const args = { p_player: p.id, p_secret: p.secret, p_title: this.title.trim(), p_scene: scene };
+      if (this.editId) args.p_map_id = this.editId;      // republish: the server clears its leaderboard
+      const id = await this.engine.cloud.rpc('publish_map', args);
       this.publishedId = id;
       // the maker's test run is the first time on the board
       try { await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: id, p_time_ms: Math.round(this.draft.testMs) }); } catch (err) { console.warn(err.message); }
       if (this.menu) this.menu.page = 'published';
-      this.info('PUBLISHED!', '#a7f070', 3000);
+      this.info(this.editId ? 'Republished' : 'Published', '#5fe0a0', 3000);
     } catch (err) {
       this.publishError = err.message;
     }
@@ -1500,7 +1761,7 @@ export class MapMaker extends Component {
 
   onDetach() {
     clearTimeout(this._saveTimer);
-    if (this.world && !this.leaving) { try { this.draft.map = this.world.serialize(); localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ } }
+    if (this.world && !this.leaving) { try { this.draft.map = this.world.serialize(); localStorage.setItem(this.draftKey, JSON.stringify({ ...this.draft, title: this.title })); } catch { /* ignore */ } }
     this.hud?.dispose();
     this.gizmo?.removeFromParent();
     for (const L of this.lasers || []) { L.line.removeFromParent(); L.dot.removeFromParent(); }
