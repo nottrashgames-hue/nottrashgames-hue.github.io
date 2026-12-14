@@ -549,25 +549,8 @@ export default class GorillaPlayer extends Component {
     this.velocity.addScaledVector(n, speed - this.velocity.dot(n));
     this._bounceT[i] = now;
     this._bounced = true;
-    if (this.vr && i < 2) { try { this.gripFor(i)?.userData.source?.gamepad?.hapticActuators?.[0]?.pulse?.(0.8, 80); } catch { /* no haptics */ } }
-    this.playBoing(Math.min(1, speed / (14 * s)));
   }
   get recentlyBounced() { return (this._bounceT || []).some((t) => performance.now() - t < 250); }
-
-  // a springy "boing": a sine sweeping up, with a little wobble
-  playBoing(k = 0.5) {
-    try {
-      const ac = (GorillaPlayer.audio ||= (window.canopyAudio ||= THREE.AudioContext.getContext()));
-      if (ac.state !== 'running') return;
-      const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain(), lfo = ac.createOscillator(), lg = ac.createGain();
-      o.type = 'sine';
-      o.frequency.setValueAtTime(160, t); o.frequency.exponentialRampToValueAtTime(420 + 200 * k, t + 0.18);
-      lfo.frequency.value = 28; lg.gain.value = 30; lfo.connect(lg).connect(o.frequency);
-      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25 * (this.tapVolume ?? 1), t + 0.02); g.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
-      o.connect(g).connect(ac.destination);
-      o.start(t); lfo.start(t); o.stop(t + 0.34); lfo.stop(t + 0.34);
-    } catch { /* no audio */ }
-  }
 
   rigidbodyStep(dt) {
     (this.touchedSurfaces ||= new Set()).clear();

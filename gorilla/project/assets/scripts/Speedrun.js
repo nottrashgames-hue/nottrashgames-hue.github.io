@@ -373,7 +373,7 @@ class RunClock {
     }
     // fell off the map, or touched a respawn block: back to the spawn
     if (p.headPosition().y < this.bottom - 25) this.respawn('Fell off');
-    else if (p.touchedSurfaces?.has('respawn')) { beep(196, 0.18, 0.12, 'sawtooth'); buzz(p, 0.8, 120); this.respawn('Touched a respawn block'); }
+    else if (p.touchedSurfaces?.has('respawn')) this.respawn('Touched a respawn block');
   }
 
   respawn(why = null) {
