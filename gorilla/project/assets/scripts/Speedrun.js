@@ -67,7 +67,7 @@ async function ensureProfileOnline(engine) {
 }
 function beep(freq = 660, time = 0.12, vol = 0.15, type = 'square') {
   try {
-    const ac = (window.canopyAudio ||= new AudioContext());   // shared, so the camera can record it
+    const ac = (window.canopyAudio ||= THREE.AudioContext.getContext());   // shared, so the camera can record it
     if (ac.state === 'suspended') ac.resume();
     const o = ac.createOscillator(), g = ac.createGain();
     o.type = type; o.frequency.value = freq;
@@ -1388,8 +1388,8 @@ export class MapMaker extends Component {
       this.gripOn[i] = this.gripOn[i] ? v > 0.35 : v > 0.6;
       return this.gripOn[i] && c?.grip.userData.source ? c.grip.position.clone() : null;
     });
-    // a hand that is dragging a gizmo isn't flying
-    for (let i = 0; i < 2; i++) if (this.drag?.hand === i) held[i] = null;
+    // a hand that is dragging a gizmo or holding the camera isn't flying
+    for (let i = 0; i < 2; i++) if (this.drag?.hand === i || p.cameraHeld?.[i]) held[i] = null;
     const s = p.playerScale;
     if (held[0] && held[1]) {
       const mid = held[0].clone().add(held[1]).multiplyScalar(0.5);
