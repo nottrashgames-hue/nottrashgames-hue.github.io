@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Component } from '/gorilla/engine/Component.js';
 import { TouchPanel, PALETTE, tone, mix, roundRect } from '/gorilla/engine/components/TouchPanel.js';
+import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
 
 const VW = 1280, VH = 720, FPS = 30;
 const MAX_SECONDS = 15 * 60;
@@ -565,7 +566,7 @@ export class CameraTool extends Component {
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = 'rgba(12,14,18,0.72)'; roundRect(ctx, 0, 0, W, H, H / 2); ctx.fill();
     ctx.beginPath(); ctx.arc(36, H / 2, 12, 0, Math.PI * 2); ctx.fillStyle = cam.recording ? '#ff3344' : '#5aa9ff'; ctx.fill();
-    ctx.fillStyle = '#eef0f3'; ctx.font = `700 ${waiting ? 28 : 34}px "Inter","Segoe UI",system-ui,sans-serif`; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#eef0f3'; ctx.font = `normal ${waiting ? 30 : 36}px ${PixelFont.FAMILY}`; ctx.textBaseline = 'middle';
     ctx.fillText(text, 60, H / 2 + 1);
     this.recTex.needsUpdate = true;
     if (cam.recording) this.panel?.draw();

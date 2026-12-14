@@ -2,6 +2,7 @@
 // once everything is ready. Engine.loadScene shows it; Engine.render draws it over the scene, so
 // the scene keeps drawing underneath (that uploads its textures and shaders before you see it).
 import * as THREE from 'three';
+import { PixelFont } from './ui/PixelFont.js';
 
 const CW = 1024, CH = 320;            // the card's canvas
 const FADE_MS = 400;
@@ -90,10 +91,10 @@ export class LoadingScreen {
   }
 
   draw(now) {
-    const ctx = this.ctx, font = '"Inter","Segoe UI",system-ui,sans-serif';
+    const ctx = this.ctx, font = PixelFont.FAMILY;
     ctx.clearRect(0, 0, CW, CH);
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#eef0f3'; ctx.font = `700 62px ${font}`;
+    ctx.fillStyle = '#eef0f3'; ctx.font = `normal 70px ${font}`;
     ctx.fillText(fit(ctx, this.title || 'Loading', CW - 80), CW / 2, 96);
     // progress bar: the filled part, and a soft light running along it
     const bx = 262, by = 168, bw = 500, bh = 10;
@@ -104,7 +105,7 @@ export class LoadingScreen {
     const g = ctx.createLinearGradient(gx - 60, 0, gx + 60, 0);
     g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(0.5, 'rgba(255,255,255,0.35)'); g.addColorStop(1, 'rgba(255,255,255,0)');
     ctx.save(); pill(ctx, bx, by, bw, bh); ctx.clip(); ctx.fillStyle = g; ctx.fillRect(bx, by, bw, bh); ctx.restore();
-    ctx.fillStyle = '#8e96a3'; ctx.font = `500 34px ${font}`;
+    ctx.fillStyle = '#8e96a3'; ctx.font = `normal 36px ${font}`;
     ctx.fillText(this.status, CW / 2, 236);
     this.texture.needsUpdate = true;
   }

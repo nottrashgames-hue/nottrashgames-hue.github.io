@@ -1131,7 +1131,7 @@ class MakerMenu extends TouchPanel {
       const ty = 45, th = 38, gap = 5, split = 8, tw = (W - pad * 2 - gap * 4 - split) / 6;
       const tiles = [
         { id: 'add:cube', label: 'Cube', icon: 'cube' }, { id: 'add:sphere', label: 'Sphere', icon: 'sphere' }, { id: 'add:pyramid', label: 'Pyramid', icon: 'pyramid' },
-        { id: 'mark:spawn', label: 'Spawn', icon: 'pin', tint: PALETTE.sky }, { id: 'mark:start', label: 'Start', icon: 'flag', tint: '#5fe0a0' }, { id: 'mark:end', label: 'Finish', icon: 'flag', tint: PALETTE.yellow },
+        { id: 'mark:spawn', label: 'Spawn', icon: 'pin', tint: PALETTE.sky }, { id: 'mark:start', label: 'Start', icon: 'flag', tint: '#5fe0a0' }, { id: 'mark:end', label: 'Finish', icon: 'finish', tint: PALETTE.yellow },
       ];
       tiles.forEach((t, i) => els.push({ ...t, tile: true, color: GREY, rect: [pad + i * (tw + gap) + (i >= 3 ? split - gap : 0) + (i >= 3 ? gap : 0) - (i >= 3 ? gap : 0), ty, tw, th] }));
       // tool: a segmented control, and snapping
@@ -1335,7 +1335,7 @@ class MakerMenu extends TouchPanel {
       ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = hot ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1;
       roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 8); ctx.stroke(); ctx.restore();
     }
-    drawIcon(ctx, k === 'spawn' ? 'pin' : 'flag', x + 14, y + 15, 10, placed ? tint : LIGHT);
+    drawIcon(ctx, k === 'spawn' ? 'pin' : k === 'end' ? 'finish' : 'flag', x + 14, y + 15, 10, placed ? tint : LIGHT, placed ? 1 : 0.45);
     this.text({ spawn: 'Spawn', start: 'Start', end: 'Finish' }[k], x + 24, y + 15, { size: 5.2, weight: 700, color: placed ? PALETTE.white : LIGHT });
     this.text(placed ? 'Move here' : 'Place here', x + 10, y + 31, { size: 4, weight: 500, color: placed ? LIGHT : tint });
   }

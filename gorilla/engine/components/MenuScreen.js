@@ -31,8 +31,8 @@ export class MenuScreen extends TouchPanel {
     const W = this.canvas.width, H = this.canvas.height;
     const pad = W * 0.05, gap = W * 0.035, bw = (W - pad * 2 - gap) / 2, bh = H - pad * 2;
     this.elements = [
-      { id: 'play', label: this.playLabel, hint: this.playHint, icon: 'play', color: this.playColor, rect: [pad, pad, bw, bh] },
-      { id: 'create', label: this.createLabel, hint: this.createHint, icon: 'plus', color: this.createColor, rect: [pad + bw + gap, pad, bw, bh] },
+      { id: 'play', label: this.playLabel, hint: this.playHint, icon: 'game', color: this.playColor, rect: [pad, pad, bw, bh] },
+      { id: 'create', label: this.createLabel, hint: this.createHint, icon: 'hammer', color: this.createColor, rect: [pad + bw + gap, pad, bw, bh] },
     ];
   }
 
@@ -48,7 +48,7 @@ export class MenuScreen extends TouchPanel {
       const pad = w * 0.1, r = Math.min(w, h) * 0.13;
       ctx.beginPath(); ctx.arc(x + pad + r, y + pad + r, r, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(255,255,255,0.16)'; ctx.fill();
-      drawIcon(ctx, e.icon, x + pad + r + (e.icon === 'play' ? r * 0.08 : 0), y + pad + r, r * 0.9, PALETTE.white);
+      drawIcon(ctx, e.icon, x + pad + r + 0, y + pad + r, r * 0.9, PALETTE.white);
       const size = Math.min(h * 0.12, w * 0.11);
       this.text(e.label, x + pad, y + h - pad - (e.hint ? size * 2.1 : size * 0.6), { size, weight: 700, maxWidth: w - pad * 2 });
       if (e.hint) this.text(e.hint, x + pad, y + h - pad - size * 0.45, { size: size * 0.48, weight: 500, color: 'rgba(255,255,255,0.75)', maxWidth: w - pad * 2 });

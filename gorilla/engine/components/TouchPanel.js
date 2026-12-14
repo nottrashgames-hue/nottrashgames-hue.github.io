@@ -9,12 +9,13 @@
 // and react in onPress(element). Elements with drag:true (sliders) get onDrag(element, x, y)
 // every frame while a hand holds them, with x, y in canvas pixels.
 //
-// The look: a dark, flat surface with rounded corners, quiet neutral controls, one accent colour
-// and a clean sans-serif. Layout is in canvas units (320 across); the canvas is drawn at a higher
+// The look: a dark surface with hand-cut, slightly uneven edges, chunky cartoon buttons that sit
+// on a shadow, colour emoji icons (Fluent Emoji, engine/ui/icons) and the Biscuit Crab font. Layout is in canvas units (320 across); the canvas is drawn at a higher
 // resolution so text stays sharp up close. Draw with the helpers below (box, text, drawButton).
 import * as THREE from 'three';
 import { Component } from '../Component.js';
 import { PixelFont } from '../ui/PixelFont.js';
+import { trackLoad } from '../Assets.js';
 
 const CW = 320;                  // canvas width in layout units (height follows the panel's shape)
 const RES = 3;                   // canvas pixels per layout unit
@@ -47,6 +48,7 @@ export class TouchPanel extends Component {
   };
 
   onAttach() {
+    LIVE.add(this);
     this.hover = null;           // id of the button under a hand / your aim
     this.flash = null;           // { id, until } short highlight after a press
     this.elements = [];
@@ -83,6 +85,7 @@ export class TouchPanel extends Component {
   }
 
   onDetach() {
+    LIVE.delete(this);
     this.mesh.removeFromParent(); this.reticle.removeFromParent();
     this.mesh.geometry.dispose(); this.material.dispose(); this.texture.dispose();
     this.reticle.geometry.dispose(); this.reticle.material.dispose();
@@ -103,7 +106,10 @@ export class TouchPanel extends Component {
   // ------------------------------------------------------------------ drawing helpers
   static srgb(hex) { return new THREE.Color(hex).convertLinearToSRGB(); }
   static css(c, a = 1) { return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`; }
-  static font(weight, px) { return `${weight} ${Math.round(px)}px system-ui, "Segoe UI", sans-serif`; }
+  static font(weight, px) { return `normal ${Math.round(px)}px ${PixelFont.FAMILY}`; }
+
+  // redraw every panel (the font or the icons just arrived)
+  static redrawAll() { for (const p of LIVE) { try { p.layout(); p.draw(); } catch { /* not ready */ } } }
 
   // A filled rounded rectangle (n = corner radius in layout units). Kept under its old name.
   notched(x, y, w, h, n, color) {
@@ -118,19 +124,30 @@ export class TouchPanel extends Component {
   box(x, y, w, h, { fill, edge = PALETTE.ink, notch = 2, pressed = false, inset = false, radius } = {}) {
     const { ctx } = this;
     const r = Math.max(0, Math.min(radius ?? Math.min(6, notch * 2 + 2), w / 2, h / 2));
-    ctx.fillStyle = inset ? mix(fill, '#000000', 0.35) : pressed ? tone(fill, -0.12) : fill;
-    roundRect(ctx, x, y, w, h, r);
-    ctx.fill();
-    if (inset) { ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.lineWidth = 1; roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, r); ctx.stroke(); }
-    else if (!pressed) {   // a hairline of light along the top edge gives the surface a little lift
+    if (inset) {   // a well (text box, track): sunk in, darker
+      ctx.fillStyle = mix(fill, '#000000', 0.35);
+      roundRect(ctx, x, y, w, h, r); ctx.fill();
       ctx.save(); roundRect(ctx, x, y, w, h, r); ctx.clip();
-      ctx.fillStyle = 'rgba(255,255,255,0.09)'; ctx.fillRect(x, y, w, 0.7);
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x, y, w, 1.6);
       ctx.restore();
+      ctx.strokeStyle = 'rgba(255,255,255,0.07)'; ctx.lineWidth = 1; roundRect(ctx, x, y, w, h, r); ctx.stroke();
+    } else {
+      // a chunky cartoon block: it sits on its own dark shadow and drops onto it when pressed
+      const drop = Math.min(2.2, h * 0.09), down = pressed ? drop * 0.7 : 0;
+      ctx.fillStyle = mix(fill, '#000000', 0.55);
+      roundRect(ctx, x, y + drop, w, h, r); ctx.fill();
+      ctx.fillStyle = pressed ? tone(fill, -0.1) : fill;
+      roundRect(ctx, x, y + down, w, h, r); ctx.fill();
+      ctx.save(); roundRect(ctx, x, y + down, w, h, r); ctx.clip();   // a band of light along the top
+      ctx.fillStyle = 'rgba(255,255,255,0.1)'; ctx.fillRect(x, y + down, w, Math.min(2.2, h * 0.14));
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 1;
+      roundRect(ctx, x, y + down, w, h, r); ctx.stroke();
     }
     if (edge && edge !== PALETTE.ink) {
-      ctx.strokeStyle = edge === PALETTE.white ? 'rgba(255,255,255,0.55)' : edge;
-      ctx.lineWidth = 1.2;
-      roundRect(ctx, x + 0.6, y + 0.6, w - 1.2, h - 1.2, Math.max(0, r - 0.6));
+      ctx.strokeStyle = edge === PALETTE.white ? 'rgba(255,255,255,0.75)' : edge;
+      ctx.lineWidth = 1.4;
+      roundRect(ctx, x + 0.4, y + 0.4 + (pressed && !inset ? Math.min(2.2, h * 0.09) * 0.7 : 0), w - 0.8, h - 0.8, Math.max(0, r - 0.4));
       ctx.stroke();
     }
   }
@@ -162,12 +179,13 @@ export class TouchPanel extends Component {
     const B = this.background;
     // the panel: dark, rounded, with a hairline edge and a soft top light
     const r = 12;
+    // hand-cut, uneven edges (kept inside the canvas so the wobble isn't cut off)
     const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, tone(B, 0.05)); g.addColorStop(1, tone(B, -0.08));
+    g.addColorStop(0, tone(B, 0.06)); g.addColorStop(1, tone(B, -0.08));
     ctx.fillStyle = g;
-    roundRect(ctx, 0, 0, W, H, r); ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.09)'; ctx.lineWidth = 1;
-    roundRect(ctx, 0.5, 0.5, W - 1, H - 1, r - 0.5); ctx.stroke();
+    roundRect(ctx, 2.5, 2.5, W - 5, H - 5, r, 2.2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.13)'; ctx.lineWidth = 1.6;
+    roundRect(ctx, 3.2, 3.2, W - 6.4, H - 6.4, r - 0.7, 2.2); ctx.stroke();
     ctx.textBaseline = 'middle';
     this.drawContent(ctx, W, H);
     this.texture.needsUpdate = true;
@@ -182,7 +200,7 @@ export class TouchPanel extends Component {
     const hot = !disabled && this.hover === e.id;
     const flash = this.flash?.id === e.id && this.flash.until > now;
     let fill = disabled ? mix(C, this.background, 0.6) : flash ? tone(C, 0.22) : hot ? tone(C, 0.1) : selected ? tone(C, 0.14) : C;
-    this.box(x, y, w, h, { fill, edge: hot ? PALETTE.white : PALETTE.ink, radius: Math.min(7, h / 2.6) });
+    this.box(x, y, w, h, { fill: flash ? C : fill, pressed: flash, edge: hot ? PALETTE.white : PALETTE.ink, radius: Math.min(7, h / 2.6) });
     if (selected && !disabled) {   // a small accent bar along the bottom
       this.ctx.fillStyle = this.accent;
       roundRect(this.ctx, x + w * 0.3, y + h - 3, w * 0.4, 1.6, 0.8); this.ctx.fill();
@@ -193,13 +211,14 @@ export class TouchPanel extends Component {
     const iconRoom = icon ? Math.min(h * 0.42, 9) + 4 : 0;
     let s = scale || (size ? size / PixelFont.CAP : PixelFont.fit(label || 'M', w - 14 - iconRoom, h * 0.3, 0.8));
     s = Math.min(s, PixelFont.fit(label || 'M', w - 8 - iconRoom, h - 6));
-    const cy = y + h / 2;
+    const cy = y + h / 2 + (flash ? Math.min(2.2, h * 0.09) * 0.7 : 0);
     if (icon) {
-      const is = Math.min(h * 0.42, 9);
-      if (!label) { drawIcon(this.ctx, icon, x + w / 2, cy, is, textColor); return; }
+      const is = Math.min(h * 0.5, 11);
+      const ia = disabled ? 0.35 : 1;
+      if (!label) { drawIcon(this.ctx, icon, x + w / 2, cy, is, textColor, ia); return; }
       const tw = PixelFont.measure(label, s);
       const total = is + 4 + tw;
-      drawIcon(this.ctx, icon, x + (w - total) / 2 + is / 2, cy, is, textColor);
+      drawIcon(this.ctx, icon, x + (w - total) / 2 + is / 2, cy, is, textColor, ia);
       PixelFont.draw(this.ctx, label, x + (w - total) / 2 + is + 4, cy, { scale: s, color: textColor });
       return;
     }
@@ -384,8 +403,40 @@ function luminance(hex) {
   return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 }
 
-// Simple line icons (size = height in layout units, centred on x, y).
-export function drawIcon(ctx, name, x, y, size, color) {
+// ---------------------------------------------------------------- icons
+// Colour icons from Fluent Emoji (engine/ui/icons, MIT licence). Until they have loaded (or for a
+// name without a picture) the old line drawings below stand in.
+const LIVE = new Set();          // panels on screen, redrawn when the font / icons arrive
+const ICON_FILES = ['plus', 'back', 'next', 'play', 'edit', 'trash', 'refresh', 'undo', 'copy', 'cube', 'sphere', 'pyramid',
+  'flag', 'finish', 'pin', 'dot', 'move', 'rotate', 'scale', 'grid', 'upload', 'save', 'stop', 'mic', 'film', 'close',
+  'person', 'clock', 'camera', 'trophy', 'check', 'gear', 'house', 'hammer', 'game'];
+const ICONS = {};
+if (typeof Image !== 'undefined') {
+  trackLoad(Promise.all(ICON_FILES.map((n) => {
+    const img = new Image();
+    img.src = new URL(`../ui/icons/${n}.svg`, import.meta.url).href;
+    return img.decode().then(() => { ICONS[n] = img; }, () => {});
+  })).then(() => TouchPanel.redrawAll()), 'Loading icons');
+  window.addEventListener('canopy-font', () => TouchPanel.redrawAll());
+}
+export const iconNames = ICON_FILES;
+
+// An icon (size = height in layout units, centred on x, y). alpha fades it (disabled buttons).
+export function drawIcon(ctx, name, x, y, size, color, alpha = 1) {
+  const img = ICONS[name];
+  if (img) {
+    const s = size * 1.3;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowOffsetY = size * 0.08 * 3; ctx.shadowBlur = 0;   // a hard cartoon shadow (canvas px)
+    ctx.drawImage(img, x - s / 2, y - s / 2, s, s);
+    ctx.restore();
+    return;
+  }
+  lineIcon(ctx, name, x, y, size, color);
+}
+
+function lineIcon(ctx, name, x, y, size, color) {
   const s = size / 2;
   ctx.save();
   ctx.translate(x, y);
@@ -430,13 +481,50 @@ export function drawIcon(ctx, name, x, y, size, color) {
   ctx.restore();
 }
 
-export function roundRect(ctx, x, y, w, h, r) {
-  r = Math.min(r, w / 2, h / 2);
+// A rounded rectangle with hand-cut, uneven edges: the outline wanders in and out a little, the
+// same way every time for the same box. wobble scales how much (0 = a clean rounded rectangle).
+export function roundRect(ctx, x, y, w, h, r, wobble = 1) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  const amp = wobble * Math.min(1.5, Math.min(w, h) * 0.06);
+  if (amp >= 0.12) { unevenRect(ctx, x, y, w, h, r, amp); return; }
   ctx.beginPath();
   ctx.moveTo(x + r, y);
   ctx.arcTo(x + w, y, x + w, y + h, r);
   ctx.arcTo(x + w, y + h, x, y + h, r);
   ctx.arcTo(x, y + h, x, y, r);
   ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// the outline of a rounded rectangle, walked in small steps and nudged in and out by a smooth wave
+function unevenRect(ctx, x, y, w, h, r, amp) {
+  // the same box (by its centre) always gets the same wobble, so fills and outlines line up
+  let seed = Math.round(x + w / 2) * 73856093 ^ Math.round(y + h / 2) * 19349663;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const p1 = rnd() * 6.28, p2 = rnd() * 6.28, p3 = rnd() * 6.28;
+  // slow, lazy waves: hand-cut, not fuzzy
+  const wave = (t) => 0.62 * Math.sin(t * 0.05 + p1) + 0.28 * Math.sin(t * 0.13 + p2) + 0.1 * Math.sin(t * 0.3 + p3);
+  // each corner a little rounder or sharper than the others
+  const rc = [0, 1, 2, 3].map(() => Math.min(r * (0.55 + rnd() * 0.85), w / 2, h / 2));
+  ctx.beginPath();
+  let t = 0, first = true;
+  const step = 2.5;
+  const put = (px, py, nx, ny) => {
+    const d = amp * wave(t);
+    if (first) { ctx.moveTo(px + nx * d, py + ny * d); first = false; } else ctx.lineTo(px + nx * d, py + ny * d);
+  };
+  const side = (ax, ay, bx, by, nx, ny) => {
+    const len = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(len / step));
+    for (let i = 0; i < n; i++) { const k = i / n; put(ax + (bx - ax) * k, ay + (by - ay) * k, nx, ny); t += len / n; }
+  };
+  const corner = (cx, cy, a0, cr) => {
+    const len = cr * Math.PI / 2, n = Math.max(1, Math.ceil(len / step));
+    for (let i = 0; i < n; i++) { const a = a0 + (i / n) * Math.PI / 2, nx = Math.cos(a), ny = Math.sin(a); put(cx + nx * cr, cy + ny * cr, nx, ny); t += len / n; }
+  };
+  const [a, b, c, d] = rc;   // top-left, top-right, bottom-right, bottom-left
+  side(x + a, y, x + w - b, y, 0, -1); corner(x + w - b, y + b, -Math.PI / 2, b);
+  side(x + w, y + b, x + w, y + h - c, 1, 0); corner(x + w - c, y + h - c, 0, c);
+  side(x + w - c, y + h, x + d, y + h, 0, 1); corner(x + d, y + h - d, Math.PI / 2, d);
+  side(x, y + h - d, x, y + a, -1, 0); corner(x + a, y + a, Math.PI, a);
   ctx.closePath();
 }

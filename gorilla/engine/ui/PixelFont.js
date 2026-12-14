@@ -1,4 +1,5 @@
-// The text used by in-game panels, name tags and HUDs: a clean sans-serif drawn on a canvas.
+// The text used by in-game panels, name tags and HUDs: Biscuit Crab (engine/ui/fonts), a chunky
+// cartoon display font, drawn on a canvas. Until it has loaded, a system sans-serif stands in.
 // (Named PixelFont for history: panels used to be pixel art. The API is unchanged.)
 //
 //   PixelFont.draw(ctx, 'Hello', x, y, { scale: 2, color: '#fff', align: 'center', weight: 600 });
@@ -7,23 +8,45 @@
 //
 // Sizes: scale 1 = capital letters 7 canvas pixels tall (scale can be fractional).
 
+import { trackLoad } from '../Assets.js';
+
 const CAP = 7;                 // capital height at scale 1, in canvas pixels
-const CAP_RATIO = 0.71;        // capital height / font size for the fonts below
-const FAMILY = '"Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif';
+const FACE = 'Biscuit Crab';
+const FAMILY = `"${FACE}", "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif`;
+let capRatio = 0.71;           // capital height / font size (measured once the font has loaded)
 
 const probe = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+
+// Load the font once for the whole page. Panels redraw when it arrives ('canopy-font').
+export const fontReady = typeof FontFace === 'undefined' ? Promise.resolve(false) : trackLoad((async () => {
+  try {
+    const face = new FontFace(FACE, `url("${new URL('./fonts/BiscuitCrab.otf', import.meta.url).href}")`);
+    await face.load();
+    document.fonts.add(face);
+    probe.font = `100px "${FACE}"`;
+    const m = probe.measureText('H');
+    if (m.actualBoundingBoxAscent > 20) capRatio = m.actualBoundingBoxAscent / 100;
+    window.dispatchEvent(new Event('canopy-font'));
+    return true;
+  } catch (err) {
+    console.warn('Font not loaded:', err.message);
+    return false;
+  }
+})(), 'Loading fonts');
 
 function clean(text) {
   return String(text ?? '').replace(/⌫/g, '←');
 }
 
+// Biscuit Crab has one weight; asking for bold would smear it, so weight only shapes the stand-in.
 function fontFor(scale, weight = 600) {
-  return `${weight} ${(CAP * scale) / CAP_RATIO}px ${FAMILY}`;
+  return `normal ${(CAP * scale) / capRatio}px ${FAMILY}`;
 }
 
 export const PixelFont = {
   CAP,
   FAMILY,
+  FACE,
   font: fontFor,
   // width of text in canvas pixels at this scale
   measure(text, scale = 1, weight = 600) {
