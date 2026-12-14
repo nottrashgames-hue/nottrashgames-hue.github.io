@@ -23,6 +23,9 @@ import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
 import { assetUrl } from '/gorilla/engine/Assets.js';
 
+// Ice: how much a hand still holds along it. SLIP_GRIP moves the body (per frame), ICE_PUSH changes its
+// speed: speed drifts toward how your hands move over the ice (skating), and you glide a long way.
+const SLIP_GRIP = 0.05, ICE_PUSH = 0.014;
 const UP = new THREE.Vector3(0, 1, 0);
 const DOWN = new THREE.Vector3(0, -1, 0);
 const D2R = Math.PI / 180;
@@ -394,6 +397,7 @@ export default class GorillaPlayer extends Component {
     this.lastHeadPosition = this.headPosition();
     this.lastPosition.copy(this.object.position);
     this.velocity.set(0, 0, 0);
+    this.touchedSurfaces?.clear();
     for (const v of this.velocityHistory || []) v.set(0, 0, 0);
     this.denormalizedVelocityAverage?.set(0, 0, 0);
   }
@@ -529,7 +533,45 @@ export default class GorillaPlayer extends Component {
   }
 
   // ---- simple rigidbody for the head + body spheres (gravity, sliding, ground friction)
+  // Special surfaces (an entity's .surface, set by the map maker):
+  //   slippery: hands slide on it (a little grip, so you can skate), the body keeps its speed;
+  //   bouncy:   touching it throws you off it, harder the harder you hit it;
+  //   respawn:  touching it is reported in touchedSurfaces (the game sends you back to the start).
+  // touchedSurfaces holds what the hands, head and body touched this frame.
+  surfaceOf(hit) { return hit?.entity?.surface || null; }
+
+  bounce(i, n, into) {
+    this._bounceT ??= [0, 0, 0];
+    const now = performance.now();
+    if (now - this._bounceT[i] < 250) return;   // just bounced off it: no second kick while leaving
+    const s = this.rigScale;
+    const speed = THREE.MathUtils.clamp(into * 1.3, 4.5 * s, 13 * s);
+    this.velocity.addScaledVector(n, speed - this.velocity.dot(n));
+    this._bounceT[i] = now;
+    this._bounced = true;
+    if (this.vr && i < 2) { try { this.gripFor(i)?.userData.source?.gamepad?.hapticActuators?.[0]?.pulse?.(0.8, 80); } catch { /* no haptics */ } }
+    this.playBoing(Math.min(1, speed / (14 * s)));
+  }
+  get recentlyBounced() { return (this._bounceT || []).some((t) => performance.now() - t < 250); }
+
+  // a springy "boing": a sine sweeping up, with a little wobble
+  playBoing(k = 0.5) {
+    try {
+      const ac = (GorillaPlayer.audio ||= (window.canopyAudio ||= THREE.AudioContext.getContext()));
+      if (ac.state !== 'running') return;
+      const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain(), lfo = ac.createOscillator(), lg = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(160, t); o.frequency.exponentialRampToValueAtTime(420 + 200 * k, t + 0.18);
+      lfo.frequency.value = 28; lg.gain.value = 30; lfo.connect(lg).connect(o.frequency);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25 * (this.tapVolume ?? 1), t + 0.02); g.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+      o.connect(g).connect(ac.destination);
+      o.start(t); lfo.start(t); o.stop(t + 0.34); lfo.stop(t + 0.34);
+    } catch { /* no audio */ }
+  }
+
   rigidbodyStep(dt) {
+    (this.touchedSurfaces ||= new Set()).clear();
+    this._icy = false;
     // Gravity grows with the rig, so jumps and falls feel the same for your body at any Player Scale.
     this.velocity.y += this.scene.settings.gravity * this.rigScale * dt;
     const disp = this.velocity.clone().multiplyScalar(dt);
@@ -543,12 +585,12 @@ export default class GorillaPlayer extends Component {
     if (this.grounded && this.vr) {
       // VR: plain sliding friction, like the original rig on Unity's default material
       const h = Math.hypot(this.velocity.x, this.velocity.z);
-      const dv = this.vrFriction * Math.abs(this.scene.settings.gravity) * this.rigScale * dt;
+      const dv = this.vrFriction * (this._icy ? 0.04 : 1) * Math.abs(this.scene.settings.gravity) * this.rigScale * dt;
       const k = h > dv ? (h - dv) / h : 0;
       this.velocity.x *= k;
       this.velocity.z *= k;
     } else if (this.grounded && this.groundFriction > 0) {
-      const k = Math.max(0, 1 - this.groundFriction * dt);
+      const k = Math.max(0, 1 - this.groundFriction * (this._icy ? 0.04 : 1) * dt);
       this.velocity.x *= k;
       this.velocity.z *= k;
     }
@@ -562,8 +604,11 @@ export default class GorillaPlayer extends Component {
           this.object.position.addScaledVector(hit.normal, hit.depth + 1e-4);
           center.addScaledVector(hit.normal, hit.depth + 1e-4);
           const vn = this.velocity.dot(hit.normal);
-          if (vn < 0) this.velocity.addScaledVector(hit.normal, -vn);
-          if (hit.normal.y > 0.6) this.grounded = true;
+          const surface = this.surfaceOf(hit);
+          if (surface) this.touchedSurfaces.add(surface);
+          if (surface === 'bouncy' && vn < -1 * this.rigScale) this.bounce(2, hit.normal, -vn);
+          else if (vn < 0) this.velocity.addScaledVector(hit.normal, -vn);
+          if (hit.normal.y > 0.6) { this.grounded = true; if (surface === 'slippery') this._icy = true; }
           pushed = true;
         }
       }
@@ -582,15 +627,36 @@ export default class GorillaPlayer extends Component {
     const ghost = [0, 1].map((i) => (this.uiGhostT[i] = this.uiReach?.[i] ? 0.4 : Math.max(0, this.uiGhostT[i] - dt)) > 0);
     this.rescueHands(ghost);
 
+    const grip = [false, false];   // a hand holding on to an ordinary surface (that's what throws you)
+    this._bounced = false;
+    this.touchedSurfaces ||= new Set();
     for (let i = 0; i < 2; i++) {
       if (ghost[i]) continue;
       const current = this.currentHandPosition(i);
       const travel = current.clone().sub(this.lastHand[i]).add(gravityNudge);
       const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
       if (final) {
+        const hit = this._castHit, surface = this.surfaceOf(hit), n = hit?.normal;
+        if (surface) this.touchedSurfaces.add(surface);
         if (this.wasTouching[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
         else firstIteration[i].copy(final).sub(current);
-        this.velocity.set(0, 0, 0);
+        if (surface === 'bouncy' && n) {
+          // no grip: only pushed out of it, and thrown off
+          firstIteration[i].copy(n).multiplyScalar(Math.max(0, firstIteration[i].dot(n)));
+          this.bounce(i, n, Math.max(0, -travel.dot(n) / dt, -this.velocity.dot(n)));
+        } else if (surface === 'slippery' && n) {
+          // a little grip along the surface (skating), the rest slides
+          const along = firstIteration[i].dot(n);
+          const tangent = firstIteration[i].clone().addScaledVector(n, -along);
+          firstIteration[i].copy(n).multiplyScalar(along).addScaledVector(tangent, SLIP_GRIP);
+          const vn = this.velocity.dot(n);
+          if (vn < 0) this.velocity.addScaledVector(n, -vn);
+          this.velocity.addScaledVector(tangent, ICE_PUSH / Math.max(dt, 1e-3));
+          if (this.velocity.length() > this.maxJumpSpeed) this.velocity.setLength(this.maxJumpSpeed);
+        } else {
+          this.velocity.set(0, 0, 0);
+          grip[i] = true;
+        }
         colliding[i] = true;
       }
     }
@@ -603,6 +669,7 @@ export default class GorillaPlayer extends Component {
     const head = this.headPosition();
     const headTravel = head.clone().add(movement).sub(this.lastHeadPosition);
     const headFinal = this.iterativeCollisionSphereCast(this.lastHeadPosition, this.headRadius, headTravel, this.defaultPrecision, false);
+    if (headFinal && this.surfaceOf(this._castHit)) this.touchedSurfaces.add(this.surfaceOf(this._castHit));
     if (headFinal) {
       movement.copy(headFinal).sub(this.lastHeadPosition);
       const check = head.clone().sub(this.lastHeadPosition).add(movement);
@@ -619,7 +686,12 @@ export default class GorillaPlayer extends Component {
       if (ghost[i]) { this.lastHand[i].copy(current); continue; }
       const travel = current.clone().sub(this.lastHand[i]);
       const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, !both);
-      if (final) { this.lastHand[i].copy(final); colliding[i] = true; }
+      if (final) {
+        this.lastHand[i].copy(final); colliding[i] = true;
+        const surface = this.surfaceOf(this._castHit);
+        if (surface) this.touchedSurfaces.add(surface);
+        if (!surface || surface === 'respawn') grip[i] = true;
+      }
       else this.lastHand[i].copy(current);
     }
 
@@ -627,7 +699,7 @@ export default class GorillaPlayer extends Component {
     this.tapFeedback(colliding, dt);
 
     // Letting go while moving throws the body (this is the jump).
-    if (colliding[0] || colliding[1]) {
+    if ((grip[0] || grip[1]) && !this._bounced && !this.recentlyBounced) {
       const avg = this.denormalizedVelocityAverage;
       const speed = avg.length();
       if (speed > this.velocityLimit) {
@@ -740,10 +812,12 @@ export default class GorillaPlayer extends Component {
 
   iterativeCollisionSphereCast(start, sphereRadius, movement, precision, singleHand) {
     const first = this.collisionsSphereCast(start, sphereRadius * precision, movement, precision);
+    this._castHit = first?.hit || null;
     if (first) {
       // Slide a little along the surface, so two-handed grabs and braced pushes aren't 100% sticky.
+      // Ice: slide all the way.
       const firstPosition = first.final;
-      const slip = !singleHand ? this.defaultSlideFactor : 0.001;
+      const slip = this.surfaceOf(first.hit) === 'slippery' ? 1 : !singleHand ? this.defaultSlideFactor : 0.001;
       const target = start.clone().add(movement);
       const slide = projectOnPlane(target.clone().sub(firstPosition), first.hit.normal).multiplyScalar(slip);
       const a = this.collisionsSphereCast(firstPosition, sphereRadius, slide, precision * precision);
@@ -757,7 +831,8 @@ export default class GorillaPlayer extends Component {
     const len = movement.length();
     if (len > 1e-9) {
       const m = movement.clone().setLength(len + sphereRadius * precision * 0.34);
-      if (this.collisionsSphereCast(start, sphereRadius * precision * 0.66, m, precision * 0.66)) return start.clone();
+      const inside = this.collisionsSphereCast(start, sphereRadius * precision * 0.66, m, precision * 0.66);
+      if (inside) { this._castHit = inside.hit; return start.clone(); }
     }
     return null;
   }
