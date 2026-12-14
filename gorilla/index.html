@@ -37,6 +37,7 @@
     import { Engine, flattenTree } from '/gorilla/engine/Engine.js';
     import { Assets } from '/gorilla/engine/Assets.js';
     import { VRButton } from 'three/addons/webxr/VRButton.js';
+    import { TouchPanel } from '/gorilla/engine/components/TouchPanel.js';
 
     const errEl = document.getElementById('err');
     const report = (m) => { errEl.textContent += m + '\n'; };
@@ -65,6 +66,7 @@
 
     if (navigator.xr) {
       const vrb = document.body.appendChild(VRButton.createButton(engine.renderer));
+      vrb.addEventListener('pointerdown', () => { if (vrb.style.cursor === 'pointer') TouchPanel.playClick(); });
       // softer wording than three.js's capitals
       const words = { 'ENTER VR': 'Enter VR', 'EXIT VR': 'Exit VR', 'VR NOT SUPPORTED': 'VR not available', 'VR NOT ALLOWED': 'VR blocked' };
       const fix = () => { const w = words[vrb.textContent]; if (w) vrb.textContent = w; };

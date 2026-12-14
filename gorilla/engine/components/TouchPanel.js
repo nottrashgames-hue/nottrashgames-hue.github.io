@@ -270,14 +270,21 @@ export class TouchPanel extends Component {
   }
 
   click() {
-    if (!this.clickSounds) return;
+    if (this.clickSounds) TouchPanel.playClick();
+  }
+
+  // The UI click (engine/ui/sounds/click.mp3), on the same audio context as the rest of the game.
+  // Any UI can call it: TouchPanel.playClick().
+  static playClick(volume = 0.9) {
     try {
-      const ac = (TouchPanel.audio ||= new AudioContext());
+      const ac = THREE.AudioContext.getContext();
       if (ac.state === 'suspended') ac.resume();
-      const o = ac.createOscillator(), g = ac.createGain();
-      o.type = 'triangle'; o.frequency.setValueAtTime(880, ac.currentTime); o.frequency.exponentialRampToValueAtTime(440, ac.currentTime + 0.08);
-      g.gain.setValueAtTime(0.12, ac.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.1);
-      o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.11);
+      const sound = loadClick(ac);
+      if (!sound.buffer) { sound.ready.then(() => TouchPanel.playClick(volume)); return; }   // first click: still decoding
+      const src = ac.createBufferSource(), g = ac.createGain();
+      src.buffer = sound.buffer; g.gain.value = volume;
+      src.connect(g).connect(ac.destination);
+      src.start(0, sound.offset);
     } catch { /* no audio */ }
   }
 
@@ -414,7 +421,24 @@ function luminance(hex) {
 // Cartoon sticker icons: Phosphor shapes (engine/ui/Icons.js, MIT) filled with a bright colour,
 // with a thick dark outline, a gloss along the top and a hard drop shadow. A name with no shape
 // falls back to the simple line drawings below.
-const LIVE = new Set();          // panels on screen, redrawn when the font arrives
+const LIVE = new Set();
+const CLICK_URL = new URL('../ui/sounds/click.mp3', import.meta.url);
+const clickBytes = typeof fetch !== 'undefined' ? fetch(CLICK_URL).then((r) => r.arrayBuffer()).catch(() => null) : Promise.resolve(null);
+let clickSound = null;
+function loadClick(ac) {
+  if (clickSound) return clickSound;
+  clickSound = { buffer: null, offset: 0 };
+  clickSound.ready = clickBytes.then((b) => b && ac.decodeAudioData(b.slice(0))).then((buf) => {
+    if (!buf) return;
+    const d = buf.getChannelData(0);
+    let i = 0; while (i < d.length && Math.abs(d[i]) < 0.01) i++;
+    clickSound.offset = Math.max(0, i / buf.sampleRate - 0.003);
+    clickSound.buffer = buf;
+  }).catch(() => {});
+  return clickSound;
+}
+// decode it ahead of the first click
+setTimeout(() => { try { loadClick(THREE.AudioContext.getContext()); } catch { /* no audio */ } }, 0);          // panels on screen, redrawn when the font arrives
 const PATHS = {};
 for (const [k, v] of Object.entries(ICONS)) PATHS[k] = v.paths.map((d) => (typeof Path2D !== 'undefined' ? new Path2D(d) : null));
 if (typeof window !== 'undefined') window.addEventListener('canopy-font', () => TouchPanel.redrawAll());
