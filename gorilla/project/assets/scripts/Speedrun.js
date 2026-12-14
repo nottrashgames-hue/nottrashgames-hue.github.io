@@ -96,11 +96,11 @@ function beep(freq = 660, time = 0.12, vol = 0.15, type = 'square') {
 function buzz(player, strength = 0.6, ms = 60) {
   for (let i = 0; i < 2; i++) player?.gripFor?.(i)?.userData.source?.gamepad?.hapticActuators?.[0]?.pulse?.(strength, ms);
 }
-// Block materials (the map maker's Build tab). look: how it's drawn; glow: [min, max, speed] of a pulse.
+// Block materials (the map maker's Build tab). They only change how a block plays: it looks like any other block.
 const MATERIALS = {
-  slippery: { label: 'Slippery', icon: 'ice', tint: '#9fe6ff', look: { roughness: 0.06, metalness: 0.15 } },
-  bouncy: { label: 'Bouncy', icon: 'bouncy', tint: '#ff9f4a', look: { roughness: 0.35, metalness: 0 }, glow: [0.05, 0.22, 3] },
-  respawn: { label: 'Respawn', icon: 'skull', tint: '#ff6b6b', look: { roughness: 0.5, metalness: 0 }, glow: [0.35, 0.9, 6] },
+  slippery: { label: 'Slippery', icon: 'ice', tint: '#9fe6ff' },
+  bouncy: { label: 'Bouncy', icon: 'bouncy', tint: '#ff9f4a' },
+  respawn: { label: 'Respawn', icon: 'skull', tint: '#ff6b6b' },
 };
 
 function emptyMap() {
@@ -227,10 +227,6 @@ class MapWorld {
     if (it.kind !== 'shape') return;
     it.m = MATERIALS[m] ? m : null;
     it.entity.surface = it.m;
-    const look = MATERIALS[it.m]?.look || { roughness: 0.9, metalness: 0 };
-    Object.assign(it.renderer, look);
-    it.renderer.apply();
-    it.renderer.ownMaterial?.emissive?.setRGB(0, 0, 0);
   }
 
   setColor(it, c) {
@@ -319,15 +315,6 @@ class MapWorld {
   }
 
   animate(t) {
-    // glowing blocks: respawn ones pulse (danger), bouncy ones breathe gently
-    for (const it of this.items) {
-      const g = it.m && MATERIALS[it.m].glow;
-      if (!g) continue;
-      const mat = it.renderer.ownMaterial;
-      if (!mat?.emissive) continue;
-      mat.emissive.set(it.c);
-      mat.emissiveIntensity = g[0] + (g[1] - g[0]) * (0.5 + 0.5 * Math.sin(t * g[2]));
-    }
     for (const k of ['start', 'end']) {
       const it = this.markers[k];
       if (!it) continue;
