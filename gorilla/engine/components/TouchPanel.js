@@ -15,7 +15,7 @@
 import * as THREE from 'three';
 import { Component } from '../Component.js';
 import { PixelFont } from '../ui/PixelFont.js';
-import { trackLoad } from '../Assets.js';
+import { ICONS } from '../ui/Icons.js';
 
 const CW = 320;                  // canvas width in layout units (height follows the panel's shape)
 const RES = 3;                   // canvas pixels per layout unit
@@ -176,19 +176,26 @@ export class TouchPanel extends Component {
     const { ctx } = this, W = this.canvas.width, H = this.canvas.height;
     ctx.setTransform(RES, 0, 0, RES, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    const B = this.background;
-    // the panel: dark, rounded, with a hairline edge and a soft top light
-    const r = 12;
-    // hand-cut, uneven edges (kept inside the canvas so the wobble isn't cut off)
-    const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, tone(B, 0.06)); g.addColorStop(1, tone(B, -0.08));
-    ctx.fillStyle = g;
-    roundRect(ctx, 2.5, 2.5, W - 5, H - 5, r, 2.2); ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.13)'; ctx.lineWidth = 1.6;
-    roundRect(ctx, 3.2, 3.2, W - 6.4, H - 6.4, r - 0.7, 2.2); ctx.stroke();
+    this.drawFrame(ctx, W, H);
     ctx.textBaseline = 'middle';
     this.drawContent(ctx, W, H);
     this.texture.needsUpdate = true;
+  }
+
+  // The panel itself: dark, with hand-cut uneven edges (kept inside the canvas so the wobble isn't
+  // cut off). Subclasses can draw their own shape, e.g. with tabs sticking out.
+  drawFrame(ctx, W, H) {
+    this.drawSheet(ctx, 2.5, 2.5, W - 5, H - 5);
+  }
+
+  drawSheet(ctx, x, y, w, h, r = 12) {
+    const B = this.background;
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    g.addColorStop(0, tone(B, 0.06)); g.addColorStop(1, tone(B, -0.08));
+    ctx.fillStyle = g;
+    roundRect(ctx, x, y, w, h, r, 2.2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.13)'; ctx.lineWidth = 1.6;
+    roundRect(ctx, x + 0.7, y + 0.7, w - 1.4, h - 1.4, r - 0.7, 2.2); ctx.stroke();
   }
 
   // A button with a label. Neutral buttons are grey; coloured ones are for the main action.
@@ -404,36 +411,45 @@ function luminance(hex) {
 }
 
 // ---------------------------------------------------------------- icons
-// Colour icons from Fluent Emoji (engine/ui/icons, MIT licence). Until they have loaded (or for a
-// name without a picture) the old line drawings below stand in.
-const LIVE = new Set();          // panels on screen, redrawn when the font / icons arrive
-const ICON_FILES = ['plus', 'back', 'next', 'play', 'edit', 'trash', 'refresh', 'undo', 'copy', 'cube', 'sphere', 'pyramid',
-  'flag', 'finish', 'pin', 'dot', 'move', 'rotate', 'scale', 'grid', 'upload', 'save', 'stop', 'mic', 'film', 'close',
-  'person', 'clock', 'camera', 'trophy', 'check', 'gear', 'house', 'hammer', 'game'];
-const ICONS = {};
-if (typeof Image !== 'undefined') {
-  trackLoad(Promise.all(ICON_FILES.map((n) => {
-    const img = new Image();
-    img.src = new URL(`../ui/icons/${n}.svg`, import.meta.url).href;
-    return img.decode().then(() => { ICONS[n] = img; }, () => {});
-  })).then(() => TouchPanel.redrawAll()), 'Loading icons');
-  window.addEventListener('canopy-font', () => TouchPanel.redrawAll());
-}
-export const iconNames = ICON_FILES;
+// Cartoon sticker icons: Phosphor shapes (engine/ui/Icons.js, MIT) filled with a bright colour,
+// with a thick dark outline, a gloss along the top and a hard drop shadow. A name with no shape
+// falls back to the simple line drawings below.
+const LIVE = new Set();          // panels on screen, redrawn when the font arrives
+const PATHS = {};
+for (const [k, v] of Object.entries(ICONS)) PATHS[k] = v.paths.map((d) => (typeof Path2D !== 'undefined' ? new Path2D(d) : null));
+if (typeof window !== 'undefined') window.addEventListener('canopy-font', () => TouchPanel.redrawAll());
+export const iconNames = Object.keys(ICONS);
 
 // An icon (size = height in layout units, centred on x, y). alpha fades it (disabled buttons).
-export function drawIcon(ctx, name, x, y, size, color, alpha = 1) {
-  const img = ICONS[name];
-  if (img) {
-    const s = size * 1.3;
-    ctx.save();
-    ctx.globalAlpha *= alpha;
-    ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowOffsetY = size * 0.08 * 3; ctx.shadowBlur = 0;   // a hard cartoon shadow (canvas px)
-    ctx.drawImage(img, x - s / 2, y - s / 2, s, s);
-    ctx.restore();
-    return;
-  }
-  lineIcon(ctx, name, x, y, size, color);
+// color: only used by the fallback line icons; stickers keep their own colour unless tint is set.
+export function drawIcon(ctx, name, x, y, size, color, alpha = 1, tint = null) {
+  const paths = PATHS[name];
+  if (!paths?.[0]) { lineIcon(ctx, name, x, y, size, color); return; }
+  const s = size * 1.25, k = s / 256;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.translate(x - s / 2, y - s / 2);
+  ctx.scale(k, k);
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  const ink = '#14161c', outline = 30;
+  // hard shadow
+  ctx.save(); ctx.translate(6, 18);
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = outline;
+  for (const p of paths) { ctx.stroke(p); ctx.fill(p); }
+  ctx.restore();
+  // outline, then the colour
+  ctx.strokeStyle = ink; ctx.lineWidth = outline;
+  for (const p of paths) ctx.stroke(p);
+  ctx.fillStyle = tint || ICONS[name].color;
+  for (const p of paths) ctx.fill(p);
+  // gloss: a lighter band across the top of the shape
+  ctx.save();
+  const clip = new Path2D(); for (const p of paths) clip.addPath(p);
+  ctx.clip(clip);
+  ctx.fillStyle = 'rgba(255,255,255,0.32)';
+  ctx.beginPath(); ctx.ellipse(110, 40, 150, 70, -0.2, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.restore();
 }
 
 function lineIcon(ctx, name, x, y, size, color) {

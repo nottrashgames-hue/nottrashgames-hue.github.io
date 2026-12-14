@@ -181,13 +181,13 @@ class MapWorld {
     this.editing = editing;
     this.root = scene.createEntity(editing ? 'Map (editing)' : 'Map');
     this.items = [];          // { kind: 'shape'|'spawn'|'start'|'end', t?, c?, entity, pick: [meshes] }
-    this.markers = { spawn: null, start: null, end: null };
+    this.markers = { spawn: null, start: null, end: null, board: null };
   }
 
   clear() {
     for (const it of this.items) this.scene.destroy(it.entity);
     this.items = [];
-    this.markers = { spawn: null, start: null, end: null };
+    this.markers = { spawn: null, start: null, end: null, board: null };
   }
 
   destroy() { this.clear(); this.scene.destroy(this.root); }
@@ -195,7 +195,7 @@ class MapWorld {
   load(data) {
     this.clear();
     for (const s of data?.shapes || []) this.addShape(s);
-    for (const k of ['spawn', 'start', 'end']) if (data?.[k]) this.setMarker(k, data[k]);
+    for (const k of ['spawn', 'start', 'end', 'board']) if (data?.[k]) this.setMarker(k, data[k]);
   }
 
   addShape(d) {
@@ -223,9 +223,16 @@ class MapWorld {
   setMarker(kind, d) {
     let it = this.markers[kind];
     if (!it) {
-      const e = this.scene.createEntity(kind === 'spawn' ? 'Spawn Point' : kind === 'start' ? 'Speedrun Start' : 'Speedrun Finish', this.root);
+      const e = this.scene.createEntity({ spawn: 'Spawn Point', start: 'Speedrun Start', end: 'Speedrun Finish', board: 'Leaderboard Spot' }[kind], this.root);
       it = { kind, entity: e, pick: [] };
-      if (kind === 'spawn') {
+      if (kind === 'board') {
+        // where the map's leaderboard goes. Editing: a preview of it you can select and move.
+        if (this.editing) {
+          const panel = e.addComponent(BoardPreview);
+          it.panel = panel;
+          it.pick = [panel.mesh];
+        }
+      } else if (kind === 'spawn') {
         const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.06, 24), new THREE.MeshBasicMaterial({ color: 0x41a6f6, transparent: true, opacity: 0.7, toneMapped: false }));
         pad.position.y = 0.03;
         const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.4, 4).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
@@ -251,7 +258,7 @@ class MapWorld {
     }
     const o = it.entity.object;
     o.position.fromArray(d.p || [0, 0, 0]);
-    if (kind === 'spawn') o.rotation.set(0, d.yaw || 0, 0);
+    if (kind === 'spawn' || kind === 'board') o.rotation.set(0, d.yaw || 0, 0);
     else { o.quaternion.identity(); o.scale.setScalar(Math.max(0.1, d.r || 0.6)); }
     this.layoutLabel(it);
     return it;
@@ -259,7 +266,7 @@ class MapWorld {
 
   // keep an orb's label the same size above it whatever the orb's size
   layoutLabel(it) {
-    if (!it.label || it.kind === 'spawn') return;
+    if (!it.label || it.kind === 'spawn' || it.kind === 'board') return;
     const r = it.entity.object.scale.x;
     it.label.position.set(0, 1 + 0.35 / r, 0);
     it.label.scale.set(it.label.material.map.image.width / it.label.material.map.image.height * 0.3 / r, 0.3 / r, 1);
@@ -273,10 +280,11 @@ class MapWorld {
 
   serialize() {
     const out = { v: 1, shapes: [], spawn: null, start: null, end: null };
+    const yawOf = (o) => r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y);
     for (const it of this.items) {
       const o = it.entity.object;
       if (it.kind === 'shape') out.shapes.push({ t: it.t, p: o.position.toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c });
-      else if (it.kind === 'spawn') out.spawn = { p: o.position.toArray().map(r3), yaw: r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y) };
+      else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
     }
     return out;
@@ -286,7 +294,7 @@ class MapWorld {
   get bottom() {
     let y = Infinity;
     const box = new THREE.Box3();
-    for (const it of this.items) { box.setFromObject(it.entity.object); if (box.min.y < y) y = box.min.y; }
+    for (const it of this.items) { if (it.kind === 'board') continue; box.setFromObject(it.entity.object); if (box.min.y < y) y = box.min.y; }
     return Number.isFinite(y) ? y : 0;
   }
 
@@ -828,6 +836,17 @@ export class Leaderboard extends TouchPanel {
 
 const LeaderboardPanel = Leaderboard;
 
+// The map maker's stand-in for a map's leaderboard: looks like one, does nothing.
+class BoardPreview extends Leaderboard {
+  onAttach() {
+    super.onAttach();
+    this.status = 'Top times show up here';
+    this.material.side = THREE.DoubleSide;
+    this.layout(); this.draw();
+  }
+  update() {}
+}
+
 // ================================================================= the in-map menu (menu button)
 // A small leaderboard with Respawn and Leave, opened in front of you.
 class MapMenu extends TouchPanel {
@@ -951,6 +970,18 @@ export class SpeedrunMap extends Component {
 
   makeBoard() {
     const placed = findComp(this.scene, 'Leaderboard');
+    const spot = this.world.markers.board?.entity.object;
+    if (spot) {   // the map's maker put it somewhere
+      spot.updateWorldMatrix(true, false);
+      const pos = new THREE.Vector3(), q = new THREE.Quaternion();
+      spot.matrixWorld.decompose(pos, q, new THREE.Vector3());
+      this.board = placed || spawnPanel(this.scene, LeaderboardPanel, 'Leaderboard', {}, pos);
+      this.board.entity.object.position.copy(pos);
+      this.board.entity.object.quaternion.copy(q);
+      this.board.owner = this;
+      this.board.draw();
+      return;
+    }
     const sp = this.world.markers.spawn?.entity.object;
     if (placed && !placed.followSpawn) { this.board = placed; placed.owner = this; placed.draw(); return; }
     if (!sp) return;
@@ -1089,10 +1120,15 @@ export class SpeedrunMap extends Component {
 
 // ================================================================= the map maker's menu
 // Two tabs: Build (add, place, tool, colour, edit) and Map (name, markers, test run, publish).
+// The maker menu's shape: a sheet with page tabs down its left side and tool tabs along its top.
+const TABBED = new Set(['build', 'map', 'special']);
+const SHEET = { x: 46, y: 28, w: 270, h: 208 };
+const IN = { x0: 56, x1: 306 };   // the sheet's content area (left, right)
+
 class MakerMenu extends TouchPanel {
   static props = {
-    width: { type: 'number', default: 0.62 },
-    height: { type: 'number', default: 0.5 },
+    width: { type: 'number', default: 0.7 },
+    height: { type: 'number', default: 0.525 },
     ...TouchPanel.panelProps,
   };
 
@@ -1124,49 +1160,55 @@ class MakerMenu extends TouchPanel {
       const n = items.length, w = (x1 - x0 - gap * (n - 1)) / n;
       items.forEach((it, i) => { if (it) els.push({ ...it, rect: [x0 + i * (w + gap), y, w, h] }); });
     };
-    const tabs = () => row(10, 18, [{ id: 'tab:build', label: 'Build', color: GREY }, { id: 'tab:map', label: 'Map', color: GREY }], pad, pad + 110, 4);
+    const { x0, x1 } = IN, iw = x1 - x0;
+    if (TABBED.has(this.page)) {
+      // page tabs down the left side
+      [['build', 'Build', 'hammer'], ['map', 'Map', 'map'], ['special', 'Special', 'star']].forEach(([id, label, icon], i) =>
+        els.push({ id: 'tab:' + id, label, icon, tab: 'left', rect: [4, 40 + i * 52, 46, 48] }));
+      // the tools along the top, on every page
+      [['move', 'Move', 'move'], ['rotate', 'Rotate', 'rotate'], ['scale', 'Scale', 'scale']].forEach(([id, label, icon], i) =>
+        els.push({ id: 'tool:' + id, label, icon, tab: 'top', rect: [58 + i * 64, 2, 62, 30] }));
+      els.push({ id: 'snap', label: m.snap ? 'Snap on' : 'Snap off', icon: 'magnet', tab: 'top', toggle: true, rect: [252, 2, 60, 30] });
+    }
     if (this.page === 'build') {
-      tabs();
-      // add shapes | place markers: six tiles in one row
-      const ty = 45, th = 38, gap = 5, split = 8, tw = (W - pad * 2 - gap * 4 - split) / 6;
-      const tiles = [
-        { id: 'add:cube', label: 'Cube', icon: 'cube' }, { id: 'add:sphere', label: 'Sphere', icon: 'sphere' }, { id: 'add:pyramid', label: 'Pyramid', icon: 'pyramid' },
-        { id: 'mark:spawn', label: 'Spawn', icon: 'pin', tint: PALETTE.sky }, { id: 'mark:start', label: 'Start', icon: 'flag', tint: '#5fe0a0' }, { id: 'mark:end', label: 'Finish', icon: 'finish', tint: PALETTE.yellow },
-      ];
-      tiles.forEach((t, i) => els.push({ ...t, tile: true, color: GREY, rect: [pad + i * (tw + gap) + (i >= 3 ? split - gap : 0) + (i >= 3 ? gap : 0) - (i >= 3 ? gap : 0), ty, tw, th] }));
-      // tool: a segmented control, and snapping
-      const sy = 104, segW = 196;
-      row(sy, 22, [{ id: 'tool:move', label: 'Move', icon: 'move', color: GREY, seg: true }, { id: 'tool:rotate', label: 'Rotate', icon: 'rotate', color: GREY, seg: true }, { id: 'tool:scale', label: 'Scale', icon: 'scale', color: GREY, seg: true }], pad, pad + segW, 2);
-      els.push({ id: 'snap', label: m.snap ? 'Snap on' : 'Snap off', icon: 'grid', color: GREY, rect: [pad + segW + 8, sy, W - pad * 2 - segW - 8, 22] });
+      // shapes
+      const tw = (iw - 10) / 3;
+      [{ id: 'add:cube', label: 'Cube', icon: 'cube' }, { id: 'add:sphere', label: 'Sphere', icon: 'sphere' }, { id: 'add:pyramid', label: 'Pyramid', icon: 'pyramid' }]
+        .forEach((t, i) => els.push({ ...t, tile: true, color: GREY, rect: [x0 + i * (tw + 5), 47, tw, 46] }));
       // colour: the spectrum, greys, and your last 5 colours
-      const cy = 141, ch = 36;
-      els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [pad, cy, 178, ch] });
-      els.push({ id: 'greys', drag: true, greys: true, rect: [pad + 183, cy, 11, ch] });
-      const rx = pad + 204;
-      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [rx + i * 19.6, cy + 11, 15, 15] }));
+      const cy = 116, ch = 40;
+      els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [x0, cy, 172, ch] });
+      els.push({ id: 'greys', drag: true, greys: true, rect: [x0 + 177, cy, 10, ch] });
+      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [x0 + 197 + (i % 3) * 18, cy + 2 + Math.floor(i / 3) * 21, 15, 15] }));
       // edit the selection
       const none = !m.selected;
-      row(190, 22, [{ id: 'undo', label: 'Undo', icon: 'undo', color: GREY, disabled: !m.undoStack.length }, { id: 'copy', label: 'Duplicate', icon: 'copy', color: GREY, disabled: none || m.selected.kind !== 'shape' }, { id: 'delete', label: 'Delete', icon: 'trash', color: none ? GREY : mix(RED, PALETTE.slate, 0.3), disabled: none }]);
+      row(178, 28, [
+        { id: 'undo', label: 'Undo', icon: 'undo', color: GREY, disabled: !m.undoStack.length },
+        { id: 'redo', label: 'Redo', icon: 'redo', color: GREY, disabled: !m.redoStack.length },
+        { id: 'copy', label: 'Duplicate', icon: 'copy', color: GREY, disabled: none || m.selected.kind !== 'shape' },
+        { id: 'delete', label: 'Delete', icon: 'trash', color: none ? GREY : mix(RED, PALETTE.slate, 0.3), disabled: none },
+      ], x0, x1, 4);
     } else if (this.page === 'map') {
-      tabs();
       // the name: tap to rename
-      els.push({ id: 'rename', button: true, rect: [pad, 44, W - pad * 2, 26] });
-      // markers: tap to place one in front of you (or move it there)
-      const cw = (W - pad * 2 - 12) / 3;
-      ['spawn', 'start', 'end'].forEach((k, i) => els.push({ id: 'mark:' + k, marker: k, rect: [pad + i * (cw + 6), 92, cw, 42] }));
-      // what to do next
+      els.push({ id: 'rename', button: true, rect: [x0, 47, iw, 26] });
       const ready = !m.missing().some((x) => x !== 'TEST');
-      row(146, 30, [
+      row(86, 30, [
         { id: 'test', label: 'Test run', icon: 'play', color: GREEN, disabled: !ready },
         { id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, disabled: !m.tested },
-      ], pad, W - pad, 6);
+      ], x0, x1, 6);
       const justSaved = this.savedAt && performance.now() - this.savedAt < 1500;
-      row(H - pad - 20, 20, [
-        { id: 'save', label: justSaved ? 'Saved' : 'Save', icon: justSaved ? null : 'save', color: justSaved ? GREEN : GREY },
-        { id: 'newmap', label: 'New map', icon: 'plus', color: GREY },
+      row(196, 24, [
+        { id: 'save', label: justSaved ? 'Saved' : 'Save', icon: justSaved ? 'check' : 'save', color: justSaved ? GREEN : GREY },
+        { id: 'newmap', label: 'New', icon: 'plus', color: GREY },
         { id: 'mymaps', label: 'My maps', icon: 'grid', color: GREY },
         { id: 'exit', label: 'Exit', icon: 'back', color: GREY },
-      ]);
+      ], x0, x1, 4);
+    } else if (this.page === 'special') {
+      // markers: tap to place one in front of you (or move it there)
+      const cw = (iw - 12) / 3;
+      ['spawn', 'start', 'end'].forEach((k, i) => els.push({ id: 'mark:' + k, marker: k, rect: [x0 + i * (cw + 6), 47, cw, 44] }));
+      els.push({ id: 'mark:board', marker: 'board', rect: [x0, 115, iw - 70, 44] });
+      els.push({ id: 'unboard', label: 'Remove', icon: 'trash', color: GREY, disabled: !m.world.markers.board, rect: [x1 - 64, 115, 64, 44] });
     } else if (this.page === 'test') {
       row(112, 26, [{ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY }, { id: 'stoptest', label: 'Back to editing', icon: 'back', color: GREY }]);
       els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
@@ -1199,30 +1241,30 @@ class MakerMenu extends TouchPanel {
     const m = this.maker;
     if (!m) return;
     const pad = 10;
-    const header = () => {
-      const name = m.title.trim() || (m.editId ? 'Untitled map' : 'New map');
-      this.text(name, W - pad, 16, { size: 5.2, weight: 700, align: 'right', maxWidth: W - 140 });
-      const shapes = m.world.items.filter((i) => i.kind === 'shape').length;
-      this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  you ×${m.rigScale.toFixed(1)}`, W - pad, 26, { size: 4, weight: 500, align: 'right', color: LIGHT });
-    };
+    const { x0, x1 } = IN, hint = (t) => this.text(t, (x0 + x1) / 2, 225, { size: 4, weight: 500, align: 'center', color: LIGHT, maxWidth: x1 - x0 });
     if (this.page === 'build') {
-      header();
-      this.caption('Add', pad, 38);
-      this.caption('Place', pad + 3 * ((W - pad * 2 - 5 * 4 - 8) / 6 + 5) + 3, 38);
-      this.caption('Tool', pad, 97);
-      this.caption('Colour', pad, 136);
-      this.caption('Edit', pad, 183);
-      this.text(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select' : 'WASD to fly  ·  click to select and drag  ·  Z to undo', W / 2, H - 13, { size: 4.2, weight: 500, align: 'center', color: LIGHT, maxWidth: W - pad * 2 });
+      this.caption('Shapes', x0, 40);
+      const shapes = m.world.items.filter((i) => i.kind === 'shape').length;
+      this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  you ×${m.rigScale.toFixed(1)}`, x1, 40, { size: 4, weight: 500, align: 'right', color: LIGHT });
+      this.caption('Colour', x0, 109);
+      this.caption('Recent', x0 + 197, 109);
+      this.caption('Edit', x0, 171);
+      hint(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select  ·  X undo' : 'WASD to fly  ·  click to select and drag  ·  Z undo  ·  Y redo');
     } else if (this.page === 'map') {
-      this.caption('Name', pad, 39);
-      this.caption('Markers', pad, 87);
+      this.caption('Name', x0, 40);
       const miss = m.missing();
       let note, tint = LIGHT;
-      if (miss.some((x) => x !== 'TEST')) note = `Add the ${miss.filter((x) => x !== 'TEST').map((x) => x.toLowerCase()).join(' and ')}, then give it a run`;
+      if (miss.some((x) => x !== 'TEST')) note = `Add the ${miss.filter((x) => x !== 'TEST').map((x) => x.toLowerCase()).join(' and ')} (Special tab), then give it a run`;
       else if (!m.tested) note = 'Beat your own map once to unlock publishing';
       else if (m.editId) { note = `Your run: ${formatTime(m.draft.testMs)}  ·  republishing clears its leaderboard`; tint = '#f2b36b'; }
       else { note = `Your run: ${formatTime(m.draft.testMs)}  ·  ready when you are`; tint = '#5fe0a0'; }
-      this.text(note, W / 2, 189, { size: 4.4, weight: 500, align: 'center', color: tint, maxWidth: W - pad * 2 });
+      this.text(note, (x0 + x1) / 2, 130, { size: 4.4, weight: 500, align: 'center', color: tint, maxWidth: x1 - x0 });
+      this.caption('Map file', x0, 189);
+    } else if (this.page === 'special') {
+      this.caption('Run markers', x0, 40);
+      this.caption('Extras', x0, 108);
+      this.text(m.world.markers.board ? 'Players see the top 50 times on it' : "Not placed: it goes next to the spawn", (x0 + x1) / 2, 176, { size: 4.2, weight: 500, align: 'center', color: LIGHT, maxWidth: x1 - x0 });
+      hint('Each one appears in front of you. Tap again to move it there.');
     } else if (this.page === 'test') {
       this.text('Test run', W / 2, 74, { size: 8, weight: 700, align: 'center' });
       this.text(m.tested ? `Beaten in ${formatTime(m.draft.testMs)}. You can publish it.` : 'Touch the green orb, then reach the finish.', W / 2, 90, { size: 4.6, weight: 500, align: 'center', color: m.tested ? '#5fe0a0' : LIGHT, maxWidth: W - 30 });
@@ -1245,8 +1287,8 @@ class MakerMenu extends TouchPanel {
       this.text('Start a new map?', W / 2, 80, { size: 7, weight: 700, align: 'center' });
       this.text('This clears what you are building now. Undo brings it back.', W / 2, 98, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
     }
-    if (this.page === 'build') this.caption('Recent', 10 + 204, 136);
     for (const e of this.elements) {
+      if (e.tab) continue;   // drawn with the frame
       if (e.spectrum || e.greys) { this.drawSpectrum(e, m); continue; }
       if (e.swatch) { this.drawSwatch(e, m); continue; }
       if (e.tile) { this.drawTile(e, m); continue; }
@@ -1258,6 +1300,57 @@ class MakerMenu extends TouchPanel {
         const [x, y, w, h] = e.rect;
         ctx.fillStyle = this.accent; roundRect(ctx, x + w * 0.25, y + h - 2.6, w * 0.5, 1.6, 0.8); ctx.fill();
       }
+    }
+  }
+
+  drawFrame(ctx, W, H) {
+    if (!TABBED.has(this.page) || !this.maker) { super.drawFrame(ctx, W, H); return; }
+    const m = this.maker;
+    const on = (e) => e.id === 'tab:' + this.page || e.id === 'tool:' + m.tool;
+    const tabs = (this.elements || []).filter((e) => e.tab);
+    for (const e of tabs) if (!on(e)) this.drawTab(ctx, e, false);
+    this.drawSheet(ctx, SHEET.x, SHEET.y, SHEET.w, SHEET.h);
+    for (const e of tabs) if (on(e)) this.drawTab(ctx, e, true);
+  }
+
+  // A tab sticking out of the sheet. The chosen one is part of the sheet; the others sit behind it.
+  drawTab(ctx, e, on) {
+    const [x, y, w, h] = e.rect, left = e.tab === 'left', B = this.background;
+    const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
+    const lit = on || (e.toggle && this.maker.snap);
+    // behind: tucked in a little. Either way it runs on under the sheet so the join doesn't show.
+    const tuck = on ? 0 : hot ? 1.5 : 3.5;
+    const rx = left ? x + tuck : x, ry = left ? y : y + tuck;
+    const rw = left ? w - tuck + 12 : w, rh = left ? h : h - tuck + 12;
+    if (on) {
+      const g = ctx.createLinearGradient(0, SHEET.y, 0, SHEET.y + SHEET.h);
+      g.addColorStop(0, tone(B, 0.06)); g.addColorStop(1, tone(B, -0.08));
+      ctx.fillStyle = g;
+    } else ctx.fillStyle = flash ? tone(B, 0.08) : hot ? tone(B, 0.0) : tone(B, -0.07);
+    roundRect(ctx, rx, ry, rw, rh, 9, 1.6); ctx.fill();
+    // its edge, only where it sticks out of the sheet
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, this.canvas.width, this.canvas.height); ctx.rect(SHEET.x + 1.5, SHEET.y + 1.5, SHEET.w - 3, SHEET.h - 3);
+    ctx.clip('evenodd');
+    ctx.strokeStyle = on ? 'rgba(255,255,255,0.13)' : 'rgba(0,0,0,0.45)'; ctx.lineWidth = on ? 1.6 : 1.2;
+    roundRect(ctx, rx + 0.7, ry + 0.7, rw - 1.4, rh - 1.4, 8.3, 1.6); ctx.stroke();
+    ctx.restore();
+    // icon and label
+    const a = on || hot ? 1 : 0.7;
+    const label = { text: e.label, color: on ? PALETTE.white : lit ? this.accent : hot ? PALETTE.white : LIGHT };
+    if (left) {
+      const cx = rx + (w - tuck) / 2;
+      drawIcon(ctx, e.icon, cx, y + 19, on ? 14 : 12, LIGHT, a);
+      this.text(label.text, cx, y + h - 9, { size: 3.6, weight: 700, align: 'center', color: label.color, maxWidth: w - tuck - 4 });
+    } else {
+      const cy = ry + (h - tuck) / 2 - 1;
+      drawIcon(ctx, e.icon, x + 12, cy, on ? 11 : 10, LIGHT, e.toggle ? (lit ? 1 : 0.45) : a);
+      this.text(label.text, x + 22, cy, { size: 4, weight: 700, color: label.color, maxWidth: w - 25 });
+    }
+    if (on) {   // a little accent mark on the chosen tab
+      ctx.fillStyle = this.accent;
+      if (left) { roundRect(ctx, rx + 4, y + 10, 2, h - 20, 1, 0); ctx.fill(); }
+      else { roundRect(ctx, x + 14, ry + 4, w - 28, 2, 1, 0); ctx.fill(); }
     }
   }
 
@@ -1329,14 +1422,14 @@ class MakerMenu extends TouchPanel {
     const [x, y, w, h] = e.rect, { ctx } = this, k = e.marker;
     const placed = !!m.world.markers[k];
     const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
-    const tint = { spawn: PALETTE.sky, start: '#5fe0a0', end: PALETTE.yellow }[k];
+    const tint = { spawn: PALETTE.sky, start: '#5fe0a0', end: PALETTE.yellow, board: '#c7a6ff' }[k];
     if (placed) this.box(x, y, w, h, { fill: flash ? tone(GREY, 0.2) : hot ? tone(GREY, 0.1) : GREY, radius: 8, edge: hot ? PALETTE.white : PALETTE.ink });
     else {   // not there yet: an open outline
       ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = hot ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1;
       roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 8); ctx.stroke(); ctx.restore();
     }
-    drawIcon(ctx, k === 'spawn' ? 'pin' : k === 'end' ? 'finish' : 'flag', x + 14, y + 15, 10, placed ? tint : LIGHT, placed ? 1 : 0.45);
-    this.text({ spawn: 'Spawn', start: 'Start', end: 'Finish' }[k], x + 24, y + 15, { size: 5.2, weight: 700, color: placed ? PALETTE.white : LIGHT });
+    drawIcon(ctx, { spawn: 'pin', start: 'flag', end: 'finish', board: 'trophy' }[k], x + 14, y + 15, 11, placed ? tint : LIGHT, placed ? 1 : 0.45);
+    this.text({ spawn: 'Spawn', start: 'Start', end: 'Finish', board: 'Leaderboard' }[k], x + 25, y + 15, { size: 5.2, weight: 700, color: placed ? PALETTE.white : LIGHT, maxWidth: w - 29 });
     this.text(placed ? 'Move here' : 'Place here', x + 10, y + 31, { size: 4, weight: 500, color: placed ? LIGHT : tint });
   }
 
@@ -1375,7 +1468,7 @@ export class MapMaker extends Component {
     this.recent = loadRecent();     // the last 5 colours used
     this.pick = null;               // where on the spectrum the colour came from
     this.selected = null;
-    this.undoStack = [];
+    this.undoStack = []; this.redoStack = [];
     this.t = 0;
     this.trig = [false, false];
     this.gripOn = [false, false];
@@ -1413,7 +1506,7 @@ export class MapMaker extends Component {
     this.title = entry.title || '';
     this.world.load(entry.map || emptyMap());
     this.blankSig = !entry.publishedId && !entry.title && !(entry.map?.shapes?.length > 1) ? this.signature : null;
-    this.undoStack = [];
+    this.undoStack = []; this.redoStack = [];
     this.publishedId = entry.publishedId || null;
   }
 
@@ -1460,7 +1553,7 @@ export class MapMaker extends Component {
   // ------------------------------------------------------------------ state
   get editId() { return this.draft?.publishedId || null; }
   get rigScale() { return this.player?.vr ? this.player.playerScale : 1; }
-  get signature() { return JSON.stringify(this.world.serialize()); }
+  get signature() { const m = this.world.serialize(); delete m.board; return JSON.stringify(m); }
   get tested() { return !!this.draft.testMs && this.draft.testedSig === this.signature; }
 
   missing() {
@@ -1488,15 +1581,28 @@ export class MapMaker extends Component {
   pushUndo() {
     this.undoStack.push(this.world.serialize());
     if (this.undoStack.length > 60) this.undoStack.shift();
+    this._redoKept = this.redoStack;   // a change clears redo (put back if it turns out nothing changed)
+    this.redoStack = [];
   }
 
   undo() {
     const prev = this.undoStack.pop();
     if (!prev) { this.info('Nothing to undo', LIGHT); return; }
+    this.redoStack.push(this.world.serialize());
     this.select(null);
     this.world.load(prev);
     this.saveDraft();
     this.info('Undone', LIGHT, 800);
+  }
+
+  redo() {
+    const next = this.redoStack.pop();
+    if (!next) { this.info('Nothing to redo', LIGHT); return; }
+    this.undoStack.push(this.world.serialize());
+    this.select(null);
+    this.world.load(next);
+    this.saveDraft();
+    this.info('Redone', LIGHT, 800);
   }
 
   info(text, color = LIGHT, ms = 1800) { this.msg = { text, color, until: performance.now() + ms }; }
@@ -1558,6 +1664,7 @@ export class MapMaker extends Component {
     const yNow = !!left?.buttons?.[5]?.pressed, xNow = !!left?.buttons?.[4]?.pressed;
     const menuPressed = (yNow && !this._y) || input.getKeyDown('Tab') || input.getKeyDown('KeyM');
     const undoPressed = (xNow && !this._x) || input.getKeyDown('KeyZ');
+    const redoPressed = input.getKeyDown('KeyY');
     this._y = yNow; this._x = xNow;
 
     if (this.mode === 'test') {
@@ -1571,6 +1678,7 @@ export class MapMaker extends Component {
 
     if (menuPressed) this.toggleMenu();
     if (undoPressed) this.undo();
+    if (redoPressed) this.redo();
     if (!vr) this.flyDesktop(dt, input);
     else this.flyVR(dt);
     this.updateMenuPose();
@@ -1635,7 +1743,7 @@ export class MapMaker extends Component {
     const look = this.lookDir(); look.y = 0;
     if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
     look.normalize();
-    const world = this.headPos().addScaledVector(look, 0.5 * s).addScaledVector(UP, -0.12 * s);
+    const world = this.headPos().addScaledVector(look, 0.55 * s).addScaledVector(UP, -0.12 * s);
     const rig = p.object, inv = rig.quaternion.clone().invert();
     this.menuLocal = world.sub(rig.position).applyQuaternion(inv).divideScalar(s);
     this.menuYaw = Math.atan2(-look.x, -look.z) - new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ').y;
@@ -1647,7 +1755,7 @@ export class MapMaker extends Component {
   closeMenu() {
     if (!this.menu) return;
     const e = this.menu.entity;
-    if (['build', 'map'].includes(this.menu.page)) this.lastPage = this.menu.page;
+    if (TABBED.has(this.menu.page)) this.lastPage = this.menu.page;
     this.menu = null;
     if (this.gizmo) this.gizmo.visible = !!this.selected && this.mode === 'edit';
     if (e.scene) this.scene.destroy(e);
@@ -1713,6 +1821,8 @@ export class MapMaker extends Component {
       if (this.selected?.kind === 'shape') { this.pushUndo(); this.world.setColor(this.selected, e.color); this.saveDraft(); }
     }
     else if (id === 'undo') this.undo();
+    else if (id === 'redo') this.redo();
+    else if (id === 'unboard') { const b = this.world.markers.board; if (b) { if (this.selected === b) this.select(null); this.pushUndo(); this.world.remove(b); this.saveDraft(); this.info('Leaderboard removed', LIGHT); } }
     else if (id === 'copy') this.duplicate();
     else if (id === 'delete') this.deleteSelected();
     else if (id === 'test') this.startTest();
@@ -1766,13 +1876,13 @@ export class MapMaker extends Component {
 
   placeMarker(kind) {
     this.pushUndo();
-    const pos = this.spawnSpot(kind === 'spawn' ? 1.2 : 1.6);
+    const pos = this.spawnSpot(kind === 'spawn' ? 1.2 : kind === 'board' ? 2.2 : 1.6);
     const old = this.world.markers[kind];
-    const d = kind === 'spawn' ? { p: pos.toArray(), yaw: Math.atan2(-this.lookDir().x, -this.lookDir().z) } : { p: pos.toArray(), r: old ? old.entity.object.scale.x : 0.6 };
+    const d = kind === 'spawn' || kind === 'board' ? { p: pos.toArray(), yaw: Math.atan2(-this.lookDir().x, -this.lookDir().z) } : { p: pos.toArray(), r: old ? old.entity.object.scale.x : 0.6 };
     const it = this.world.setMarker(kind, d);
     this.select(it);
     this.saveDraft();
-    this.info(kind === 'spawn' ? 'SPAWN POINT PLACED' : kind === 'start' ? 'START ORB PLACED' : 'FINISH ORB PLACED', '#a7f070');
+    this.info({ spawn: 'SPAWN POINT PLACED', start: 'START ORB PLACED', end: 'FINISH ORB PLACED', board: 'LEADERBOARD PLACED' }[kind], '#a7f070');
   }
 
   duplicate() {
@@ -1928,7 +2038,7 @@ export class MapMaker extends Component {
       this.gizmoPicks.push(pick);
       this.handleMeshes.push(handle);
     };
-    const tool = it.kind === 'spawn' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
+    const tool = it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
     this.gizmoTool = tool;
     if (tool === 'move') {
       AXES.forEach((a, k) => {
@@ -1949,7 +2059,7 @@ export class MapMaker extends Component {
       });
       add(new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.12), mat(0xffffff)), new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), pickMat), { kind: 'free' });
     } else if (tool === 'rotate') {
-      const axes = it.kind === 'spawn' ? [1] : [0, 1, 2];
+      const axes = it.kind === 'spawn' || it.kind === 'board' ? [1] : [0, 1, 2];
       for (const k of axes) {
         const ring = new THREE.Mesh(new THREE.TorusGeometry(0.8, 0.016, 6, 64), mat(AXIS_COLORS[k]));
         const pick = new THREE.Mesh(new THREE.TorusGeometry(0.8, 0.08, 6, 32), pickMat);
@@ -2079,7 +2189,7 @@ export class MapMaker extends Component {
     const d = this.drag;
     this.drag = null;
     if (!d) return;
-    if (!d.changed) { this.undoStack.pop(); return; }
+    if (!d.changed) { this.undoStack.pop(); if (this._redoKept) this.redoStack = this._redoKept; return; }
     this.saveDraft();
   }
 
