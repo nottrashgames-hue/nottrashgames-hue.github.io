@@ -30,7 +30,7 @@
 </head>
 <body>
   <canvas id="c" tabindex="0"></canvas>
-  <div id="hint"><b>Click to play</b> · WASD to run · Space to jump · hold the mouse buttons to grab · V for camera · Esc to let go of the mouse</div>
+  <div id="hint"><b>Click to play</b> · WASD to run · Space to jump · hold the mouse buttons to grab · V for camera · M for the map menu · Esc to let go of the mouse</div>
   <div id="err"></div>
   <script type="module">
     import { Engine, flattenTree } from '/gorilla/engine/Engine.js';
@@ -55,8 +55,10 @@
     for (const f of files) Assets.setVersion(f.path, f.mtime);
     await engine.loadScripts(files.filter((f) => /\.m?js$/i.test(f.path)));
     const data = await (await fetch('/gorilla/project/' + scenePath.split('/').map(encodeURIComponent).join('/') + '?t=' + Date.now())).json();
+    const firstLoad = engine.beginLoading();
     engine.scene.load(data);
     engine.scene.startPlay();
+    engine.whenLoaded().finally(() => engine.endLoading(firstLoad));
     engine.input.enabled = true;
     document.title = scenePath.split('/').pop().replace('.scene.json', '') + ' - Canopy Player';
 

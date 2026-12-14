@@ -43,6 +43,18 @@ async function loadModelFile(path) {
   return gltfLoader.parseAsync(data, base);
 }
 
+// Everything loading right now (models, textures, lighting, sky...), so a loading screen can wait for it.
+const pendingLoads = new Set();
+export const LoadTracker = { started: 0, done: 0, get pending() { return [...pendingLoads]; } };
+export function trackLoad(promise, label = 'Loading') {
+  const entry = { label };
+  LoadTracker.started++;
+  const done = () => { pendingLoads.delete(entry); LoadTracker.done++; };
+  entry.promise = Promise.resolve(promise).then(done, done);
+  pendingLoads.add(entry);
+  return promise;
+}
+
 export const Assets = {
   // Called by the editor when the project tree changes, so edited files reload.
   setVersion(path, mtime) {
@@ -59,6 +71,7 @@ export const Assets = {
         throw new Error(`Could not load model "${path}": ${err.message || err}`);
       });
       gltfCache.set(path, p);
+      trackLoad(p, 'Loading models');
     }
     return gltfCache.get(path);
   },
@@ -101,6 +114,7 @@ export const Assets = {
       } catch { return 'none'; }
     })();
     alphaCache.set(key, p);
+    trackLoad(p, 'Loading textures');
     p.then((v) => alphaKnown.set(key, v));
     return p;
   },
@@ -119,6 +133,7 @@ export const Assets = {
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.anisotropy = 8;
     t.userData.ready = ready;
+    trackLoad(ready, 'Loading textures');
     t.userData.path = path;
     return t;
   },

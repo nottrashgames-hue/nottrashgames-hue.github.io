@@ -145,7 +145,7 @@ export class ModelRenderer extends Component {
   async load() {
     const token = ++this._token;
     if (this.root) { this.root.removeFromParent(); this.root = null; this._slots = []; this._resetReady(); }
-    if (!this.model) return;
+    if (!this.model) { this._resolveReady(null); return; }
     try {
       const { root } = await Assets.instantiateModel(this.model);
       if (token !== this._token || !this.entity.scene) return;
@@ -158,6 +158,7 @@ export class ModelRenderer extends Component {
       this._resolveReady(root);
     } catch (err) {
       console.error(err.message);
+      if (token === this._token) this._resolveReady(null);
     }
   }
 

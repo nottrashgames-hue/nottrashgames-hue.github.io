@@ -250,7 +250,7 @@ export default class GorillaPlayer extends Component {
     this.applyRigScale();
     const headReady = this.vr ? this.readVRHead(dt) : (this.readDesktop(dt), true);
 
-    if (this.flyMode) {
+    if (this.flyMode || this.engine.loading) {   // hold still (and while a loading screen is up)
       for (let i = 0; i < 2; i++) { this.lastHand[i].copy(this.currentHandPosition(i)); this.wasTouching[i] = this.touching[i] = false; }
       this.lastHeadPosition = this.headPosition();
       this.lastPosition.copy(this.object.position);

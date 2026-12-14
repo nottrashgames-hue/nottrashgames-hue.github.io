@@ -14,7 +14,7 @@
 // used an 8-bit Lightmap-0.png scaled by "intensity"). The JSON holds the lightmap
 // UVs of every baked mesh, keyed by "<entity id>/<renderer>/<mesh index>".
 import * as THREE from 'three';
-import { Assets, assetUrl } from './Assets.js';
+import { Assets, trackLoad, assetUrl } from './Assets.js';
 import { Materials } from './Materials.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 
@@ -67,7 +67,9 @@ export class BakedLighting {
 
   reload() { this.loadedPath = null; return this.sync(); }
 
-  async load(path) {
+  load(path) { return trackLoad(this._load(path), 'Loading lighting'); }
+
+  async _load(path) {
     const token = ++this._token;
     this.loadedPath = path;
     this.loadedVersion = path ? Assets.version(path) : null;

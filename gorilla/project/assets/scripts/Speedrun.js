@@ -35,12 +35,30 @@ const SCENES = {
 const DRAFT_KEY = 'canopy.mapDraft';
 const PICK_KEY = 'canopy.mapPick';
 const COLORS = ['#c9ced6', '#f4f4f2', '#6b7280', '#2f343d', '#d9434b', '#e8833a', '#f0c04a', '#9bd65c', '#2fb873', '#5aa9ff', '#3a6ff0', '#8b5cf6', '#7a4a2a'];
+const RECENT_KEY = 'canopy.recentColors';
 const KEYS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
 const GRID = 0.25;
 const UP = new THREE.Vector3(0, 1, 0);
 const AXES = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
 const AXIS_COLORS = [0xff4d5e, 0x5dff7a, 0x4da3ff];
 const { green: GREEN, blue: BLUE, red: RED, grey: GREY, slate: SLATE, yellow: YELLOW, light: LIGHT, orange: ORANGE } = PALETTE;
+
+// ---------------------------------------------------------------- colour picker
+// The spectrum: hue across, light at the top, full colour in the middle, dark at the bottom.
+// The same maths as the drawn gradients, so the colour you touch is the colour you get.
+const hueRGB = (h) => { const f = (n) => { const k = (n + h * 6) % 6; return 1 - Math.max(0, Math.min(k, 4 - k, 1)); }; return [f(5), f(3), f(1)]; };
+const LIGHT_TOP = 0.95, DARK_BOTTOM = 0.92;
+const hex = (rgb) => '#' + rgb.map((v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0')).join('');
+function spectrumAt(u, v) {
+  const base = hueRGB(Math.min(u, 0.9999)).map((c) => c * 255);
+  const w = v < 0.5 ? LIGHT_TOP * (1 - 2 * v) : 0, b = v > 0.5 ? DARK_BOTTOM * (2 * v - 1) : 0;
+  return hex(base.map((c) => (c * (1 - w) + 255 * w) * (1 - b)));
+}
+const greyAt = (v) => hex([0, 0, 0].map(() => 255 - v * 240));
+function loadRecent() {
+  try { const r = JSON.parse(localStorage.getItem(RECENT_KEY) || 'null'); if (Array.isArray(r) && r.length) return r.slice(0, 5); } catch { /* ignore */ }
+  return ['#c9ced6', '#d9434b', '#f0c04a', '#2fb873', '#3a6ff0'];
+}
 
 // ---------------------------------------------------------------- small helpers
 export function formatTime(ms) {
@@ -721,15 +739,20 @@ export class MapBrowser extends TouchPanel {
   go(path) {
     if (this.leaving) return;
     this.leaving = true;
-    setTimeout(() => this.engine.loadScene(path).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
+    setTimeout(() => this.engine.loadScene(path, { title: path === SCENES.create ? 'Map maker' : '' }).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
   }
 }
 
 // ================================================================= Leaderboard (in a map)
-class LeaderboardPanel extends TouchPanel {
+// Add it to an entity in the Map scene and move it where you want it with the editor's gizmo.
+// With no Leaderboard in the scene, one is put next to each map's spawn point.
+export class Leaderboard extends TouchPanel {
+  static category = 'Speedrun';
+  static allowMultiple = false;
   static props = {
-    width: { type: 'number', default: 1.5 },
-    height: { type: 'number', default: 1.1 },
+    width: { type: 'number', default: 1.5, min: 0.2, max: 10, step: 0.05 },
+    height: { type: 'number', default: 1.1, min: 0.2, max: 10, step: 0.05 },
+    followSpawn: { type: 'bool', default: false, label: 'Follow Spawn', tooltip: "Move next to each map's spawn point when a map loads. Off: it stays where you put it in the editor." },
     ...TouchPanel.panelProps,
   };
 
@@ -752,9 +775,9 @@ class LeaderboardPanel extends TouchPanel {
     this.text(o?.title || 'Map', pad, 18, { size: 9, weight: 700, maxWidth: W - 130 });
     this.text(o?.author ? `by ${o.author}` : '', pad, 31, { size: 4.4, weight: 500, color: LIGHT, maxWidth: W - 130 });
     // which server you're on
-    const net = this.engine.network, L = net.lobby;
+    const net = o ? this.engine.network : null, L = net?.lobby;   // (no owner = the editor's preview)
     const inMap = o?.mapId ? net.mapCounts()[o.mapId] || (L ? L.count : 0) : 0;
-    const serverText = L ? `Server ${L.code}  ·  ${L.count}/${L.max}` : net.status === 'online' ? 'Joining a server…' : 'Offline';
+    const serverText = L ? `Server ${L.code}  ·  ${L.count}/${L.max}` : !net ? 'Server' : net.status === 'online' ? 'Joining a server…' : 'Offline';
     const sw = this.text(serverText, W - pad, 18, { size: 4.6, weight: 600, align: 'right', color: L ? PALETTE.white : LIGHT });
     ctx.beginPath(); ctx.arc(W - pad - sw - 6, 18, 2, 0, Math.PI * 2); ctx.fillStyle = L ? GREEN : LIGHT; ctx.fill();
     if (L) this.text(`${inMap} in this map`, W - pad, 31, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
@@ -762,7 +785,7 @@ class LeaderboardPanel extends TouchPanel {
     // the board
     this.caption('Top 50', pad, 53);
     this.text(`${this.page + 1} / ${this.pages}`, W - pad - 52, 53, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
-    const top = 64, rh = 12.6, me = this.engine.profile.id;
+    const top = 64, rh = 12.6, me = o ? this.engine.profile.id : null;
     const list = this.rows.slice(this.page * 10, this.page * 10 + 10);
     if (!list.length) {
       this.text(this.status || 'No runs yet', W / 2, top + 50, { size: 5.5, weight: 700, align: 'center' });
@@ -803,6 +826,80 @@ class LeaderboardPanel extends TouchPanel {
   }
 }
 
+const LeaderboardPanel = Leaderboard;
+
+// ================================================================= the in-map menu (menu button)
+// A small leaderboard with Respawn and Leave, opened in front of you.
+class MapMenu extends TouchPanel {
+  static props = {
+    width: { type: 'number', default: 0.46 },
+    height: { type: 'number', default: 0.34 },
+    ...TouchPanel.panelProps,
+  };
+
+  onAttach() {
+    this.owner = null;
+    super.onAttach();
+    // drawn over the world; your hands still show in front of it
+    const m = this.material;
+    m.transparent = false; m.alphaTest = 0.5;
+    m.depthTest = true; m.depthFunc = THREE.AlwaysDepth; m.depthWrite = true;
+    this.mesh.renderOrder = 900;
+    this.reticle.renderOrder = 901;
+  }
+
+  update(dt) {
+    super.update(dt);
+    const sec = Math.floor((this.owner?.clock?.elapsed || 0) / 100);   // tenths of a second
+    if (this.owner?.clock?.running && sec !== this._sec) { this._sec = sec; this.draw(); }
+  }
+
+  layout() {
+    const W = this.canvas.width, H = this.canvas.height, pad = 12, fy = H - pad - 24;
+    this.elements = [
+      { id: 'close', icon: 'close', color: GREY, rect: [W - pad - 22, 10, 22, 20] },
+      { id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, fy, (W - pad * 2 - 8) / 2, 24] },
+      { id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + (W - pad * 2 - 8) / 2 + 8, fy, (W - pad * 2 - 8) / 2, 24] },
+    ];
+  }
+
+  drawContent(ctx, W, H) {
+    const o = this.owner, pad = 12;
+    this.text(o?.title || 'Map', pad, 20, { size: 7.5, weight: 700, maxWidth: W - 60 });
+    const L = this.engine.network.lobby;
+    this.text(L ? `Server ${L.code}  ·  ${L.count}/${L.max} players` : o?.author ? `by ${o.author}` : '', pad, 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: W - 60 });
+    // the top 5
+    const rows = o?.rows || [], me = this.engine.profile.id, top = 44, rh = 15;
+    this.caption('Top 5', pad, top);
+    if (!rows.length) this.text(o?.boardStatus || 'No runs yet. Touch the green orb to start the clock.', W / 2, top + 40, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
+    const medal = ['#f0c04a', '#c9d1dc', '#d39062'];
+    rows.slice(0, 5).forEach((r, i) => {
+      const y = top + 6 + i * rh, cy = y + rh / 2 - 0.5;
+      const mine = r.player_id === me;
+      ctx.fillStyle = mine ? 'rgba(240,192,74,0.13)' : i % 2 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0)';
+      roundRect(ctx, pad - 4, y, W - pad * 2 + 8, rh - 1.5, 4); ctx.fill();
+      this.text(String(r.rank), pad + 10, cy, { size: 5, weight: 700, align: 'right', color: medal[r.rank - 1] || LIGHT });
+      ctx.beginPath(); ctx.arc(pad + 19, cy, 2.4, 0, Math.PI * 2); ctx.fillStyle = r.color || '#ffffff'; ctx.fill();
+      this.text(r.name || 'Player', pad + 26, cy, { size: 5, weight: 600, maxWidth: W - 110 });
+      this.text(formatTime(r.time_ms), W - pad, cy, { size: 5, weight: 600, align: 'right' });
+    });
+    // you
+    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - 12 - 24 - 13;
+    const left = c?.running ? `This run  ${formatTime(c.elapsed)}` : 'Not running';
+    this.text(left, pad, y, { size: 4.6, weight: 600, color: c?.running ? PALETTE.white : LIGHT });
+    const best = mine ? `Your best  ${formatTime(mine.time_ms)}  ·  #${mine.rank}` : c?.best ? `Your best  ${formatTime(c.best)}` : '';
+    if (best) this.text(best, W - pad, y, { size: 4.6, weight: 600, align: 'right' });
+    for (const e of this.elements) this.drawButton(e);
+  }
+
+  onPress(e) {
+    const o = this.owner;
+    if (e.id === 'respawn') { o?.clock?.respawn(); o?.closeMenu(); }
+    else if (e.id === 'leave') o?.leave();
+    else if (e.id === 'close') o?.closeMenu();
+  }
+}
+
 // ================================================================= Speedrun Map (play a published map)
 export class SpeedrunMap extends Component {
   static category = 'Speedrun';
@@ -820,6 +917,7 @@ export class SpeedrunMap extends Component {
     this.mapId = pick?.id || null;
     this.title = pick?.title || 'Loading...';
     this.author = pick?.author || '';
+    if (this.engine.loading && pick?.title) this.engine.loadingScreen.title = pick.title;
     this.world = new MapWorld(this.scene, false);
     this.hud = this.player ? new Hud(this.player) : null;
     this.t = 0;
@@ -852,26 +950,91 @@ export class SpeedrunMap extends Component {
   }
 
   makeBoard() {
+    const placed = findComp(this.scene, 'Leaderboard');
     const sp = this.world.markers.spawn?.entity.object;
+    if (placed && !placed.followSpawn) { this.board = placed; placed.owner = this; placed.draw(); return; }
     if (!sp) return;
     // in front of the spawn, a little to the side, facing it
     const yaw = new THREE.Euler().setFromQuaternion(sp.quaternion, 'YXZ').y;
     const fwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw)), right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
     const pos = sp.position.clone().addScaledVector(fwd, -0.4).addScaledVector(right, -1.6).add(new THREE.Vector3(0, 1.1, 0));
     const lookAt = sp.position.clone().addScaledVector(fwd, 1.5);
-    this.board = spawnPanel(this.scene, LeaderboardPanel, 'Leaderboard', {}, pos, lookAt);
+    if (placed) {   // the scene's board, moved next to this map's spawn
+      const o = placed.entity.object;
+      o.position.copy(pos);
+      const to = lookAt.clone().sub(pos); to.y = 0;
+      o.rotation.set(0, Math.atan2(to.x, to.z), 0);
+      this.board = placed;
+    } else this.board = spawnPanel(this.scene, LeaderboardPanel, 'Leaderboard', {}, pos, lookAt);
     this.board.owner = this;
     this.board.draw();
   }
 
   async refreshBoard() {
-    if (!this.board) return;
     this._boardT = 0;
     try {
-      this.board.rows = await this.engine.cloud.rpc('get_leaderboard', { p_map: this.mapId, p_limit: 50 }) || [];
-      this.board.status = '';
-    } catch (err) { this.board.status = `Leaderboard unavailable: ${err.message}`; }
-    this.board.layout(); this.board.draw();
+      this.rows = await this.engine.cloud.rpc('get_leaderboard', { p_map: this.mapId, p_limit: 50 }) || [];
+      this.boardStatus = '';
+    } catch (err) { this.boardStatus = `Leaderboard unavailable: ${err.message}`; }
+    if (this.board) { this.board.rows = this.rows || []; this.board.status = this.boardStatus; this.board.layout(); this.board.draw(); }
+    this.menu?.draw();
+  }
+
+  // ------------------------------------------------------------------ the menu (menu button / Y, desktop M or Tab)
+  menuPressed() {
+    const p = this.player;
+    if (!p) return false;
+    if (!p.vr) { const k = this.engine.input; return k.getKeyDown('KeyM') || k.getKeyDown('Tab'); }
+    const gp = p.gripFor?.(0)?.userData.source?.gamepad;
+    // the ≡ button (when the browser passes it to the game) or Y
+    const down = !!gp && (!!gp.buttons[5]?.pressed || gp.buttons.slice(7).some((b) => b?.pressed));
+    const pressed = down && !this._menuWas;
+    this._menuWas = down;
+    return pressed;
+  }
+
+  toggleMenu() {
+    if (this.menu) { this.closeMenu(); return; }
+    const p = this.player, s = p.vr ? p.playerScale : 1;
+    const e = this.scene.createEntity('Map Menu');
+    const menu = e.addComponent(MapMenu, {});
+    menu.owner = this;
+    menu.handLock = [true, true];     // a hand already in front of you doesn't press anything
+    menu._poked = [true, true];
+    this.menu = menu;
+    const look = new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat); look.y = 0;
+    if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
+    look.normalize();
+    const world = p.headPosition().addScaledVector(look, 0.42 * s).addScaledVector(UP, -0.12 * s);
+    const rig = p.object;
+    this.menuLocal = world.sub(rig.position).applyQuaternion(rig.quaternion.clone().invert()).divideScalar(s);
+    this.menuYaw = Math.atan2(-look.x, -look.z) - new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ').y;
+    this.placeMenu();
+    // your hands show in front of it
+    for (const ent of this.scene.entities()) for (const c of ent.components) if (c.typeName === 'GorillaAvatar' && !c.remoteSource) ent.object.traverse((o) => { if (o.isMesh) o.renderOrder = 1000; });
+    menu.layout(); menu.draw();
+  }
+
+  closeMenu() {
+    const e = this.menu?.entity;
+    this.menu = null;
+    if (e?.scene) this.scene.destroy(e);
+    if (this.player) this.player.uiFirstPerson = false;
+  }
+
+  // carried along with you
+  placeMenu() {
+    const p = this.player, o = this.menu.entity.object;
+    if (!p.vr) {
+      o.position.copy(p.headPosition().addScaledVector(new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat), 0.45));
+      o.quaternion.copy(p.headQuat);
+      o.scale.setScalar(1);
+      return;
+    }
+    const s = p.playerScale, rig = p.object;
+    o.position.copy(this.menuLocal).multiplyScalar(s).applyQuaternion(rig.quaternion).add(rig.position);
+    o.quaternion.copy(rig.quaternion).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.3, this.menuYaw, 0, 'YXZ')));
+    o.scale.setScalar(s);
   }
 
   async finished(ms) {
@@ -891,6 +1054,8 @@ export class SpeedrunMap extends Component {
     if (!this.inited) { const p = findComp(this.scene, 'GorillaPlayer'); if (p && !p._started) return; this.init(); }
     this.t += dt;
     if (!this.ready) { this.hud?.set({ text: 'Loading map…', color: LIGHT }); return; }
+    if (this.menuPressed()) this.toggleMenu();
+    if (this.menu) this.placeMenu();
     this.world.animate(this.t);
     this.clock.update();
     this.hud?.set(this.clock.hudText());
@@ -910,7 +1075,11 @@ export class SpeedrunMap extends Component {
     setTimeout(() => openBrowser(this.engine).catch((err) => console.error(err.message)), 150);
   }
 
+  // the loading screen waits for the map to be built
+  get loadingStatus() { return !this.ready && !this.error && !this.leaving ? (this.inited ? 'Building the map' : 'Getting ready') : null; }
+
   onDetach() {
+    this.closeMenu();
     this.hud?.dispose();
     this.world = null;     // its entities go with the scene
     const net = this.engine?.network;
@@ -969,9 +1138,12 @@ class MakerMenu extends TouchPanel {
       const sy = 104, segW = 196;
       row(sy, 22, [{ id: 'tool:move', label: 'Move', icon: 'move', color: GREY, seg: true }, { id: 'tool:rotate', label: 'Rotate', icon: 'rotate', color: GREY, seg: true }, { id: 'tool:scale', label: 'Scale', icon: 'scale', color: GREY, seg: true }], pad, pad + segW, 2);
       els.push({ id: 'snap', label: m.snap ? 'Snap on' : 'Snap off', icon: 'grid', color: GREY, rect: [pad + segW + 8, sy, W - pad * 2 - segW - 8, 22] });
-      // colour swatches
-      const cy = 151, n = COLORS.length, step = (W - pad * 2) / n;
-      COLORS.forEach((c, i) => els.push({ id: 'color:' + c, color: c, swatch: true, rect: [pad + i * step + step / 2 - 8, cy - 8, 16, 16] }));
+      // colour: the spectrum, greys, and your last 5 colours
+      const cy = 141, ch = 36;
+      els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [pad, cy, 178, ch] });
+      els.push({ id: 'greys', drag: true, greys: true, rect: [pad + 183, cy, 11, ch] });
+      const rx = pad + 204;
+      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [rx + i * 19.6, cy + 11, 15, 15] }));
       // edit the selection
       const none = !m.selected;
       row(190, 22, [{ id: 'undo', label: 'Undo', icon: 'undo', color: GREY, disabled: !m.undoStack.length }, { id: 'copy', label: 'Duplicate', icon: 'copy', color: GREY, disabled: none || m.selected.kind !== 'shape' }, { id: 'delete', label: 'Delete', icon: 'trash', color: none ? GREY : mix(RED, PALETTE.slate, 0.3), disabled: none }]);
@@ -1073,7 +1245,9 @@ class MakerMenu extends TouchPanel {
       this.text('Start a new map?', W / 2, 80, { size: 7, weight: 700, align: 'center' });
       this.text('This clears what you are building now. Undo brings it back.', W / 2, 98, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
     }
+    if (this.page === 'build') this.caption('Recent', 10 + 204, 136);
     for (const e of this.elements) {
+      if (e.spectrum || e.greys) { this.drawSpectrum(e, m); continue; }
       if (e.swatch) { this.drawSwatch(e, m); continue; }
       if (e.tile) { this.drawTile(e, m); continue; }
       if (e.marker) { this.drawMarker(e, m); continue; }
@@ -1098,6 +1272,41 @@ class MakerMenu extends TouchPanel {
       ctx.beginPath(); ctx.arc(x + w - 6, y + 6, 2.2, 0, Math.PI * 2);
       ctx.fillStyle = placed ? '#5fe0a0' : 'rgba(255,255,255,0.15)'; ctx.fill();
     }
+  }
+
+  drawSpectrum(e, m) {
+    const [x, y, w, h] = e.rect, { ctx } = this;
+    ctx.save();
+    roundRect(ctx, x, y, w, h, e.greys ? 3 : 5); ctx.clip();
+    if (e.greys) {
+      const g = ctx.createLinearGradient(0, y, 0, y + h); g.addColorStop(0, greyAt(0)); g.addColorStop(1, greyAt(1));
+      ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+    } else {
+      const g = ctx.createLinearGradient(x, 0, x + w, 0);
+      for (let i = 0; i <= 6; i++) g.addColorStop(i / 6, hex(hueRGB((i / 6) % 1).map((c) => c * 255)));
+      ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+      const lt = ctx.createLinearGradient(0, y, 0, y + h / 2); lt.addColorStop(0, `rgba(255,255,255,${LIGHT_TOP})`); lt.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = lt; ctx.fillRect(x, y, w, h / 2);
+      const dk = ctx.createLinearGradient(0, y + h / 2, 0, y + h); dk.addColorStop(0, 'rgba(0,0,0,0)'); dk.addColorStop(1, `rgba(0,0,0,${DARK_BOTTOM})`);
+      ctx.fillStyle = dk; ctx.fillRect(x, y + h / 2, w, h / 2);
+    }
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 0.8; roundRect(ctx, x, y, w, h, e.greys ? 3 : 5); ctx.stroke();
+    // where the current colour was picked
+    const p = m.pick;
+    if (p && p.id === e.id && p.color === m.color) {
+      const px = x + p.u * w, py = y + p.v * h;
+      ctx.beginPath(); ctx.arc(px, py, 3.6, 0, Math.PI * 2); ctx.fillStyle = m.color; ctx.fill();
+      ctx.lineWidth = 1.3; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+      ctx.beginPath(); ctx.arc(px, py, 4.6, 0, Math.PI * 2); ctx.lineWidth = 0.7; ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.stroke();
+    }
+  }
+
+  // sliders and the colour picker: the maker does the work
+  _drag(e, x, y, start) {
+    if (start) this.click();
+    this.maker?.menuDrag(e, x, y, start);
+    this.layout(); this.draw();
   }
 
   drawSwatch(e, m) {
@@ -1163,6 +1372,8 @@ export class MapMaker extends Component {
     this.tool = 'move';
     this.snap = true;
     this.color = COLORS[0];
+    this.recent = loadRecent();     // the last 5 colours used
+    this.pick = null;               // where on the spectrum the colour came from
     this.selected = null;
     this.undoStack = [];
     this.t = 0;
@@ -1219,6 +1430,8 @@ export class MapMaker extends Component {
   }
 
   // editing a published map with no local copy yet: download it
+  get loadingStatus() { return this.loadingMap ? 'Loading your map' : null; }
+
   async fetchPublished(open) {
     this.loadingMap = true;
     this.info('Loading your map…', LIGHT, 10000);
@@ -1462,12 +1675,39 @@ export class MapMaker extends Component {
     }
   }
 
+  // colour picked on the spectrum / greys (dragged: start = first touch)
+  menuDrag(e, x, y, start) {
+    if (!e.spectrum && !e.greys) return;
+    const [rx, ry, rw, rh] = e.rect;
+    const u = THREE.MathUtils.clamp((x - rx) / rw, 0, 1), v = THREE.MathUtils.clamp((y - ry) / rh, 0, 1);
+    const c = e.greys ? greyAt(v) : spectrumAt(u, v);
+    this.pick = { id: e.id, u, v, color: c };
+    this.paint(c, start);
+  }
+
+  // use a colour: for new shapes and on the selected shape; it goes to the front of Recent
+  paint(c, start) {
+    if (this.selected?.kind === 'shape') {
+      if (start) this.pushUndo();
+      this.world.setColor(this.selected, c);
+      clearTimeout(this._paintSave);
+      this._paintSave = setTimeout(() => this.saveDraft(), 400);
+    }
+    this.color = c;
+    if (start || this.recent[0] !== this._dragColor) this.recent = [c, ...this.recent.filter((x) => x !== c)].slice(0, 5);
+    else this.recent = [c, ...this.recent.slice(1).filter((x) => x !== c)].slice(0, 5);   // still dragging: replace the one this drag added
+    this._dragColor = c;
+    clearTimeout(this._recentSave);
+    this._recentSave = setTimeout(() => { try { localStorage.setItem(RECENT_KEY, JSON.stringify(this.recent)); } catch { /* ignore */ } }, 300);
+  }
+
   menuPress(e, menu) {
     const id = e.id;
     if (id.startsWith('add:')) this.addShape(id.slice(4));
     else if (id.startsWith('mark:')) this.placeMarker(id.slice(5));
     else if (id.startsWith('tool:')) { this.tool = id.slice(5); this.rebuildGizmo(); }
     else if (id === 'snap') this.snap = !this.snap;
+    else if (id.startsWith('recent:')) this.paint(e.color, true);
     else if (id.startsWith('color:')) {
       this.color = e.color;
       if (this.selected?.kind === 'shape') { this.pushUndo(); this.world.setColor(this.selected, e.color); this.saveDraft(); }
@@ -1512,7 +1752,7 @@ export class MapMaker extends Component {
     if (this.leaving) return;
     this.leaving = true;
     this.saveNow();
-    setTimeout(() => this.engine.loadScene(path).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
+    setTimeout(() => this.engine.loadScene(path, { title: path === SCENES.create ? 'Map maker' : '' }).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
   }
 
   // ------------------------------------------------------------------ editing
@@ -1580,7 +1820,7 @@ export class MapMaker extends Component {
     const s = this.rigScale;
     if (this.menu) {
       const hit = this.menu.raycast(ray.origin, ray.dir, 30 * s);
-      if (hit) return { type: 'menu', point: hit.point, distance: hit.distance, element: this.menu.elementAt(hit.cx, hit.cy, 2) };
+      if (hit) return { type: 'menu', point: hit.point, distance: hit.distance, cx: hit.cx, cy: hit.cy, element: this.menu.elementAt(hit.cx, hit.cy, 2) };
     }
     const rc = new THREE.Raycaster(ray.origin, ray.dir, 0, 300 * Math.max(1, s));
     if (this.gizmo.visible && this.mode === 'edit') {
@@ -1609,6 +1849,17 @@ export class MapMaker extends Component {
       const pressed = down && !this.trig[i], released = !down && this.trig[i];
       this.trig[i] = down;
       if (!ray) { L.line.visible = L.dot.visible = false; if (this.drag?.hand === i) this.endDrag(); continue; }
+      // dragging on the menu (the colour picker) with this hand's laser
+      if (this.laserMenuDrag?.hand === i) {
+        if (!down || !this.menu) this.laserMenuDrag = null;
+        else {
+          const h = this.menu.raycast(ray.origin, ray.dir, 30 * this.rigScale);
+          if (h) this.menu._drag(this.laserMenuDrag.element, h.cx, h.cy, false);
+          this.showLaser(L, ray, h?.point || null, 0x41a6f6, vr);
+          menuHover = this.laserMenuDrag?.element.id || menuHover;
+          continue;
+        }
+      }
       // while dragging, this hand's laser drives the drag
       if (this.drag?.hand === i) {
         if (released) this.endDrag(); else this.updateDrag(ray, i);
@@ -1621,7 +1872,10 @@ export class MapMaker extends Component {
       const color = hit?.type === 'menu' ? 0x41a6f6 : hit?.type === 'handle' ? 0xffcd75 : hit?.type === 'item' ? 0xa7f070 : 0xffffff;
       this.showLaser(L, ray, hit?.point || null, color, vr);
       if (!pressed) continue;
-      if (hit?.type === 'menu') { if (hit.element && !hit.element.disabled) this.menu.press(hit.element); }
+      if (hit?.type === 'menu') {
+        if (hit.element?.drag) { this.laserMenuDrag = { hand: i, element: hit.element }; this.menu._drag(hit.element, hit.cx, hit.cy, true); }
+        else if (hit.element && !hit.element.disabled) this.menu.press(hit.element);
+      }
       else if (testing) continue;
       else if (hit?.type === 'handle') this.beginDrag(hit.handle, ray, hit, i);
       else if (hit?.type === 'item') {

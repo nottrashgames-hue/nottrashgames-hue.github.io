@@ -8,7 +8,7 @@
 import * as THREE from 'three';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
-import { Assets, assetUrl } from './Assets.js';
+import { Assets, trackLoad, assetUrl } from './Assets.js';
 
 export const SKY_TYPES = ['color', 'gradient', 'panorama'];
 export const SKY_EXT = ['.jpg', '.jpeg', '.png', '.webp', '.hdr', '.exr'];
@@ -66,7 +66,9 @@ export class Sky {
     return this.rebuild();
   }
 
-  async rebuild() {
+  rebuild() { return trackLoad(this._rebuild(), 'Loading the sky'); }
+
+  async _rebuild() {
     const token = ++this._token;
     const s = this.settings;
     const three = this.scene.three;

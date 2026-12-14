@@ -2,7 +2,8 @@
 import * as THREE from 'three';
 import { Scene } from './Scene.js';
 import { Input } from './Input.js';
-import { Assets, assetUrl } from './Assets.js';
+import { Assets, assetUrl, LoadTracker } from './Assets.js';
+import { LoadingScreen } from './LoadingScreen.js';
 import { Registry } from './Registry.js';
 import { Component } from './Component.js';
 import { Network } from './Network.js';
@@ -38,6 +39,9 @@ export class Engine {
     this.deltaTime = 0;
     this.maxDeltaTime = 1 / 20;
     this.shared = {}; // free space for scripts that need to share data
+    this.frameCount = 0;
+    this.loading = false;           // true while a scene loads (players hold still)
+    this.loadingScreen = new LoadingScreen(this);
   }
 
   // level: 'auto' | 'low' | 'medium' | 'high' | 'ultra'
@@ -85,18 +89,97 @@ export class Engine {
 
   // Replace the current scene with another scene file (e.g. from a menu button).
   // If the game is running, the new scene starts playing straight away.
-  async loadScene(path) {
-    const res = await fetch(assetUrl(path, Date.now()));
-    if (!res.ok) throw new Error(`Scene not found: ${path}`);
-    const data = await res.json();
-    const playing = this.scene.playing;
-    this.scene.load(data);
-    if (playing) this.scene.startPlay();
-    window.dispatchEvent(new CustomEvent('scene-loaded', { detail: { path } }));
+  // A loading screen covers the view until everything in the new scene has loaded: models,
+  // textures, baked lighting, the sky, anything a component reports (loadingStatus), and shaders.
+  async loadScene(path, { title = '' } = {}) {
+    const token = this.beginLoading(title);
+    try {
+      const res = await fetch(assetUrl(path, Date.now()));
+      if (!res.ok) throw new Error(`Scene not found: ${path}`);
+      const data = await res.json();
+      const playing = this.scene.playing;
+      this.scene.load(data);
+      if (playing) this.scene.startPlay();
+      window.dispatchEvent(new CustomEvent('scene-loaded', { detail: { path } }));
+      if (playing) await this.whenLoaded();
+    } finally {
+      this.endLoading(token);
+    }
+  }
+
+  beginLoading(title = '') {
+    this.loading = true;
+    this._loadToken = (this._loadToken || 0) + 1;
+    this._loadFrom = { started: LoadTracker.started, done: LoadTracker.done };
+    this.loadingScreen.show(title);
+    return this._loadToken;
+  }
+
+  endLoading(token = this._loadToken) {
+    if (token !== this._loadToken) return;   // a newer load took over
+    this.loading = false;
+    this.loadingScreen.progress = 1;
+    this.loadingScreen.hide();
+  }
+
+  // What the scene is still waiting for: [{ label, promise? }]
+  loadingList() {
+    const out = LoadTracker.pending.map((e) => ({ label: e.label, promise: e.promise }));
+    for (const e of this.scene.entities()) {
+      for (const c of e.components) {
+        const busy = c.loadingStatus;
+        if (busy) out.push({ label: typeof busy === 'string' ? busy : 'Loading', promise: typeof busy?.then === 'function' ? busy : null });
+        if (c.typeName === 'ModelRenderer' && c.model && !c.root) out.push({ label: 'Loading models', promise: c.ready });
+      }
+    }
+    if (this.scene.physics?.loading) out.push({ label: 'Loading the ground', promise: null });
+    return out;
+  }
+
+  // Resolves once nothing is loading any more (or after timeoutMs, so a stuck file can't keep you out).
+  async whenLoaded({ timeoutMs = 45000 } = {}) {
+    const ls = this.loadingScreen, t0 = performance.now();
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const progress = (extra = 0) => {
+      const f = this._loadFrom || { started: 0, done: 0 };
+      const total = LoadTracker.started - f.started, done = LoadTracker.done - f.done;
+      ls.progress = Math.max(ls.progress, Math.min(0.9, (total ? done / total : 0) * 0.9) + extra);
+    };
+    await this.frames(3);              // components start and begin their own loads
+    let quiet = 0;
+    while (performance.now() - t0 < timeoutMs) {
+      const busy = this.loadingList();
+      progress();
+      if (!busy.length) {
+        if (++quiet >= 3) break;         // still nothing after a few frames: done
+        await this.frames(1);
+        continue;
+      }
+      quiet = 0;
+      ls.status = busy[0].label;
+      const waits = busy.map((b) => b.promise).filter(Boolean);
+      await Promise.race([waits.length ? Promise.allSettled(waits) : sleep(100), sleep(250)]);
+    }
+    if (performance.now() - t0 >= timeoutMs) console.warn('Loading took too long; starting anyway');
+    // compile every shader now, not when each thing first comes into view
+    ls.status = 'Preparing graphics';
+    progress(0.05);
+    const cam = this.getMainCamera();
+    try { if (cam && this.renderer.compileAsync) await Promise.race([this.renderer.compileAsync(this.scene.three, cam), sleep(10000)]); } catch (err) { console.warn('Shaders:', err.message); }
+    // a few frames drawn behind the screen upload textures and draw shadows
+    await this.frames(4);
+    ls.status = 'Ready';
+  }
+
+  // Wait for n more game frames (works in VR, where the page's own frame callbacks stop).
+  frames(n) {
+    const end = this.frameCount + n, t0 = performance.now();
+    return new Promise((r) => { const tick = () => (this.frameCount >= end || performance.now() - t0 > 2000 ? r() : setTimeout(tick, 8)); tick(); });
   }
 
   // Advance the game by one frame (only while playing).
   step(dt) {
+    this.frameCount++;
     this.deltaTime = Math.min(dt, this.maxDeltaTime);
     if (this.scene.playing && !this.paused) this.scene.update(this.deltaTime);
     this.input.endFrame();
@@ -109,6 +192,7 @@ export class Engine {
       if (Math.abs(camera.aspect - aspect) > 1e-4) { camera.aspect = aspect; camera.updateProjectionMatrix(); }
     }
     this.renderer.render(this.scene.three, camera);
+    if (this.loadingScreen.visible) this.loadingScreen.render(camera);
   }
 
   // ---- project scripts ----
