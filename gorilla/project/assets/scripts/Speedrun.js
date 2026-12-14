@@ -441,7 +441,7 @@ export class MapBrowser extends TouchPanel {
   };
 
   onAttach() {
-    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.page = 0;
+    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.scroll = 0; this.scrollTarget = 0;
     this.status = ''; this.loading = false; this.confirm = null; this.busy = false; this.counts = {};
     super.onAttach();
     this.open = !this.openFromMenu;
@@ -458,6 +458,13 @@ export class MapBrowser extends TouchPanel {
       if (b === 'play') this.show('all'); else if (b === 'create') this.show('mine');
     };
     window.addEventListener('menu-button', this._onMenu);
+    // desktop: the mouse wheel scrolls the list you're looking at
+    this._onWheel = (e) => {
+      const p = this.findPlayer();
+      if (!this.open || this.confirm || (p && p._uiAim !== this)) return;
+      this.scrollTo(this.scrollTarget + e.deltaY * (e.deltaMode === 1 ? 12 : 0.25));
+    };
+    window.addEventListener('wheel', this._onWheel, { passive: true });
     const want = window.canopyOpenBrowser;
     window.canopyOpenBrowser = false;
     if (want) this.show(want === 'mine' ? 'mine' : 'all');
@@ -470,7 +477,7 @@ export class MapBrowser extends TouchPanel {
     if (menu && this.openFromMenu) { menu.enabled = false; menu.mesh.visible = false; menu.reticle.visible = false; }
     this.open = true;
     this.view = view;
-    this.page = 0;
+    this.scroll = this.scrollTarget = 0;
     this.confirm = null;
     this.mesh.visible = true;
     this.handLock = [true, true];     // the hand that pressed the menu button doesn't also press a map
@@ -492,6 +499,60 @@ export class MapBrowser extends TouchPanel {
   update(dt) {
     if (!this.open) return;
     super.update(dt);
+    const sec = dt > 1 ? dt / 1000 : dt || 1 / 60;
+    // VR: either thumbstick scrolls while you stand at the browser
+    const p = this.findPlayer();
+    if (p?.vr && !this.confirm) {
+      const head = this.toLocal(p.headPosition());
+      if (head.z > 0 && head.z < 3 && Math.abs(head.x) < this.width) {
+        for (const i of [0, 1]) {
+          const y = p.gripFor(i)?.userData.source?.gamepad?.axes?.[3] ?? 0;
+          if (Math.abs(y) > 0.25) this.scrollTo(this.scrollTarget + y * sec * 170);
+        }
+      }
+    }
+    // glide to where it's scrolling
+    const d = this.scrollTarget - this.scroll;
+    if (Math.abs(d) > 0.05) {
+      this.scroll = Math.abs(d) < 0.3 ? this.scrollTarget : this.scroll + d * Math.min(1, sec * 14);
+      this.layout(); this.draw();
+    }
+  }
+
+  // ---------------------------------------------------------------- the scrolling list
+  get listTop() { return 40; }
+  get listBottom() { return this.canvas.height - 12 - 26; }
+  get grid() {   // the Play view: square tiles
+    const W = this.canvas.width, listW = W - 24 - 12, gap = 6;
+    const cols = Math.max(2, Math.round((listW + gap) / 58));
+    return { cols, gap, size: (listW - gap * (cols - 1)) / cols };
+  }
+  get contentHeight() {
+    const n = this.list.length;
+    if (!n) return 0;
+    if (this.view === 'all') { const g = this.grid; return Math.ceil(n / g.cols) * (g.size + g.gap) - g.gap; }
+    return n * 37 - 5;
+  }
+  get maxScroll() { return Math.max(0, this.contentHeight - (this.listBottom - this.listTop)); }
+  scrollTo(y, now = false) {
+    this.scrollTarget = Math.max(0, Math.min(this.maxScroll, y));
+    if (now) { this.scroll = this.scrollTarget; this.layout(); this.draw(); }
+  }
+  // put an element in the list: its rect is cut to the visible part (that's what you can press)
+  place(els, e, [x, y, w, h]) {
+    const top = this.listTop, bottom = this.listBottom;
+    const y0 = Math.max(y, top), y1 = Math.min(y + h, bottom);
+    if (y1 - y0 < 2) return;
+    els.push({ ...e, full: [x, y, w, h], rect: [x, y0, w, y1 - y0] });
+  }
+
+  // the scrollbar: drag it (a finger in VR, the mouse on desktop)
+  onDrag(e, x, y) {
+    if (e.id !== 'scrollbar') return;
+    const [, ty, , th] = e.rect, view = this.listBottom - this.listTop, total = this.contentHeight;
+    const thumb = Math.max(14, th * view / Math.max(view, total));
+    const u = Math.max(0, Math.min(1, (y - ty - thumb / 2) / Math.max(1, th - thumb)));
+    this.scrollTo(u * this.maxScroll, true);
   }
 
   listen() {
@@ -511,7 +572,7 @@ export class MapBrowser extends TouchPanel {
     ];
   }
 
-  onDetach() { for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); super.onDetach(); }
+  onDetach() { for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
 
   async fetch() {
     this.saved = LocalMaps.all();
@@ -519,14 +580,13 @@ export class MapBrowser extends TouchPanel {
     this.layout(); this.draw();
     try {
       if (this.view === 'mine') this.mine = (await this.engine.cloud.rpc('list_my_maps', { p_player: this.engine.profile.id })) || [];
-      else this.maps = (await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 60, p_offset: 0 })) || [];
+      else this.maps = (await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 100, p_offset: 0 })) || [];
     } catch (err) {
       this.status = `Couldn't load maps: ${err.message}`;
     }
     this.loading = false;
-    this.page = Math.min(this.page, this.pages - 1);
     this.order();
-    this.layout(); this.draw();
+    this.scrollTo(this.scrollTarget, true);
   }
 
   get list() { return this.view !== 'mine' ? this.maps : this.myMaps; }
@@ -547,8 +607,6 @@ export class MapBrowser extends TouchPanel {
     if (this.view === 'all' && this.sort === 'popular') this.maps.sort((a, b) => n(b) - n(a) || Number(b.runners) - Number(a.runners) || (a.created_at < b.created_at ? 1 : -1));
   }
 
-  get perPage() { return Math.max(1, Math.floor((this.canvas.height - 44 - 40 + 5) / 37)); }
-  get pages() { return Math.max(1, Math.ceil(this.list.length / this.perPage)); }
 
   layout() {
     const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
@@ -567,22 +625,29 @@ export class MapBrowser extends TouchPanel {
     } else {
       els.push({ id: 'newmap', label: 'New map', icon: 'plus', color: BLUE, rect: [W - pad - 22 - 6 - 82, 11, 82, 20] });
     }
-    // rows
-    const top = 44, rh = 32, list = this.list.slice(this.page * this.perPage, (this.page + 1) * this.perPage);
-    list.forEach((m, i) => {
-      const y = top + i * (rh + 5);
-      if (this.view === 'all') els.push({ id: 'map:' + m.id, map: m, rect: [pad, y, W - pad * 2, rh] });
-      else {
-        els.push({ id: 'srow:' + m.id, local: m, button: false, rect: [pad, y, W - pad * 2, rh] });
-        els.push({ id: 'sdel:' + m.id, local: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55), rect: [W - pad - 6 - 26, y + 6, 26, rh - 12] });
-        els.push({ id: 'open:' + m.id, local: m, label: 'Open', icon: 'edit', color: GREY, rect: [W - pad - 6 - 26 - 6 - 58, y + 6, 58, rh - 12] });
-      }
-    });
     // footer
     const fy = H - pad - 20;
     els.push({ id: 'back', label: 'Menu', icon: 'back', color: GREY, rect: [pad, fy, 64, 20] });
-    els.push({ id: 'prev', icon: 'back', color: GREY, rect: [W - pad - 48, fy, 22, 20], disabled: this.page <= 0 });
-    els.push({ id: 'next', icon: 'next', color: GREY, rect: [W - pad - 22, fy, 22, 20], disabled: this.page >= this.pages - 1 });
+    // scrollbar (only when there's more than fits)
+    const top = this.listTop, listW = W - pad * 2 - 12;
+    if (this.maxScroll > 0) els.push({ id: 'scrollbar', drag: true, scrollbar: true, rect: [W - pad - 7, top, 7, this.listBottom - top] });
+    // the list, moved up by the scroll
+    const y0 = top - this.scroll;
+    if (this.view === 'all') {
+      const { cols, gap, size } = this.grid;
+      this.list.forEach((m, i) => {
+        const c = i % cols, r = Math.floor(i / cols);
+        this.place(els, { id: 'map:' + m.id, map: m, tile: true }, [pad + c * (size + gap), y0 + r * (size + gap), size, size]);
+      });
+    } else {
+      const rh = 32;
+      this.list.forEach((m, i) => {
+        const y = y0 + i * (rh + 5);
+        this.place(els, { id: 'sdel:' + m.id, local: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55) }, [pad + listW - 6 - 26, y + 6, 26, rh - 12]);
+        this.place(els, { id: 'open:' + m.id, local: m, label: 'Open', icon: 'edit', color: GREY }, [pad + listW - 6 - 26 - 6 - 58, y + 6, 58, rh - 12]);
+        this.place(els, { id: 'srow:' + m.id, local: m, button: false }, [pad, y, listW, rh]);
+      });
+    }
     this.elements = els;
   }
 
@@ -602,19 +667,36 @@ export class MapBrowser extends TouchPanel {
       this.text(sub, pad + tw + (online > 0 ? 16 : 9), 21.5, { size: 4.6, weight: 500, color: LIGHT });
     }
 
+    // the list, cut off above and below (rows first, then the buttons on them)
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, this.listTop - 1, W, this.listBottom - this.listTop + 2); ctx.clip();
+    // drawn where they sit in the whole list, then moved by the scroll: their hand-cut edges stay put
+    const off = this.listTop - this.scroll;
+    ctx.translate(0, off);
     for (const e of this.elements) {
-      if (e.id.startsWith('srow:')) { this.drawSavedRow(e); continue; }
+      if (!e.full) continue;
+      const full = { ...e, rect: [e.full[0], e.full[1] - off, e.full[2], e.full[3]] };
+      if (e.id.startsWith('srow:')) this.drawSavedRow(full);
+    }
+    for (const e of this.elements) {
+      if (!e.full || e.id.startsWith('srow:')) continue;
+      const full = { ...e, rect: [e.full[0], e.full[1] - off, e.full[2], e.full[3]] };
+      if (e.tile) this.drawMapTile(full);
+      else this.drawButton(full, { disabled: e.disabled });
+    }
+    ctx.restore();
+    for (const e of this.elements) {
+      if (e.full) continue;
+      if (e.scrollbar) { this.drawScrollbar(e); continue; }
       if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
-      if (e.id.startsWith('map:')) { this.drawMapRow(e); continue; }
-      if (e.id.startsWith('row:')) { this.drawMineRow(e); continue; }
       this.drawButton(e, { disabled: e.disabled });
     }
-    // page counter
-    if (!this.confirm) this.text(`${this.page + 1} / ${this.pages}`, W - pad - 60, H - pad - 10, { size: 4.4, align: 'right', color: LIGHT, weight: 500 });
+    // how many
+    if (!this.confirm && this.list.length) this.text(`${this.list.length} ${this.list.length === 1 ? 'map' : 'maps'}`, W - pad, H - pad - 10, { size: 4.4, align: 'right', color: LIGHT, weight: 500 });
 
     // empty / loading / error
     if (!this.confirm && !this.list.length) {
-      const cy = 44 + (H - 44 - 40) / 2;
+      const cy = (this.listTop + this.listBottom) / 2;
       let head, body;
       if (this.loading) { head = 'Loading maps…'; body = ''; }
       else if (this.status) { head = 'Something went wrong'; body = this.status; }
@@ -626,22 +708,74 @@ export class MapBrowser extends TouchPanel {
     if (this.confirm) this.drawConfirm(ctx, W, H);
   }
 
-  drawMapRow(e) {
+  // A map as a square tile: a coloured top with its best time and players now, then its name
+  // (shrunk and wrapped onto two lines to fit) and who made it.
+  drawMapTile(e) {
     const [x, y, w, h] = e.rect, m = e.map, { ctx } = this;
     const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
-    this.box(x, y, w, h, { fill: flash ? tone(PALETTE.slate, 0.14) : hot ? tone(PALETTE.slate, 0.07) : PALETTE.slate, edge: hot ? PALETTE.white : PALETTE.ink, radius: 7 });
-    this.text(m.title || 'Untitled', x + 10, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 140 });
-    ctx.beginPath(); ctx.arc(x + 12, y + 22.5, 2, 0, Math.PI * 2); ctx.fillStyle = m.author_color || LIGHT; ctx.fill();
-    this.text(m.author || 'someone', x + 17, y + 22.5, { size: 4.3, weight: 500, color: LIGHT, maxWidth: w - 150 });
-    // players in this map now
-    const n = this.counts?.[m.id] || 0, px = x + w - 128, py = y + 9, pw = 34, ph = 14;
-    ctx.fillStyle = n ? 'rgba(47,184,115,0.18)' : 'rgba(255,255,255,0.05)';
-    roundRect(ctx, px, py, pw, ph, ph / 2); ctx.fill();
-    drawIcon(ctx, 'person', px + 10, py + ph / 2, 7, n ? '#5fe0a0' : LIGHT);
-    this.text(String(n), px + 22, py + ph / 2, { size: 4.6, weight: 700, color: n ? '#5fe0a0' : LIGHT });
-    // best time and runners
-    this.text(m.best_ms ? formatTime(m.best_ms) : '—', x + w - 10, y + 11.5, { size: 5, weight: 700, align: 'right' });
-    this.text(`${m.runners || 0} ${Number(m.runners) === 1 ? 'runner' : 'runners'}`, x + w - 10, y + 22.5, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
+    this.box(x, y, w, h, { fill: flash ? tone(PALETTE.slate, 0.16) : hot ? tone(PALETTE.slate, 0.08) : PALETTE.slate, edge: hot ? PALETTE.white : PALETTE.ink, radius: 8 });
+    // the top: a colour of its own (from its id)
+    let hash = 0; for (const ch of String(m.id)) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
+    const hue = Math.round(Math.abs(hash) * 137.508) % 360, bh = Math.round(h * 0.34);
+    ctx.fillStyle = `hsl(${hue}, 48%, ${hot ? 46 : 40}%)`;
+    roundRect(ctx, x + 3, y + 3, w - 6, bh, 6); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.14)'; roundRect(ctx, x + 3, y + 3, w - 6, bh * 0.4, 6, 0); ctx.fill();
+    // best time (top left) and players in it now (top right)
+    const ty = y + 3 + bh / 2;
+    drawIcon(ctx, 'clock', x + 9.5, ty, 6);
+    this.text(m.best_ms ? formatTime(m.best_ms) : '—', x + 14.5, ty, { size: 3.3, weight: 700, maxWidth: w - 36 });
+    const n = this.counts?.[m.id] || 0;
+    if (n) {
+      const pw = 17, px = x + w - 5 - pw;
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, px, ty - 5, pw, 10, 5, 0); ctx.fill();
+      drawIcon(ctx, 'person', px + 5.5, ty, 5.5);
+      this.text(String(n), px + 10, ty, { size: 3.3, weight: 700, color: '#7dffb8' });
+    }
+    // the name, as big as fits on two lines
+    const area = { w: w - 8, top: y + bh + 5, bottom: y + h - 11 };
+    const fit = this.fitLines(m.title || 'Untitled', area.w, 4.6, 2.8, 2, area.bottom - area.top);
+    const lh = fit.size * 1.5, cy = (area.top + area.bottom) / 2 - (fit.lines.length - 1) * lh / 2;
+    fit.lines.forEach((t, i) => this.text(t, x + w / 2, cy + i * lh, { size: fit.size, weight: 700, align: 'center' }));
+    // who made it
+    const by = y + h - 7;
+    const aw = PixelFont.measure(m.author || 'someone', 3 / PixelFont.CAP, 500);
+    const bw = Math.min(aw, w - 16);
+    ctx.beginPath(); ctx.arc(x + w / 2 - bw / 2 - 3, by, 1.5, 0, Math.PI * 2); ctx.fillStyle = m.author_color || LIGHT; ctx.fill();
+    this.text(m.author || 'someone', x + w / 2 + 1.5, by, { size: 3, weight: 500, align: 'center', color: LIGHT, maxWidth: w - 14 });
+  }
+
+  // Wrap text into at most maxLines lines of width maxW, as big as fits (between max and min size).
+  fitLines(str, maxW, max, min, maxLines, maxH) {
+    const words = String(str).trim().split(/\s+/);
+    const width = (t, size) => PixelFont.measure(t, size / PixelFont.CAP, 700);
+    const wrap = (size) => {
+      const lines = [];
+      for (const w of words) {
+        const last = lines[lines.length - 1];
+        if (last !== undefined && width(last + ' ' + w, size) <= maxW) lines[lines.length - 1] = last + ' ' + w;
+        else lines.push(w);
+      }
+      return lines;
+    };
+    for (let size = max; size >= min; size -= 0.2) {
+      const lines = wrap(size);
+      const tall = lines.length * size * 1.5;
+      if (lines.length <= maxLines && tall <= maxH + size * 0.5 && lines.every((l) => width(l, size) <= maxW)) return { size, lines };
+    }
+    // still too long: the smallest size, the rest cut with '…'
+    const lines = wrap(min);
+    const out = lines.slice(0, maxLines);
+    if (lines.length > maxLines) out[maxLines - 1] = out[maxLines - 1] + ' ' + lines.slice(maxLines).join(' ');
+    return { size: min, lines: out.map((l) => PixelFont.clip(l, maxW, min / PixelFont.CAP, 700)) };
+  }
+
+  drawScrollbar(e) {
+    const [x, y, w, h] = e.rect, { ctx } = this, view = this.listBottom - this.listTop, total = this.contentHeight;
+    const thumb = Math.max(14, h * view / Math.max(view, total));
+    const ty = y + (h - thumb) * (this.maxScroll ? this.scroll / this.maxScroll : 0);
+    const hot = this.hover === e.id;
+    ctx.fillStyle = 'rgba(0,0,0,0.3)'; roundRect(ctx, x, y, w, h, w / 2, 0); ctx.fill();
+    ctx.fillStyle = hot ? PALETTE.white : 'rgba(255,255,255,0.5)'; roundRect(ctx, x + 1, ty + 1, w - 2, thumb - 2, (w - 2) / 2, 0); ctx.fill();
   }
 
   // published: a filled blue circle with a check. Only on this device: an empty ring.
@@ -698,11 +832,9 @@ export class MapBrowser extends TouchPanel {
 
   onPress(e) {
     const id = e.id;
-    if (id.startsWith('tab:')) { this.sort = id.slice(4); this.page = 0; this.fetch(); return; }
+    if (id.startsWith('tab:')) { this.sort = id.slice(4); this.scroll = this.scrollTarget = 0; this.fetch(); return; }
     if (id === 'refresh') { this.fetch(); return; }
-    if (id === 'prev') this.page = Math.max(0, this.page - 1);
-    else if (id === 'next') this.page = Math.min(this.pages - 1, this.page + 1);
-    else if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
+    if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
     else if (id === 'newmap') this.openMaker({ mode: 'new' });
     else if (id.startsWith('edit:')) this.openMaker({ mode: 'edit', id: e.map.id, title: e.map.title });
     else if (id.startsWith('open:')) this.openMaker(e.local.remote ? { mode: 'edit', id: e.local.publishedId, title: e.local.title } : { mode: 'local', localId: e.local.id });
@@ -731,7 +863,7 @@ export class MapBrowser extends TouchPanel {
       }
       this.saved = LocalMaps.all();
       this.confirm = null;
-      this.page = Math.min(this.page, this.pages - 1);
+      this.scrollTo(this.scrollTarget, true);
     } catch (err) {
       c.error = `Couldn't delete: ${err.message}`;
     }
