@@ -103,6 +103,19 @@ const MATERIALS = {
   respawn: { label: 'Respawn', icon: 'skull', tint: '#ff6b6b' },
 };
 
+// Orbs: a run only counts (time saved, test passed) if you touch every one of them. They show only
+// while your clock runs, vanish once touched, and show through walls as a dither pattern.
+const ORB_R = 0.3, ORB_COLOR = '#c7a6ff';
+// drawn only where something is in front of it, every other pixel: a see-through dither
+function ditherMaterial(color) {
+  const m = new THREE.MeshBasicMaterial({ color, toneMapped: false, depthWrite: false, depthFunc: THREE.GreaterDepth });
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('void main() {', 'void main() {\n  if (mod(floor(gl_FragCoord.x) + floor(gl_FragCoord.y), 2.0) < 1.0) discard;');
+  };
+  m.customProgramCacheKey = () => 'canopy-dither';
+  return m;
+}
+
 function emptyMap() {
   return {
     v: 1,
@@ -203,6 +216,7 @@ class MapWorld {
     this.clear();
     for (const s of data?.shapes || []) this.addShape(s);
     for (const k of ['spawn', 'start', 'end', 'board']) if (data?.[k]) this.setMarker(k, data[k]);
+    for (const o of Array.isArray(data?.orbs) ? data.orbs : []) this.addOrb(o);
   }
 
   addShape(d) {
@@ -218,6 +232,23 @@ class MapWorld {
     const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh] };
     this.items.push(it);
     this.setMaterial(it, d.m);
+    return it;
+  }
+
+  get orbs() { return this.items.filter((i) => i.kind === 'orb'); }
+
+  addOrb(d) {
+    const e = this.scene.createEntity('Orb', this.root);
+    const vis = new THREE.Group();
+    const core = new THREE.Mesh(new THREE.SphereGeometry(ORB_R * 0.55, 24, 12), new THREE.MeshBasicMaterial({ color: ORB_COLOR, toneMapped: false }));
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(ORB_R, 24, 12), new THREE.MeshBasicMaterial({ color: ORB_COLOR, transparent: true, opacity: 0.3, depthWrite: false, toneMapped: false }));
+    const ghost = new THREE.Mesh(new THREE.SphereGeometry(ORB_R * 0.8, 20, 10), ditherMaterial(ORB_COLOR));
+    ghost.renderOrder = 60;   // after the things that hide it, so it knows they're in front
+    vis.add(core, halo, ghost);
+    e.object.add(vis);
+    e.object.position.fromArray(d?.p || [0, 0, 0]);
+    const it = { kind: 'orb', entity: e, vis, pick: [halo], phase: Math.random() * 6.28 };
+    this.items.push(it);
     return it;
   }
 
@@ -290,7 +321,7 @@ class MapWorld {
 
   remove(it) {
     this.items = this.items.filter((x) => x !== it);
-    if (it.kind !== 'shape') this.markers[it.kind] = null;
+    if (it.kind in this.markers) this.markers[it.kind] = null;
     this.scene.destroy(it.entity);
   }
 
@@ -301,6 +332,7 @@ class MapWorld {
       const o = it.entity.object;
       if (it.kind === 'shape') out.shapes.push({ t: it.t, p: o.position.toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}) });
       else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
+      else if (it.kind === 'orb') (out.orbs ||= []).push({ p: o.position.toArray().map(r3) });
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
     }
     return out;
@@ -310,11 +342,12 @@ class MapWorld {
   get bottom() {
     let y = Infinity;
     const box = new THREE.Box3();
-    for (const it of this.items) { if (it.kind === 'board') continue; box.setFromObject(it.entity.object); if (box.min.y < y) y = box.min.y; }
+    for (const it of this.items) { if (it.kind === 'board' || it.kind === 'orb') continue; box.setFromObject(it.entity.object); if (box.min.y < y) y = box.min.y; }
     return Number.isFinite(y) ? y : 0;
   }
 
   animate(t) {
+    for (const it of this.items) if (it.kind === 'orb') { it.vis.position.y = Math.sin(t * 2 + it.phase) * 0.06; it.vis.rotation.y = t; }
     for (const k of ['start', 'end']) {
       const it = this.markers[k];
       if (!it) continue;
@@ -334,15 +367,23 @@ class RunClock {
     this.message = null;      // { text, color, until }
     this.inStart = false;
     this.bottom = world.bottom;
+    this.claimed = new Set();   // orbs touched this run
+    this.showOrbs();
+  }
+
+  // orbs show only during a run, and not once you've touched them
+  showOrbs() { for (const o of this.world.orbs) o.entity.object.visible = this.running && !this.claimed.has(o); }
+
+  near(c, r) {
+    const p = this.player;
+    const pts = [[p.headPosition(), p.headRadius || 0.2], [p.lastHand[0], p.minimumRaycastDistance || 0.05], [p.lastHand[1], p.minimumRaycastDistance || 0.05]];
+    return pts.some(([pt, rad]) => pt && pt.distanceTo(c) < r + rad);
   }
 
   touching(kind) {
     const it = this.world.markers[kind];
     if (!it) return false;
-    const c = it.entity.object.position, r = it.entity.object.scale.x;
-    const p = this.player;
-    const pts = [[p.headPosition(), p.headRadius || 0.2], [p.lastHand[0], p.minimumRaycastDistance || 0.05], [p.lastHand[1], p.minimumRaycastDistance || 0.05]];
-    return pts.some(([pt, rad]) => pt && pt.distanceTo(c) < r + rad);
+    return this.near(it.entity.object.position, it.entity.object.scale.x);
   }
 
   get elapsed() { return this.running ? performance.now() - this.t0 : null; }
@@ -356,13 +397,30 @@ class RunClock {
       this.running = true;
       this.t0 = performance.now();
       this.message = null;
+      this.claimed.clear();
+      this.showOrbs();
     } else if (this.inStart && this.running) {
       beep(880, 0.15);
     }
     this.inStart = inStart;
+    if (this.running) {
+      for (const o of this.world.orbs) {
+        if (this.claimed.has(o) || !this.near(o.entity.object.position, ORB_R)) continue;
+        this.claimed.add(o);
+        o.entity.object.visible = false;
+        beep(1175, 0.07, 0.1, 'sine');
+      }
+    }
     if (this.running && !inStart && this.touching('end')) {
       const ms = Math.round(performance.now() - this.t0);
+      const missed = this.world.orbs.length - this.claimed.size;
       this.running = false;
+      this.showOrbs();
+      if (missed > 0) {   // didn't get every orb: the run doesn't count
+        beep(220, 0.2, 0.12, 'triangle');
+        this.message = { text: `Missed ${missed} ${missed === 1 ? 'orb' : 'orbs'}  ·  time not saved`, color: ORANGE, until: performance.now() + 5000 };
+        return;
+      }
       this.last = ms;
       const pb = this.best === null || ms < this.best;
       if (pb) this.best = ms;
@@ -382,13 +440,16 @@ class RunClock {
     this.player.teleport(sp.position.clone(), new THREE.Euler().setFromQuaternion(sp.quaternion, 'YXZ').y);
     this.running = false;
     this.inStart = false;
+    this.claimed.clear();
+    this.showOrbs();
     if (why) this.message = { text: why, color: RED, until: performance.now() + 2000 };
   }
 
   // text for the timer display
   hudText() {
     if (this.message && this.message.until > performance.now()) return this.message;
-    if (this.running) return { text: formatTime(this.elapsed), color: '#ffffff' };
+    const n = this.world.orbs.length;
+    if (this.running) return { text: formatTime(this.elapsed) + (n ? `  ·  ${this.claimed.size}/${n} orbs` : ''), color: '#ffffff' };
     return null;
   }
 }
@@ -1361,8 +1422,11 @@ class MakerMenu extends TouchPanel {
       // markers: tap to place one in front of you (or move it there)
       const cw = (iw - 12) / 3;
       ['spawn', 'start', 'end'].forEach((k, i) => els.push({ id: 'mark:' + k, marker: k, rect: [x0 + i * (cw + 6), 47, cw, 44] }));
-      els.push({ id: 'mark:board', marker: 'board', rect: [x0, 115, iw - 70, 44] });
-      els.push({ id: 'unboard', label: 'Remove', icon: 'trash', color: GREY, disabled: !m.world.markers.board, rect: [x1 - 64, 115, 64, 44] });
+      els.push({ id: 'mark:board', marker: 'board', rect: [x0, 110, iw - 70, 40] });
+      els.push({ id: 'unboard', label: 'Remove', icon: 'trash', color: GREY, disabled: !m.world.markers.board, rect: [x1 - 64, 110, 64, 40] });
+      const orbs = m.world.orbs.length;
+      els.push({ id: 'mark:orb', marker: 'orb', rect: [x0, 169, iw - 70, 40] });
+      els.push({ id: 'clearorbs', label: 'Clear', icon: 'trash', color: GREY, disabled: !orbs, rect: [x1 - 64, 169, 64, 40] });
     } else if (this.page === 'test') {
       row(112, 26, [{ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY }, { id: 'stoptest', label: 'Back to editing', icon: 'back', color: GREY }]);
       els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
@@ -1422,12 +1486,14 @@ class MakerMenu extends TouchPanel {
       this.caption('Map file', x0, SHEET.y + SHEET.h - 41);
     } else if (this.page === 'special') {
       this.caption('Run markers', x0, 40);
-      this.caption('Extras', x0, 108);
-      this.text(m.world.markers.board ? 'Players see the top 50 times on it' : "Not placed: it goes next to the spawn", (x0 + x1) / 2, 176, { size: 4.2, weight: 500, align: 'center', color: LIGHT, maxWidth: x1 - x0 });
-      hint('Each one appears in front of you. Tap again to move it there.');
+      this.caption('Leaderboard', x0, 103);
+      this.caption('Orbs', x0, 162);
+      const orbs = m.world.orbs.length;
+      this.text(orbs ? 'A run only counts if every orb is touched' : 'Optional: runs must touch every orb you add', (x0 + x1) / 2, 222, { size: 4, weight: 500, align: 'center', color: orbs ? ORB_COLOR : LIGHT, maxWidth: x1 - x0 });
+      hint('They appear in front of you. Orbs: one more each tap.');
     } else if (this.page === 'test') {
       this.text('Test run', W / 2, 74, { size: 8, weight: 700, align: 'center' });
-      this.text(m.tested ? `Beaten in ${formatTime(m.draft.testMs)}. You can publish it.` : 'Touch the green orb, then reach the finish.', W / 2, 90, { size: 4.6, weight: 500, align: 'center', color: m.tested ? '#5fe0a0' : LIGHT, maxWidth: W - 30 });
+      this.text(m.tested ? `Beaten in ${formatTime(m.draft.testMs)}. You can publish it.` : m.world.orbs.length ? 'Touch the green orb, every purple orb, then the finish.' : 'Touch the green orb, then reach the finish.', W / 2, 90, { size: 4.6, weight: 500, align: 'center', color: m.tested ? '#5fe0a0' : LIGHT, maxWidth: W - 30 });
     } else if (this.page === 'publish') {
       this.text(m.editId ? 'Republish map' : 'Name your map', pad + 30, 19, { size: 6, weight: 700 });
       const can = m.canPublish();
@@ -1585,17 +1651,21 @@ class MakerMenu extends TouchPanel {
 
   drawMarker(e, m) {
     const [x, y, w, h] = e.rect, { ctx } = this, k = e.marker;
-    const placed = !!m.world.markers[k];
+    const orbs = k === 'orb' ? m.world.orbs.length : 0;
+    const placed = k === 'orb' ? orbs > 0 : !!m.world.markers[k];
     const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
-    const tint = { spawn: PALETTE.sky, start: '#5fe0a0', end: PALETTE.yellow, board: '#c7a6ff' }[k];
+    const tint = { spawn: PALETTE.sky, start: '#5fe0a0', end: PALETTE.yellow, board: '#c7a6ff', orb: ORB_COLOR }[k];
     if (placed) this.box(x, y, w, h, { fill: flash ? tone(GREY, 0.2) : hot ? tone(GREY, 0.1) : GREY, radius: 8, edge: hot ? PALETTE.white : PALETTE.ink });
     else {   // not there yet: an open outline
       ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = hot ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1;
       roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 8); ctx.stroke(); ctx.restore();
     }
-    drawIcon(ctx, { spawn: 'pin', start: 'flag', end: 'finish', board: 'trophy' }[k], x + 14, y + 15, 11, placed ? tint : LIGHT, placed ? 1 : 0.45);
-    this.text({ spawn: 'Spawn', start: 'Start', end: 'Finish', board: 'Leaderboard' }[k], x + 25, y + 15, { size: 5.2, weight: 700, color: placed ? PALETTE.white : LIGHT, maxWidth: w - 29 });
-    this.text(placed ? 'Move here' : 'Place here', x + 10, y + 31, { size: 4, weight: 500, color: placed ? LIGHT : tint });
+    const top = Math.min(15, h * 0.36), sub = h - Math.min(11, h * 0.27);
+    drawIcon(ctx, { spawn: 'pin', start: 'flag', end: 'finish', board: 'trophy', orb: 'orb' }[k], x + 14, y + top, 11, placed ? tint : LIGHT, placed ? 1 : 0.45);
+    const name = k === 'orb' ? (orbs ? `${orbs} ${orbs === 1 ? 'orb' : 'orbs'}` : 'Orbs') : { spawn: 'Spawn', start: 'Start', end: 'Finish', board: 'Leaderboard' }[k];
+    this.text(name, x + 25, y + top, { size: 5.2, weight: 700, color: placed ? PALETTE.white : LIGHT, maxWidth: w - 29 });
+    const action = k === 'orb' ? 'Add one here' : placed ? 'Move here' : 'Place here';
+    this.text(action, x + 10, y + sub, { size: 4, weight: 500, color: placed && k !== 'orb' ? LIGHT : tint });
   }
 
   onPress(e) {
@@ -1988,6 +2058,7 @@ export class MapMaker extends Component {
     else if (id === 'undo') this.undo();
     else if (id === 'redo') this.redo();
     else if (id.startsWith('mat:')) this.setMaterial(id.slice(4));
+    else if (id === 'clearorbs') this.clearOrbs();
     else if (id === 'unboard') { const b = this.world.markers.board; if (b) { if (this.selected === b) this.select(null); this.pushUndo(); this.world.remove(b); this.saveDraft(); this.info('Leaderboard removed', LIGHT); } }
     else if (id === 'copy') this.duplicate();
     else if (id === 'delete') this.deleteSelected();
@@ -2041,6 +2112,7 @@ export class MapMaker extends Component {
   }
 
   placeMarker(kind) {
+    if (kind === 'orb') { this.placeOrb(); return; }
     this.pushUndo();
     const pos = this.spawnSpot(kind === 'spawn' ? 1.2 : kind === 'board' ? 2.2 : 1.6);
     const old = this.world.markers[kind];
@@ -2049,6 +2121,24 @@ export class MapMaker extends Component {
     this.select(it);
     this.saveDraft();
     this.info({ spawn: 'SPAWN POINT PLACED', start: 'START ORB PLACED', end: 'FINISH ORB PLACED', board: 'LEADERBOARD PLACED' }[kind], '#a7f070');
+  }
+
+  placeOrb() {
+    this.pushUndo();
+    const it = this.world.addOrb({ p: this.spawnSpot(1.4).toArray() });
+    this.select(it);
+    this.saveDraft();
+    this.info(`ORB PLACED (${this.world.orbs.length})`, ORB_COLOR);
+  }
+
+  clearOrbs() {
+    const orbs = this.world.orbs;
+    if (!orbs.length) return;
+    this.pushUndo();
+    if (orbs.includes(this.selected)) this.select(null);
+    for (const o of orbs) this.world.remove(o);
+    this.saveDraft();
+    this.info('Orbs cleared  ·  undo brings them back', LIGHT);
   }
 
   // the selected block's material (pressing the one it has turns it back to normal)
@@ -2215,7 +2305,7 @@ export class MapMaker extends Component {
       this.gizmoPicks.push(pick);
       this.handleMeshes.push(handle);
     };
-    const tool = it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
+    const tool = it.kind === 'orb' ? 'move' : it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
     this.gizmoTool = tool;
     if (tool === 'move') {
       AXES.forEach((a, k) => {
@@ -2403,6 +2493,7 @@ export class MapMaker extends Component {
     if (!keepMenu) this.closeMenu();
     this.mode = 'edit';
     this.clock = null;
+    for (const o of this.world.orbs) o.entity.object.visible = true;
     this.world.markers.spawn.entity.active = true;
     this.grid.visible = true;
     p.flyMode = true;

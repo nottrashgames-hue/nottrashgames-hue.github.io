@@ -26,6 +26,7 @@ import { assetUrl } from '/gorilla/engine/Assets.js';
 // Ice: how much a hand still holds along it. SLIP_GRIP moves the body (per frame), ICE_PUSH changes its
 // speed: speed drifts toward how your hands move over the ice (skating), and you glide a long way.
 const SLIP_GRIP = 0.05, ICE_PUSH = 0.014;
+const BOUNCY_JUMP = 3;   // jumps pushed off a bouncy surface are this many times faster
 const UP = new THREE.Vector3(0, 1, 0);
 const DOWN = new THREE.Vector3(0, -1, 0);
 const D2R = Math.PI / 180;
@@ -535,7 +536,8 @@ export default class GorillaPlayer extends Component {
   // ---- simple rigidbody for the head + body spheres (gravity, sliding, ground friction)
   // Special surfaces (an entity's .surface, set by the map maker):
   //   slippery: hands slide on it (a little grip, so you can skate), the body keeps its speed;
-  //   bouncy:   touching it throws you off it, harder the harder you hit it;
+  //   bouncy:   hands hold on as usual, but a jump pushed off it is BOUNCY_JUMP times faster
+  //             (the body landing on it bounces off);
   //   respawn:  touching it is reported in touchedSurfaces (the game sends you back to the start).
   // touchedSurfaces holds what the hands, head and body touched this frame.
   surfaceOf(hit) { return hit?.entity?.surface || null; }
@@ -610,7 +612,8 @@ export default class GorillaPlayer extends Component {
     const ghost = [0, 1].map((i) => (this.uiGhostT[i] = this.uiReach?.[i] ? 0.4 : Math.max(0, this.uiGhostT[i] - dt)) > 0);
     this.rescueHands(ghost);
 
-    const grip = [false, false];   // a hand holding on to an ordinary surface (that's what throws you)
+    const grip = [false, false];   // a hand holding on to a surface (that's what throws you)
+    const springy = [false, false];   // ... and that surface is bouncy
     this._bounced = false;
     this.touchedSurfaces ||= new Set();
     for (let i = 0; i < 2; i++) {
@@ -623,11 +626,7 @@ export default class GorillaPlayer extends Component {
         if (surface) this.touchedSurfaces.add(surface);
         if (this.wasTouching[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
         else firstIteration[i].copy(final).sub(current);
-        if (surface === 'bouncy' && n) {
-          // no grip: only pushed out of it, and thrown off
-          firstIteration[i].copy(n).multiplyScalar(Math.max(0, firstIteration[i].dot(n)));
-          this.bounce(i, n, Math.max(0, -travel.dot(n) / dt, -this.velocity.dot(n)));
-        } else if (surface === 'slippery' && n) {
+        if (surface === 'slippery' && n) {
           // a little grip along the surface (skating), the rest slides
           const along = firstIteration[i].dot(n);
           const tangent = firstIteration[i].clone().addScaledVector(n, -along);
@@ -639,6 +638,7 @@ export default class GorillaPlayer extends Component {
         } else {
           this.velocity.set(0, 0, 0);
           grip[i] = true;
+          if (surface === 'bouncy') springy[i] = true;
         }
         colliding[i] = true;
       }
@@ -673,7 +673,8 @@ export default class GorillaPlayer extends Component {
         this.lastHand[i].copy(final); colliding[i] = true;
         const surface = this.surfaceOf(this._castHit);
         if (surface) this.touchedSurfaces.add(surface);
-        if (!surface || surface === 'respawn') grip[i] = true;
+        if (surface !== 'slippery') grip[i] = true;
+        if (surface === 'bouncy') springy[i] = true;
       }
       else this.lastHand[i].copy(current);
     }
@@ -690,6 +691,15 @@ export default class GorillaPlayer extends Component {
         else this.velocity.copy(avg).multiplyScalar(this.jumpMultiplier);
       }
     }
+    // Letting go of something bouncy: the throw is BOUNCY_JUMP times faster. (Done on release, so the
+    // push itself feels like any surface and the jump is exactly that many times your normal one.)
+    const gripping = grip[0] || grip[1];
+    if (!gripping && this._springy && this.velocity.lengthSq() > 0) {
+      this.velocity.multiplyScalar(BOUNCY_JUMP);
+      const cap = this.maxJumpSpeed * BOUNCY_JUMP;
+      if (this.velocity.length() > cap) this.velocity.setLength(cap);
+    }
+    this._springy = gripping && (springy[0] || springy[1]);
 
     // Unstick a hand that got left far behind (unless something is between it and the head).
     for (let i = 0; i < 2; i++) {
