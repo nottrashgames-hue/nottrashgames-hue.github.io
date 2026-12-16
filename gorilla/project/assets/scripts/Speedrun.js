@@ -116,6 +116,68 @@ function ditherMaterial(color) {
   return m;
 }
 
+// ---------------------------------------------------------------- marker looks
+const START_COLOR = '#3ddc84', FINISH_COLOR = '#ffc83d';
+const SPAWN_ARM_DROP = -1.15;   // radians the spawn preview's arms are lowered from the model's T-pose
+// A see-through bubble: clear in the middle and bright at the rim, so it reads as a ball from any side.
+function bubbleMaterial(color, strength = 1) {
+  return new THREE.ShaderMaterial({
+    uniforms: { color: { value: new THREE.Color(color) }, strength: { value: strength } },
+    vertexShader: 'varying vec3 vN; varying vec3 vV;\n' +
+      'void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
+    fragmentShader: 'uniform vec3 color; uniform float strength; varying vec3 vN; varying vec3 vV;\n' +
+      'void main() { float rim = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 2.4);\n' +
+      '  gl_FragColor = vec4(mix(color, vec3(1.0), rim * 0.5), (0.12 + rim * 0.88) * strength);\n' +
+      '  #include <colorspace_fragment>\n}',
+    transparent: true, depthWrite: false,
+  });
+}
+// a soft round glow behind a marker
+let glowTex = null;
+function glowSprite(color, size, opacity = 0.55) {
+  if (!glowTex) {
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+    r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(0.3, 'rgba(255,255,255,0.45)'); r.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = r; g.fillRect(0, 0, 128, 128);
+    glowTex = new THREE.CanvasTexture(c); glowTex.colorSpace = THREE.SRGBColorSpace;
+  }
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color, opacity, transparent: true, depthWrite: false, toneMapped: false }));
+  sp.scale.setScalar(size);
+  return sp;
+}
+// a chunky 3D icon (play arrow or star) that spins inside a marker
+function iconMesh(kind, color) {
+  const sh = new THREE.Shape();
+  if (kind === 'play') { sh.moveTo(-0.3, -0.38); sh.lineTo(0.4, 0); sh.lineTo(-0.3, 0.38); sh.closePath(); }
+  else for (let i = 0; i < 10; i++) {
+    const a = Math.PI / 2 + i * Math.PI / 5, r = i % 2 ? 0.2 : 0.46;
+    if (i) sh.lineTo(Math.cos(a) * r, Math.sin(a) * r); else sh.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  const geo = new THREE.ExtrudeGeometry(sh, { depth: 0.12, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.05, bevelSegments: 3 });
+  geo.center();
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.35, roughness: 0.35 }));
+  // turned to face whoever is looking (each eye in VR), with a little wobble, so it never shows edge-on
+  const at = new THREE.Vector3(), eye = new THREE.Vector3();
+  m.userData.wobble = 0;
+  m.onBeforeRender = (r, sc, cam) => {
+    m.parent.getWorldPosition(at); eye.setFromMatrixPosition(cam.matrixWorld);
+    m.rotation.y = Math.atan2(eye.x - at.x, eye.z - at.z) + m.userData.wobble;
+    m.updateMatrixWorld();
+    m.modelViewMatrix.multiplyMatrices(cam.matrixWorldInverse, m.matrixWorld);
+    m.normalMatrix.getNormalMatrix(m.modelViewMatrix);
+  };
+  return m;
+}
+// a black and white checkered band around the finish
+function checkerBand() {
+  const cols = 40, c = document.createElement('canvas'); c.width = cols * 8; c.height = 16;
+  const g = c.getContext('2d');
+  for (let x = 0; x < cols; x++) for (let y = 0; y < 2; y++) { g.fillStyle = (x + y) % 2 ? '#15171c' : '#ffffff'; g.fillRect(x * 8, y * 8, 8, 8); }
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.magFilter = THREE.NearestFilter; tex.anisotropy = 4;
+  return new THREE.Mesh(new THREE.CylinderGeometry(1.02, 1.02, 0.3, 80, 1, true), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, toneMapped: false }));
+}
+
 function emptyMap() {
   return {
     v: 1,
@@ -124,22 +186,6 @@ function emptyMap() {
     start: null,
     end: null,
   };
-}
-
-// A floating label (a dark pill with a coloured dot) that always faces you.
-function makeLabel(text, color = '#ffffff', height = 0.22) {
-  const scale = 6.5, h = 104, pad = 30, dot = 11;
-  const tw = PixelFont.measure(text, scale, 700);
-  const w = Math.ceil(pad + dot * 2 + 16 + tw + pad);
-  const c = document.createElement('canvas'); c.width = w; c.height = h;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = 'rgba(12,14,18,0.78)'; roundRect(ctx, 0, 0, w, h, h / 2); ctx.fill();
-  ctx.beginPath(); ctx.arc(pad + dot, h / 2, dot, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
-  PixelFont.draw(ctx, text, pad + dot * 2 + 16, h / 2, { scale, color: '#eef0f3', weight: 700 });
-  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, toneMapped: false, transparent: true, depthWrite: false }));
-  s.scale.set(height * w / h, height, 1);
-  return s;
 }
 
 // ---------------------------------------------------------------- maps saved on this device
@@ -240,14 +286,16 @@ class MapWorld {
   addOrb(d) {
     const e = this.scene.createEntity('Orb', this.root);
     const vis = new THREE.Group();
-    const core = new THREE.Mesh(new THREE.SphereGeometry(ORB_R * 0.55, 24, 12), new THREE.MeshBasicMaterial({ color: ORB_COLOR, toneMapped: false }));
-    const halo = new THREE.Mesh(new THREE.SphereGeometry(ORB_R, 24, 12), new THREE.MeshBasicMaterial({ color: ORB_COLOR, transparent: true, opacity: 0.3, depthWrite: false, toneMapped: false }));
-    const ghost = new THREE.Mesh(new THREE.SphereGeometry(ORB_R * 0.8, 20, 10), ditherMaterial(ORB_COLOR));
+    const gemGeo = new THREE.OctahedronGeometry(ORB_R * 0.5, 0).scale(1, 1.4, 1);
+    const gem = new THREE.Mesh(gemGeo, new THREE.MeshStandardMaterial({ color: ORB_COLOR, emissive: ORB_COLOR, emissiveIntensity: 0.4, roughness: 0.2, flatShading: true }));
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(ORB_R, 32, 16), bubbleMaterial(ORB_COLOR, 0.7));
+    const glow = glowSprite(ORB_COLOR, ORB_R * 2.4, 0.4);
+    const ghost = new THREE.Mesh(gemGeo, ditherMaterial(ORB_COLOR));
     ghost.renderOrder = 60;   // after the things that hide it, so it knows they're in front
-    vis.add(core, halo, ghost);
+    vis.add(glow, gem, halo, ghost);
     e.object.add(vis);
     e.object.position.fromArray(d?.p || [0, 0, 0]);
-    const it = { kind: 'orb', entity: e, vis, pick: [halo], phase: Math.random() * 6.28 };
+    const it = { kind: 'orb', entity: e, vis, gem, ghost, pick: [halo], phase: Math.random() * 6.28 };
     this.items.push(it);
     return it;
   }
@@ -284,20 +332,19 @@ class MapWorld {
         pad.position.y = 0.03;
         const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.4, 4).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
         arrow.position.set(0, 0.12, -0.3);
-        const label = makeLabel('Spawn', '#5aa9ff', 0.18); label.position.y = 0.6;
-        e.object.add(pad, arrow, label);
+        e.object.add(pad, arrow);
         it.pick = [pad, arrow];
-        it.visuals = [pad, arrow, label];
+        it.visuals = [pad, arrow];
+        if (this.editing) this.addSpawnGhost(it);
       } else {
-        const color = kind === 'start' ? 0x38b764 : 0xffcd75;
-        const orb = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.38, depthWrite: false, toneMapped: false }));
-        const core = new THREE.Mesh(new THREE.SphereGeometry(0.35, 16, 8), new THREE.MeshBasicMaterial({ color, toneMapped: false }));
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(1.02, 0.025, 6, 48), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
-        ring.rotation.x = Math.PI / 2;
-        const label = makeLabel(kind === 'start' ? 'Start' : 'Finish', kind === 'start' ? '#5fe0a0' : '#f0c04a', 0.3);
-        e.object.add(orb, core, ring);
-        e.object.add(label);
-        it.orb = orb; it.core = core; it.ring = ring; it.label = label;
+        const color = kind === 'start' ? START_COLOR : FINISH_COLOR;
+        const orb = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), bubbleMaterial(color));
+        const glow = glowSprite(color, 3.2, 0.45);
+        const icon = iconMesh(kind === 'start' ? 'play' : 'star', kind === 'start' ? '#ffffff' : FINISH_COLOR);
+        icon.scale.setScalar(1.05);
+        e.object.add(glow, icon, orb);
+        if (kind === 'end') { it.band = checkerBand(); e.object.add(it.band); }
+        it.orb = orb; it.icon = icon; it.glow = glow;
         it.pick = [orb];
       }
       this.markers[kind] = it;
@@ -312,11 +359,42 @@ class MapWorld {
   }
 
   // keep an orb's label the same size above it whatever the orb's size
-  layoutLabel(it) {
-    if (!it.label || it.kind === 'spawn' || it.kind === 'board') return;
-    const r = it.entity.object.scale.x;
-    it.label.position.set(0, 1 + 0.35 / r, 0);
-    it.label.scale.set(it.label.material.map.image.width / it.label.material.map.image.height * 0.3 / r, 0.3 / r, 1);
+  layoutLabel() {}
+
+  // A see-through copy of the player's model standing on the spawn, so you can judge the map's size
+  // while you build. It's the size your own avatar is right now (desktop or VR).
+  addSpawnGhost(it) {
+    const av = findComp(this.scene, 'GorillaAvatar');
+    const model = av?.model?.model || 'assets/models/Cool Dude - finished.glb';
+    const e = this.scene.createEntity('Spawn Preview', it.entity);
+    const mr = e.addComponent('ModelRenderer', { model, castShadow: false });
+    e.object.rotation.y = Math.PI;   // the model faces +Z, the spawn faces -Z
+    it.ghost = e; it.ghostAvatar = av;
+    mr.ready.then(() => {
+      const pick = [];
+      mr.root?.traverse((o) => {
+        if (!o.isMesh) return;
+        const tint = (m) => {
+          const c = m.clone(); c.transparent = true; c.opacity = 0.5; c.depthWrite = true;
+          if (c.color) c.color.lerp(new THREE.Color('#cfe8ff'), 0.5);
+          if (c.emissive) { c.emissive.set('#5aa9ff'); c.emissiveIntensity = 0.35; }
+          return c;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(tint) : tint(o.material);
+        o.castShadow = false; o.renderOrder = 5;
+        pick.push(o);
+      });
+      it.pick = [...it.pick, ...pick];
+      // arms relaxed down by its sides instead of the model's T-pose
+      for (const [name, side] of [[av?.leftUpperArm || 'UpperArm.L', 1], [av?.rightUpperArm || 'UpperArm.R', -1]]) {
+        const b = mr.findNode(name);
+        if (b) b.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), side * SPAWN_ARM_DROP));
+      }
+      // stand it on its lowest point (the model's origin isn't at its feet)
+      e.object.scale.setScalar(1); e.object.position.set(0, 0, 0); e.object.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(mr.root);
+      it.ghostFloor = box.isEmpty() ? 0 : box.min.y - it.entity.object.getWorldPosition(new THREE.Vector3()).y;
+    });
   }
 
   remove(it) {
@@ -347,13 +425,23 @@ class MapWorld {
   }
 
   animate(t) {
-    for (const it of this.items) if (it.kind === 'orb') { it.vis.position.y = Math.sin(t * 2 + it.phase) * 0.06; it.vis.rotation.y = t; }
+    for (const it of this.items) if (it.kind === 'orb') {
+      it.vis.position.y = Math.sin(t * 2 + it.phase) * 0.06;
+      it.gem.rotation.y = it.ghost.rotation.y = t * 1.6 + it.phase;
+    }
     for (const k of ['start', 'end']) {
       const it = this.markers[k];
       if (!it) continue;
-      it.core.scale.setScalar(1 + Math.sin(t * 3 + (k === 'end' ? 1.5 : 0)) * 0.15);
-      it.ring.rotation.z = t * 0.8;
-      it.ring.rotation.x = Math.PI / 2 + Math.sin(t * 0.7) * 0.4;
+      it.icon.userData.wobble = Math.sin(t * 1.6 + (k === 'end' ? 1.5 : 0)) * 0.45;
+      it.icon.position.y = Math.sin(t * 2 + (k === 'end' ? 1.5 : 0)) * 0.06;
+      it.glow.material.opacity = 0.4 + Math.sin(t * 3) * 0.08;
+      if (it.band) { it.band.rotation.y = -t * 0.35; it.band.rotation.z = Math.sin(t * 0.8) * 0.12; }
+    }
+    const sp = this.markers.spawn;
+    if (sp?.ghost && sp.ghostFloor != null) {
+      const k = sp.ghostAvatar?.currentScale || sp.ghostAvatar?.modelScale || 0.5;
+      sp.ghost.object.scale.setScalar(k);
+      sp.ghost.object.position.y = -sp.ghostFloor * k;
     }
   }
 }
