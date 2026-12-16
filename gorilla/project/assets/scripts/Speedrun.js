@@ -476,6 +476,18 @@ class RunClock {
 
   get elapsed() { return this.running ? performance.now() - this.t0 : null; }
 
+  // the run's trace: [ms since the start, x, y, z] of your head ~10 times a second, plus each orb touch
+  sample(t) { const h = this.player.headPosition(), r = (v) => Math.round(v * 100) / 100; return [Math.round(t), r(h.x), r(h.y), r(h.z)]; }
+  record(t) {
+    if (t < this.nextSample) return;
+    this.trace.push(this.sample(t));
+    this.nextSample = t + this.every;
+    if (this.trace.length > 5000) {   // a very long run: keep every other sample from here on
+      this.trace = this.trace.filter((_, i, a) => i % 2 === 0 || i === a.length - 1);
+      this.every *= 2;
+    }
+  }
+
   update() {
     const p = this.player;
     if (!p?.lastHand) return;
@@ -484,6 +496,7 @@ class RunClock {
       if (!this.inStart) { beep(520, 0.1); buzz(p, 0.4, 40); }
       this.running = true;
       this.t0 = performance.now();
+      this.trace = [this.sample(0)]; this.hits = []; this.every = 100; this.nextSample = 100;
       this.message = null;
       this.claimed.clear();
       this.showOrbs();
@@ -492,9 +505,12 @@ class RunClock {
     }
     this.inStart = inStart;
     if (this.running) {
+      const t = performance.now() - this.t0;
+      if (!inStart) this.record(t);
       for (const o of this.world.orbs) {
         if (this.claimed.has(o) || !this.near(o.entity.object.position, ORB_R)) continue;
         this.claimed.add(o);
+        if (this.hits.length < 500) this.hits.push(this.sample(t));
         o.entity.object.visible = false;
         beep(1175, 0.07, 0.1, 'sine');
       }
@@ -515,7 +531,9 @@ class RunClock {
       beep(660, 0.12); setTimeout(() => beep(990, 0.25), 120);
       buzz(p, 1, 150);
       this.message = { text: `Finished in ${formatTime(ms)}${pb ? '  ·  new best' : ''}`, color: YELLOW, until: performance.now() + 5000 };
-      this.onFinish?.(ms, pb);
+      const end = this.sample(ms), tr = this.trace;
+      if (tr.length && tr[tr.length - 1][0] >= ms) tr[tr.length - 1] = end; else tr.push(end);
+      this.onFinish?.(ms, pb, { p: tr, o: this.hits });
     }
     // fell off the map, or touched a respawn block: back to the spawn
     if (p.headPosition().y < this.bottom - 25) this.respawn('Fell off');
@@ -1184,6 +1202,9 @@ class Moderation {
     this.version = 0;                // goes up whenever something shown in the menus changes
     try { this.localMuted = new Set(JSON.parse(localStorage.getItem(MUTED_KEY)) || []); } catch { this.localMuted = new Set(); }
     this.mutedPeers = new Set();     // muted before we knew who they are
+    this.firstSeen = new Map();      // peer -> when we first saw them on the server
+    this.peerInfoOk = false;         // the last look-up worked (so a missing player really didn't check in)
+    this.watched = new Map();        // peer -> recent positions, for the speed check
     this._t = 0; this._ping = 0;
     const net = engine.network;
     // a server mute wins over the mic button; when it ends you get back your own choice
@@ -1192,7 +1213,7 @@ class Moderation {
     net.setMuted = (m) => { this._selfMuted = !!m; setMuted(!!m || !!this.mute); };
     net.on('lobby', () => this.soon(400));
     net.on('peer-join', () => { setTimeout(() => this.refreshPeers(), 2500); setTimeout(() => this.refreshPeers(), 9000); this.changed(); });
-    net.on('peer-leave', (id) => { this.peers.delete(String(id)); this.changed(); });
+    net.on('peer-leave', (id) => { id = String(id); this.peers.delete(id); this.firstSeen.delete(id); this.watched.delete(id); this.changed(); });
   }
 
   changed() { this.version++; }
@@ -1249,12 +1270,14 @@ class Moderation {
 
   async refreshPeers() {
     const ids = this.engine.network.readyPeers.map((p) => String(p.id));
+    for (const id of ids) if (!this.firstSeen.has(id)) this.firstSeen.set(id, performance.now());
     if (!ids.length) { if (this.peers.size) { this.peers.clear(); this.changed(); } return; }
     try {
       const list = (await this.engine.cloud.rpc('peer_info', { p_peers: ids })) || [];
+      this.peerInfoOk = true;
       const next = new Map(list.map((x) => [String(x.peer), x]));
       if (JSON.stringify([...next]) !== JSON.stringify([...this.peers])) { this.peers = next; this.changed(); }
-    } catch { /* try again next time */ }
+    } catch { this.peerInfoOk = false; /* try again next time */ }
   }
 
   // your own mute list (players you don't want to hear), kept on this device
@@ -1267,8 +1290,39 @@ class Moderation {
     this.changed();
     return on;
   }
-  silenced(peer) { const i = this.peers.get(peer); return !!(i?.muted || i?.banned) || this.isMuted(peer); }
-  hidden(peer) { return !!this.peers.get(peer)?.banned; }
+  silenced(peer) { const i = this.peers.get(peer); return !!(i?.muted || i?.banned) || this.isMuted(peer) || this.unverified(peer); }
+  hidden(peer) { return !!this.peers.get(peer)?.banned || this.unverified(peer); }
+  // on the server for a while but never checked in with the game's database (a modified or very old
+  // copy of the game, e.g. dodging a ban): hidden and silent
+  unverified(peer) {
+    if (this.peers.has(peer) || !this.peerInfoOk) return false;
+    const t = this.firstSeen.get(peer);
+    return t !== undefined && performance.now() - t > 25000;
+  }
+
+  // other players' movement (from their position updates): faster than the game allows (a launch off
+  // something bouncy at the biggest player size, plus what falling can add), again and again = report it
+  watch(peer, x, y, z) {
+    const now = performance.now();
+    let w = this.watched.get(peer);
+    if (!w) this.watched.set(peer, (w = { pts: [], hmax: y, strikes: [], reported: false }));
+    const last = w.pts[w.pts.length - 1];
+    if (last && now - last.t < 400 && Math.hypot(x - last.x, y - last.y, z - last.z) > 15) { w.pts = []; w.hmax = y; }   // a teleport (respawn, admin): start over
+    w.pts.push({ t: now, x, y, z });
+    w.hmax = Math.max(w.hmax, y);
+    while (w.pts.length > 2 && now - w.pts[1].t >= 1000) w.pts.shift();
+    const a = w.pts[0], dt = (now - a.t) / 1000;
+    if (dt < 1 || dt > 3) { if (dt > 3) w.pts = [w.pts[w.pts.length - 1]]; return; }
+    const d = Math.hypot(x - a.x, y - a.y, z - a.z), launch = 6.5 * 3 * 1.5, g = 9.8 * 1.5;
+    const lim = 1.3 * Math.sqrt(launch * launch + 2 * g * Math.max(0, w.hmax - Math.min(a.y, y))) * dt + 2;
+    if (d > lim) { w.strikes.push(now); w.pts = [w.pts[w.pts.length - 1]]; w.speed = Math.round(d / dt); }
+    w.strikes = w.strikes.filter((t) => now - t < 20000);
+    const info = this.peers.get(peer);
+    if (w.strikes.length >= 3 && !w.reported && info && !info.admin) {
+      w.reported = true;
+      this.rpc('report_player', { p_peer: peer, p_reason: 'Cheating', p_detail: `Seen moving ${w.speed} m/s (auto)` }).catch(() => { w.reported = false; });
+    }
+  }
 
   async loadOverview() {
     if (!this.admin || this._loading) return;
@@ -1403,7 +1457,7 @@ class MapMenu extends TouchPanel {
     const list = [{ self: true, name: prof.name, color: prof.color, info: { id: prof.id, admin: this.mod?.admin } }];
     for (const p of this.net.readyPeers) {
       const peer = String(p.id), info = this.mod?.peers.get(peer) || null, prof2 = netComp?.profiles.get(p.id) || netComp?.profiles.get(peer);
-      list.push({ peer, info, name: prof2?.name || info?.name || p.name || 'Player', color: prof2?.color || info?.color || '#ffffff' });
+      list.push({ peer, info, name: info?.name || prof2?.name || p.name || 'Player', color: info?.color || prof2?.color || '#ffffff', unverified: !!this.mod?.unverified(peer) });
     }
     return list;
   }
@@ -1624,7 +1678,8 @@ class MapMenu extends TouchPanel {
       if (p.info?.admin) tag('ADMIN', YELLOW);
       if (p.info?.muted) tag('MUTED', ORANGE);
       if (p.info?.banned) tag('BANNED', BAN_RED);
-      if (!p.self && !p.info && this.mod) tag('…', LIGHT);
+      if (p.unverified) tag('UNVERIFIED', BAN_RED);
+      else if (!p.self && !p.info && this.mod) tag('…', LIGHT);
     });
   }
 
@@ -1720,8 +1775,9 @@ class MapMenu extends TouchPanel {
     list.slice((this.vpage || 0) * per, (this.vpage || 0) * per + per).forEach((r, i) => {
       const y = 66 + i * 17, cy = y + 8;
       this.rowBg(ctx, W, pad, y, 15.5, i, 'rgba(255,255,255,0.035)');
-      const w = this.text(r.name, pad + 2, cy, { size: 4.6, weight: 700, maxWidth: 90 });
-      this.text(r.reason, pad + 8 + w, cy, { size: 4.4, weight: 600, color: ORANGE });
+      const w = this.text(r.name, pad + 2, cy, { size: 4.6, weight: 700, maxWidth: 90, color: r.reporter === null && people ? BAN_RED : PALETTE.white });
+      const w2 = this.text(r.reason, pad + 8 + w, cy, { size: 4.4, weight: 600, color: ORANGE });
+      if (r.detail) this.text(r.detail, pad + 13 + w + w2, cy, { size: 3.7, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - (people ? 96 : 40) - w - w2 });
       this.text(ago(r.at), W - pad - (people ? 46 : 0), cy, { size: 3.9, weight: 500, align: 'right', color: LIGHT });
     });
   }
@@ -1874,7 +1930,7 @@ export class SpeedrunMap extends Component {
       this.world.load(m.scene);
       if (this.world.markers.spawn) this.world.markers.spawn.entity.active = false;
       this.ready = true;
-      this.clock = new RunClock(this.world, this.player, (ms, pb) => this.finished(ms, pb));
+      this.clock = new RunClock(this.world, this.player, (ms, pb, trace) => this.finished(ms, pb, trace));
       if (this.player) { this.player.flyMode = false; this.clock.respawn(); }
       const at = this.joinAt?.pos;
       if (this.player && Array.isArray(at) && at.length === 3 && at.every(Number.isFinite)) this.player.teleport(new THREE.Vector3(...at));
@@ -1989,10 +2045,14 @@ export class SpeedrunMap extends Component {
     o.scale.setScalar(s);
   }
 
-  async finished(ms) {
+  async finished(ms, pb, trace) {
     try {
       const p = await ensureProfileOnline(this.engine);
-      await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: this.mapId, p_time_ms: ms });
+      const id = await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: this.mapId, p_time_ms: ms, p_trace: trace || null });
+      if (Number(id) === -1) {
+        if (this.clock) this.clock.message = { text: 'Run not saved: the anticheat refused it', color: RED, until: performance.now() + 5000 };
+        return;
+      }
       await this.refreshBoard();
       const mine = this.board?.rows.find((r) => r.player_id === p.id);
       if (mine && this.clock.message) this.clock.message = { ...this.clock.message, text: `${this.clock.message.text} #${mine.rank}` };
@@ -2644,7 +2704,7 @@ export class MapMaker extends Component {
       this.world.load(map);
       this.title = m.title || open.title || '';
       this.draft.map = this.world.serialize(); this.draft.title = this.title;
-      this.draft.testMs = null; this.draft.testedSig = null;
+      this.draft.testMs = null; this.draft.testedSig = null; this.draft.testTrace = null;
       this.saveNow();
       const sp = this.world.markers.spawn?.entity.object.position;
       if (sp) this.player.teleport(sp.clone().add(new THREE.Vector3(0, 0.6, 3)), 0);
@@ -3346,9 +3406,9 @@ export class MapMaker extends Component {
     p.playerScale = this.normalScale;
     p.flyMode = false;
     p.applyRigScale();
-    this.clock = new RunClock(this.world, p, (ms) => {
+    this.clock = new RunClock(this.world, p, (ms, pb, trace) => {
       if (this.signature !== this.testSig) return;
-      if (!this.draft.testMs || this.draft.testedSig !== this.testSig || ms < this.draft.testMs) this.draft.testMs = ms;
+      if (!this.draft.testMs || this.draft.testedSig !== this.testSig || ms < this.draft.testMs) { this.draft.testMs = ms; this.draft.testTrace = trace; }
       this.draft.testedSig = this.testSig;
       this.saveDraft();
       this.clock.message = { text: `Beaten in ${formatTime(ms)}  ·  Y to publish`, color: '#5fe0a0', until: performance.now() + 6000 };
@@ -3391,7 +3451,7 @@ export class MapMaker extends Component {
       this.draft.publishedId = id;                       // from now on this saved map republishes
       this.saveNow();
       // the maker's test run is the first time on the board
-      try { await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: id, p_time_ms: Math.round(this.draft.testMs) }); } catch (err) { console.warn(err.message); }
+      try { await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: id, p_time_ms: Math.round(this.draft.testMs), p_trace: this.draft.testTrace || null }); } catch (err) { console.warn(err.message); }
       if (this.menu) this.menu.page = 'published';
       this.info(this.wasUpdate ? 'Republished' : 'Published', '#5fe0a0', 3000);
     } catch (err) {

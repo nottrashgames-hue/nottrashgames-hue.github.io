@@ -134,10 +134,14 @@ export default class GorillaNetwork extends Component {
     if (r) this.applyProfile(r, prof);
   }
 
+  // the name and colour the game's database knows for them win over what their game says
   applyProfile(r, prof) {
-    r.avatar.setTint(prof.color);
-    r.entity.name = `${prof.name} (${r.id})`;
-    if (r.tag) this.drawTag(r.tag, prof.name);
+    const v = this.engine.mod?.peers.get(String(r.id));
+    const name = v?.name || prof.name, color = v?.color || prof.color;
+    r.profileKey = name + color;
+    r.avatar.setTint(color);
+    r.entity.name = `${name} (${r.id})`;
+    if (r.tag) this.drawTag(r.tag, name);
   }
 
   makeTag() {
@@ -221,6 +225,7 @@ export default class GorillaNetwork extends Component {
     const r = this.remotes.get(id);
     r.snaps.push({ t: performance.now(), f });
     if (r.snaps.length > 20) r.snaps.shift();
+    this.engine.mod?.watch(String(id), f[0], f[1], f[2]);
   }
 
   // ------------------------------------------------------------------ every frame
@@ -263,6 +268,8 @@ export default class GorillaNetwork extends Component {
       const fit = b.f[12];
       r.src.armFit = fit > 0.2 && fit < 3 ? fit : 0;
       const mod = this.engine.mod, peer = String(r.id);
+      const v = mod?.peers.get(peer);
+      if (v && r.profileKey !== v.name + v.color) this.applyProfile(r, this.profiles.get(r.id) || v);
       const hidden = !!mod?.hidden(peer), quiet = hidden || !!mod?.silenced(peer);
       r.entity.object.visible = !hidden;
       if (r.tag) { r.tag.visible = !hidden; r.tag.position.copy(r.src.head).y += this.nameHeight; }
