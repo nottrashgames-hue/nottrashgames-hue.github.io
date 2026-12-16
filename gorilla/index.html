@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Gorilla Game</title>
+  <title>NubsVR</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon-192.png">
   <meta name="theme-color" content="#121419">
@@ -62,7 +62,7 @@
     engine.scene.startPlay();
     engine.whenLoaded().finally(() => engine.endLoading(firstLoad));
     engine.input.enabled = true;
-    document.title = scenePath.split('/').pop().replace('.scene.json', '') + ' - Canopy Player';
+    document.title = "NubsVR";
 
     if (navigator.xr) {
       const vrb = document.body.appendChild(VRButton.createButton(engine.renderer));
