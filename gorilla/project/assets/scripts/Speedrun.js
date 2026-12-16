@@ -1145,17 +1145,209 @@ class BoardPreview extends Leaderboard {
   update() {}
 }
 
-// ================================================================= the in-map menu (menu button)
-// A small leaderboard with Respawn and Leave, opened in front of you.
-class MapMenu extends TouchPanel {
+// ================================================================= moderation (engine.mod)
+// Bans, mutes, reports and admin commands. The database decides everything: an admin is a player
+// listed in the admins table (checked with their secret), so a name alone gives no powers.
+// Every few seconds the game tells the database where you are (mod_poll) and gets back your
+// ban/mute and any admin commands for you. Players in your lobby are looked up (peer_info) to
+// know who they really are, and whether they are muted or banned (their voice and body are then
+// cut on your side too). After an admin command the admin's game pings the lobby so everyone
+// checks at once instead of waiting for the next poll.
+const REPORT_REASONS = ['Bullying', 'Toxicity', 'Inappropriate behavior', 'Racism'];
+const MAP_REASONS = ['Inappropriate', 'Offensive', 'Broken', 'Spam'];
+const LENGTHS = [['10 min', 10], ['1 hour', 60], ['1 day', 1440], ['1 week', 10080], ['30 days', 43200], ['Forever', null]];
+const MUTED_KEY = 'canopy.mutedPlayers';
+const BAN_RED = '#ff5d66';
+function fmtLeft(s) {
+  if (s === null || s === undefined) return 'Permanent';
+  s = Math.max(0, Math.round(s));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${h}h left` : h ? `${h}h ${m}m left` : m ? `${m}m ${s % 60}s left` : `${s}s left`;
+}
+function ago(iso) {
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  return !(s >= 60) ? 'just now' : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
+}
+const where = (o) => (o ? `${o.title || 'a map'}  ·  server ${o.lobby || '?'}` : 'Offline');
+
+export function getMod(engine) { return (engine.mod ||= new Moderation(engine)); }
+
+class Moderation {
+  constructor(engine) {
+    this.engine = engine;
+    this.admin = false; this.ban = null; this.mute = null; this.statusAt = 0;
+    this.last = null; this.seen = new Set();
+    this.peers = new Map();          // peer id -> { id, name, color, admin, muted, banned }
+    this.mapId = null;
+    this.onAction = null;            // the map handles commands (kick, summon, close, map removed)
+    this.overview = null; this.overviewAt = 0;
+    this.version = 0;                // goes up whenever something shown in the menus changes
+    try { this.localMuted = new Set(JSON.parse(localStorage.getItem(MUTED_KEY)) || []); } catch { this.localMuted = new Set(); }
+    this.mutedPeers = new Set();     // muted before we knew who they are
+    this._t = 0; this._ping = 0;
+    const net = engine.network;
+    // a server mute wins over the mic button; when it ends you get back your own choice
+    const setMuted = net.setMuted.bind(net);
+    this._setMuted = setMuted; this._selfMuted = !!net._muted;
+    net.setMuted = (m) => { this._selfMuted = !!m; setMuted(!!m || !!this.mute); };
+    net.on('lobby', () => this.soon(400));
+    net.on('peer-join', () => { setTimeout(() => this.refreshPeers(), 2500); setTimeout(() => this.refreshPeers(), 9000); this.changed(); });
+    net.on('peer-leave', (id) => { this.peers.delete(String(id)); this.changed(); });
+  }
+
+  changed() { this.version++; }
+  left(s) { return s?.left === null || s?.left === undefined ? null : Math.max(0, s.left - (performance.now() - this.statusAt) / 1000); }
+  soon(ms = 0) { clearTimeout(this._soon); this._soon = setTimeout(() => this.poll(), ms); }
+  // someone in the lobby says an admin did something: check now (at most once a second)
+  ping() { const now = performance.now(); if (now - this._ping < 1000) return; this._ping = now; this.soon(150); }
+  pingAll() { try { this.engine.network.sendMessage({ t: 'mod-ping' }); } catch { /* not in a lobby */ } }
+  tick(dt) {
+    this._t += dt;
+    if (this._t > (this.admin ? 6 : 8)) { this._t = 0; this.poll(); }
+    // a timed ban/mute ran out: check (the database has the last word)
+    for (const s of [this.ban, this.mute]) if (s && this.left(s) === 0 && performance.now() - this.statusAt > 1500) { this.soon(0); break; }
+  }
+
+  async rpc(name, args = {}) {
+    await this.engine.cloud.ready;
+    if (!this.engine.cloud.enabled) throw new Error('Offline');
+    const p = await ensureProfileOnline(this.engine);
+    return this.engine.cloud.rpc(name, { p_id: p.id, p_secret: p.secret, ...args });
+  }
+
+  async poll() {
+    if (this.busy) { this.again = true; return; }
+    this.busy = true;
+    try {
+      const net = this.engine.network, L = net.lobby;
+      const r = await this.rpc('mod_poll', { p_peer: net.connected && net.id ? String(net.id) : null, p_lobby: L?.code || null, p_map: this.mapId || null, p_after: this.last });
+      const was = JSON.stringify([this.admin, this.ban, this.mute]);
+      this.admin = !!r.admin; this.ban = r.ban || null; this.mute = r.mute || null; this.statusAt = performance.now();
+      this.last = Math.max(this.last ?? 0, Number(r.last) || 0);
+      if (JSON.stringify([this.admin, this.ban, this.mute]) !== was) this.changed();
+      this.applyMute();
+      for (const a of r.actions || []) {
+        if (this.seen.has(a.id)) continue;
+        this.seen.add(a.id);
+        try { this.onAction?.(a); } catch (err) { console.error(err); }
+      }
+      await this.refreshPeers();
+    } catch (err) {
+      console.warn('Moderation:', err.message);
+    } finally {
+      this.busy = false;
+      if (this.again) { this.again = false; this.soon(300); }
+    }
+  }
+
+  // a server mute: your microphone stays off until it ends
+  applyMute() {
+    const net = this.engine.network, want = !!this.mute || this._selfMuted;
+    if (!!net._muted === want) return;
+    if (net._mic) this._setMuted(want); else net._muted = want;   // voice not started yet: it starts muted
+  }
+
+  async refreshPeers() {
+    const ids = this.engine.network.readyPeers.map((p) => String(p.id));
+    if (!ids.length) { if (this.peers.size) { this.peers.clear(); this.changed(); } return; }
+    try {
+      const list = (await this.engine.cloud.rpc('peer_info', { p_peers: ids })) || [];
+      const next = new Map(list.map((x) => [String(x.peer), x]));
+      if (JSON.stringify([...next]) !== JSON.stringify([...this.peers])) { this.peers = next; this.changed(); }
+    } catch { /* try again next time */ }
+  }
+
+  // your own mute list (players you don't want to hear), kept on this device
+  isMuted(peer) { const i = this.peers.get(peer); return this.mutedPeers.has(peer) || (!!i && this.localMuted.has(i.id)); }
+  toggleMute(peer) {
+    const i = this.peers.get(peer), on = !this.isMuted(peer);
+    if (on) this.mutedPeers.add(peer); else this.mutedPeers.delete(peer);
+    if (i) { if (on) this.localMuted.add(i.id); else this.localMuted.delete(i.id); }
+    try { localStorage.setItem(MUTED_KEY, JSON.stringify([...this.localMuted].slice(-500))); } catch { /* full */ }
+    this.changed();
+    return on;
+  }
+  silenced(peer) { const i = this.peers.get(peer); return !!(i?.muted || i?.banned) || this.isMuted(peer); }
+  hidden(peer) { return !!this.peers.get(peer)?.banned; }
+
+  async loadOverview() {
+    if (!this.admin || this._loading) return;
+    this._loading = true;
+    try { this.overview = await this.rpc('admin_overview'); this.overviewAt = performance.now(); this.overviewError = ''; }
+    catch (err) { this.overviewError = err.message; this.overviewAt = performance.now(); }
+    finally { this._loading = false; this.changed(); }
+  }
+
+  // an admin command, then tell the lobby to check right away
+  async adminCall(name, args) {
+    const r = await this.rpc(name, args);
+    this.pingAll();
+    this.loadOverview();
+    setTimeout(() => this.refreshPeers(), 1200);
+    return r;
+  }
+}
+
+// ================================================================= the ban screen
+// Shown instead of the game while you're banned: why, and how long is left.
+class BanPanel extends TouchPanel {
   static props = {
-    width: { type: 'number', default: 0.46 },
-    height: { type: 'number', default: 0.34 },
+    width: { type: 'number', default: 0.5 },
+    height: { type: 'number', default: 0.3 },
     ...TouchPanel.panelProps,
   };
 
   onAttach() {
     this.owner = null;
+    super.onAttach();
+    const m = this.material;
+    m.transparent = false; m.alphaTest = 0.5; m.depthTest = true; m.depthFunc = THREE.AlwaysDepth; m.depthWrite = true;
+    this.mesh.renderOrder = 900; this.reticle.renderOrder = 901;
+  }
+
+  layout() {
+    const W = this.canvas.width, H = this.canvas.height;
+    this.elements = [{ id: 'home', label: 'Back to spaceship', icon: 'house', color: GREY, rect: [W / 2 - 75, H - 12 - 24, 150, 24] }];
+  }
+
+  update(dt) {
+    super.update(dt);
+    const s = Math.floor(performance.now() / 1000);
+    if (s !== this._s) { this._s = s; this.draw(); }
+  }
+
+  drawFrame(ctx, W, H) {
+    ctx.fillStyle = '#3b0f14'; roundRect(ctx, 2.5, 2.5, W - 5, H - 5, 12, 2.2); ctx.fill();
+    ctx.strokeStyle = BAN_RED; ctx.lineWidth = 2.4; roundRect(ctx, 3.5, 3.5, W - 7, H - 7, 11, 2.2); ctx.stroke();
+  }
+
+  drawContent(ctx, W) {
+    const mod = this.owner?.mod, b = mod?.ban;
+    this.text('YOU ARE BANNED', W / 2, 30, { size: 12, weight: 700, align: 'center', color: BAN_RED });
+    this.text(b?.reason ? `Reason: ${b.reason}` : 'No reason was given', W / 2, 54, { size: 5.2, weight: 600, align: 'center', maxWidth: W - 30 });
+    const left = mod ? mod.left(b) : null;
+    this.text(left === null ? 'Permanent ban' : fmtLeft(left), W / 2, 78, { size: 9, weight: 700, align: 'center', color: '#ffd3d6' });
+    this.text("You can't play online until it ends.", W / 2, 99, { size: 4.4, weight: 500, align: 'center', color: '#e7a3a8' });
+    for (const e of this.elements) this.drawButton(e);
+  }
+
+  onPress(e) { if (e.id === 'home') this.owner?.leave(); }
+}
+
+// ================================================================= the in-map menu (menu button)
+// Tabs along the top: Map (top 5, Respawn, Leave, Report map), Players (everyone on this server:
+// mute them for yourself, report them) and, for admins, Admin (reports, map reports, bans,
+// leaderboard times, tools).
+class MapMenu extends TouchPanel {
+  static props = {
+    width: { type: 'number', default: 0.52 },
+    height: { type: 'number', default: 0.385 },
+    ...TouchPanel.panelProps,
+  };
+
+  onAttach() {
+    this.owner = null;
+    this.tab = 'map'; this.sub = 'reports'; this.view = null; this.page = 0; this.toast = null; this.shift = true;
     super.onAttach();
     // drawn over the world; your hands still show in front of it
     const m = this.material;
@@ -1163,57 +1355,474 @@ class MapMenu extends TouchPanel {
     m.depthTest = true; m.depthFunc = THREE.AlwaysDepth; m.depthWrite = true;
     this.mesh.renderOrder = 900;
     this.reticle.renderOrder = 901;
+    // desktop: type a ban reason on the keyboard too
+    this._onKey = (e) => {
+      if (this.view?.type !== 'sanction') return;
+      if (e.key === 'Backspace') this.view.reason = this.view.reason.slice(0, -1);
+      else if (e.key.length === 1 && this.view.reason.length < 120) this.view.reason += e.key;
+      else return;
+      e.preventDefault(); this.layout(); this.draw();
+    };
+    window.addEventListener('keydown', this._onKey);
+  }
+
+  onDetach() { window.removeEventListener('keydown', this._onKey); super.onDetach(); }
+
+  get mod() { return this.owner?.mod || null; }
+  get net() { return this.engine.network; }
+  get typing() { return this.view?.type === 'sanction'; }
+  say(text, color = GREEN) { this.toast = { text, color, until: performance.now() + 2800 }; this.layout(); this.draw(); }
+  go(view) { this.view = view; this.vpage = 0; this.layout(); this.draw(); }
+  setTab(t) {
+    this.tab = t; this.view = null; this.page = 0;
+    if (t === 'admin') this.mod?.loadOverview();
+    if (t === 'players') this.mod?.refreshPeers();
+    this.layout(); this.draw();
+  }
+  async run(fn, done) {
+    if (this.busy) return;
+    this.busy = true; this.layout(); this.draw();
+    try { const r = await fn(); if (done) this.say(typeof done === 'function' ? done(r) : done); }
+    catch (err) { this.say(err.message.slice(0, 60), RED); }
+    finally { this.busy = false; this.layout(); this.draw(); }
   }
 
   update(dt) {
     super.update(dt);
-    const sec = Math.floor((this.owner?.clock?.elapsed || 0) / 100);   // tenths of a second
-    if (this.owner?.clock?.running && sec !== this._sec) { this._sec = sec; this.draw(); }
+    const o = this.owner, now = performance.now();
+    let key = `${this.mod?.version}|${this.net.readyPeers.length}|${this.toast && this.toast.until > now}`;
+    if (this.tab === 'map' && o?.clock?.running) key += '|' + Math.floor(o.clock.elapsed / 100);
+    if (this.tab === 'admin' || this.view?.type === 'player') key += '|' + Math.floor(now / 1000);
+    if (key !== this._key) { this._key = key; this.layout(); this.draw(); }
+    if (this.tab === 'admin' && now - (this.mod?.overviewAt || 0) > 10000) this.mod?.loadOverview();
   }
 
+  // ------------------------------------------------------------------ who's here
+  players() {
+    const netComp = this.owner?.netComp, prof = this.engine.profile;
+    const list = [{ self: true, name: prof.name, color: prof.color, info: { id: prof.id, admin: this.mod?.admin } }];
+    for (const p of this.net.readyPeers) {
+      const peer = String(p.id), info = this.mod?.peers.get(peer) || null, prof2 = netComp?.profiles.get(p.id) || netComp?.profiles.get(peer);
+      list.push({ peer, info, name: prof2?.name || info?.name || p.name || 'Player', color: prof2?.color || info?.color || '#ffffff' });
+    }
+    return list;
+  }
+  sanctionOf(playerId, kind) { return this.mod?.overview?.sanctions?.find((s) => s.player_id === playerId && s.kind === kind) || null; }
+
+  // ------------------------------------------------------------------ layout
   layout() {
-    const W = this.canvas.width, H = this.canvas.height, pad = 12, fy = H - pad - 24;
-    this.elements = [
-      { id: 'close', icon: 'close', color: GREY, rect: [W - pad - 22, 10, 22, 20] },
-      { id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, fy, (W - pad * 2 - 8) / 2, 24] },
-      { id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + (W - pad * 2 - 8) / 2 + 8, fy, (W - pad * 2 - 8) / 2, 24] },
-    ];
+    const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
+    const tabs = [['map', 'Map', 'map'], ['players', `Players ${this.net.readyPeers.length + 1}`, 'person']];
+    if (this.mod?.admin) tabs.push(['admin', 'Admin', 'gear']);
+    tabs.forEach(([id, label, icon], i) => els.push({ id: 'tab:' + id, label, icon, color: GREY, selected: this.tab === id, rect: [pad + i * 79, 9, 74, 18] }));
+    els.push({ id: 'close', icon: 'close', color: GREY, rect: [W - pad - 22, 9, 22, 18] });
+    if (this.view) this.layoutView(els, W, H, pad);
+    else if (this.tab === 'map') this.layoutMap(els, W, H, pad);
+    else if (this.tab === 'players') this.layoutPlayers(els, W, H, pad);
+    else this.layoutAdmin(els, W, H, pad);
+    if (this.busy) for (const e of els) if (!e.id.startsWith('tab:') && e.id !== 'close') e.disabled = true;
+    this.elements = els;
   }
 
+  layoutMap(els, W, H, pad) {
+    const fy = H - pad - 22, half = (W - pad * 2 - 8) / 2;
+    if (this.owner?.mapId) els.push({ id: 'reportmap', label: 'Report map', icon: 'flag', color: GREY, rect: [W - pad - 78, 34, 78, 16] });
+    els.push({ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, fy, half, 22] });
+    els.push({ id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + half + 8, fy, half, 22] });
+  }
+
+  layoutPlayers(els, W, H, pad) {
+    const all = this.players(), per = 7, pages = Math.max(1, Math.ceil(all.length / per));
+    this.page = Math.min(this.page, pages - 1);
+    const admin = !!this.mod?.admin;
+    all.slice(this.page * per, this.page * per + per).forEach((p, i) => {
+      if (p.self) return;
+      const y = 38 + i * 22 + 2;
+      let x = W - pad;
+      if (admin) { x -= 46; els.push({ id: 'padmin:' + p.peer, peer: p.peer, label: 'Admin', icon: 'gear', color: mix(BLUE, PALETTE.slate, 0.3), rect: [x, y, 46, 17] }); x -= 4; }
+      x -= 50; els.push({ id: 'preport:' + p.peer, peer: p.peer, label: 'Report', icon: 'flag', color: GREY, rect: [x, y, 50, 17] }); x -= 4;
+      const muted = this.mod?.isMuted(p.peer);
+      x -= 54; els.push({ id: 'pmute:' + p.peer, peer: p.peer, label: muted ? 'Unmute' : 'Mute', icon: 'mic', color: muted ? mix(RED, PALETTE.slate, 0.3) : GREY, rect: [x, y, 54, 17] });
+    });
+    if (pages > 1) this.pager(els, W, H, pad, pages);
+  }
+
+  pager(els, W, H, pad, pages, y = H - pad - 16) {
+    els.push({ id: 'prev', icon: 'back', color: GREY, rect: [W / 2 - 50, y, 24, 16], disabled: this.page <= 0 });
+    els.push({ id: 'next', icon: 'next', color: GREY, rect: [W / 2 + 26, y, 24, 16], disabled: this.page >= pages - 1 });
+    this._pages = pages;
+  }
+
+  adminLists() {
+    const ov = this.mod?.overview || {};
+    return { reports: ov.players || [], maps: ov.maps || [], bans: [...(ov.sanctions || []).map((s) => ({ s })), ...(ov.banned_maps || []).map((m) => ({ m }))], times: this.owner?.rows || [] };
+  }
+
+  layoutAdmin(els, W, H, pad) {
+    const L = this.adminLists();
+    const subs = [['reports', `Reports ${L.reports.length}`], ['maps', `Maps ${L.maps.length}`], ['bans', `Bans ${L.bans.length}`], ['times', 'Times'], ['tools', 'Tools']];
+    const sw = (W - pad * 2 - 4 * 4) / 5;
+    subs.forEach(([id, label], i) => els.push({ id: 'sub:' + id, label, color: GREY, selected: this.sub === id, rect: [pad + i * (sw + 4), 32, sw, 16] }));
+    const top = 54;
+    if (this.sub === 'tools') {
+      const o = this.owner, half = (W - pad * 2 - 6) / 2;
+      els.push({ id: 'fly', label: 'Fly', icon: 'move', color: GREY, selected: o?.adminFly === 'fly', rect: [pad, top + 4, half, 24] });
+      els.push({ id: 'noclip', label: 'Noclip fly', icon: 'move', color: GREY, selected: o?.adminFly === 'noclip', rect: [pad + half + 6, top + 4, half, 24] });
+      els.push({ id: 'closeserver', label: 'Close this server', icon: 'stop', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 34, half, 24], disabled: !this.net.lobby });
+      els.push({ id: 'refresh', label: 'Refresh', icon: 'refresh', color: GREY, rect: [pad + half + 6, top + 34, half, 24] });
+      if (o?.mapId) {
+        els.push({ id: 'banthismap', label: o.banned ? 'Unban this map' : 'Ban this map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 64, half, 24] });
+        els.push({ id: 'delthismap', label: 'Delete this map', icon: 'trash', color: RED, rect: [pad + half + 6, top + 64, half, 24] });
+      }
+      return;
+    }
+    const list = L[this.sub], per = this.sub === 'times' ? 7 : 6, rh = this.sub === 'times' ? 19 : 22;
+    const pages = Math.max(1, Math.ceil(list.length / per));
+    this.page = Math.min(this.page, pages - 1);
+    list.slice(this.page * per, this.page * per + per).forEach((item, i) => {
+      const n = this.page * per + i, y = top + i * rh;
+      if (this.sub === 'reports') els.push({ id: 'rep:' + n, n, rect: [pad - 4, y, W - pad * 2 + 8, rh - 2], invisible: true });
+      else if (this.sub === 'maps') els.push({ id: 'mapr:' + n, n, rect: [pad - 4, y, W - pad * 2 + 8, rh - 2], invisible: true });
+      else if (this.sub === 'bans') els.push({ id: 'lift:' + n, n, label: item.s ? (item.s.kind === 'ban' ? 'Unban' : 'Unmute') : 'Unban', color: GREY, rect: [W - pad - 50, y + 3, 50, 15] });
+      else if (this.sub === 'times') els.push({ id: 'deltime:' + n, n, label: 'Delete', icon: 'trash', color: mix(RED, PALETTE.slate, 0.3), rect: [W - pad - 52, y + 1.5, 52, 15] });
+    });
+    if (pages > 1) this.pager(els, W, H, pad, pages);
+  }
+
+  layoutView(els, W, H, pad) {
+    const v = this.view, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, by = H - pad - 22;
+    const back = (label = 'Back') => els.push({ id: 'vback', label, icon: 'back', color: GREY, rect: [pad, by, half, 22] });
+    if (v.type === 'report' || v.type === 'mapreport') {
+      (v.type === 'report' ? REPORT_REASONS : MAP_REASONS).forEach((r, i) => {
+        els.push({ id: 'reason:' + i, reason: r, label: r, color: mix(RED, PALETTE.slate, 0.45), rect: [pad + (i % 2) * (half + 8), 70 + Math.floor(i / 2) * 32, half, 26] });
+      });
+      back('Cancel');
+    } else if (v.type === 'player') {
+      const t = v.target, here = !!(t.peer && this.net.peers.get(t.peer)), known = !!t.id;
+      const ban = this.sanctionOf(t.id, 'ban'), mute = this.sanctionOf(t.id, 'mute');
+      const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 24] }));
+      row(70, [
+        { id: 'kick', label: 'Kick', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), disabled: !known },
+        { id: 'tpme', label: 'TP to me', icon: 'pin', color: GREY, disabled: !known || !this.net.lobby },
+        { id: 'tpthem', label: 'TP to them', icon: 'person', color: GREY, disabled: !here && !t.online },
+      ]);
+      row(100, [
+        mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: !known },
+        ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: !known },
+        { id: 'deltimes', label: 'Delete times', icon: 'trash', color: GREY, disabled: !known || !this.owner?.rows?.some((r) => r.player_id === t.id) },
+      ]);
+      back();
+    } else if (v.type === 'sanction') {
+      const lw = (W - pad * 2 - 5 * 4) / 6;
+      LENGTHS.forEach(([label, min], i) => els.push({ id: 'len:' + i, min, label, color: GREY, selected: v.minutes === min && v.picked, rect: [pad + i * (lw + 4), 44, lw, 18] }));
+      const top = 92, kh = 17, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
+      KEYS.forEach((keys, r) => {
+        const off = (10 - keys.length) * (kw + kgap) / 2 - (r === 3 ? (kw + kgap) * 0.75 : 0);
+        [...keys].forEach((ch, c) => {
+          const label = /[A-Z]/.test(ch) && !this.shift ? ch.toLowerCase() : ch;
+          els.push({ id: 'key:' + label, key: label, label, color: GREY, rect: [pad + off + c * (kw + kgap), top + r * (kh + kgap), kw, kh] });
+        });
+        if (r === 3) els.push({ id: 'del', label: '←', color: GREY, rect: [pad + off + keys.length * (kw + kgap), top + r * (kh + kgap), kw * 1.5 + kgap, kh] });
+      });
+      const y = top + 4 * (kh + kgap);
+      els.push({ id: 'shift', label: this.shift ? 'ABC' : 'abc', color: GREY, rect: [pad, y, kw * 2 + kgap, kh] });
+      els.push({ id: 'key: ', key: ' ', label: 'space', color: GREY, rect: [pad + (kw + kgap) * 2, y, kw * 8 + kgap * 7, kh] });
+      back('Cancel');
+      els.push({ id: 'dosanction', label: v.kind === 'ban' ? 'Ban' : 'Mute', icon: v.kind === 'ban' ? 'skull' : 'mic', color: RED, rect: [pad + half + 8, by, half, 22], disabled: !v.picked });
+    } else if (v.type === 'repdetail' || v.type === 'mapdetail') {
+      const g = v.group, list = g.reports || [], per = 5, pages = Math.max(1, Math.ceil(list.length / per));
+      this.vpage = Math.min(this.vpage || 0, pages - 1);
+      if (v.type === 'repdetail') list.slice(this.vpage * per, this.vpage * per + per).forEach((r, i) => {
+        if (r.online) els.push({ id: 'joinrep:' + (this.vpage * per + i), r, label: 'Join', icon: 'person', color: mix(GREEN, PALETTE.slate, 0.3), rect: [W - pad - 40, 66 + i * 17 + 1, 40, 14] });
+      });
+      if (pages > 1) {
+        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 50, 24, 13], disabled: this.vpage <= 0 });
+        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 50, 24, 13], disabled: this.vpage >= pages - 1 });
+      }
+      const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 22] }));
+      if (v.type === 'repdetail') {
+        const ban = this.sanctionOf(g.id, 'ban'), mute = this.sanctionOf(g.id, 'mute');
+        row(H - pad - 22 - 28, [
+          { id: 'jointhem', label: 'Join them', icon: 'person', color: mix(GREEN, PALETTE.slate, 0.3), disabled: !g.online },
+          mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3) },
+          ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED },
+        ]);
+      } else {
+        row(H - pad - 22 - 28, [
+          { id: 'gomap', label: 'Go to map', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.3), disabled: g.id === this.owner?.mapId },
+          { id: g.banned ? 'unbanmap' : 'banmap', label: g.banned ? 'Unban map' : 'Ban map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25) },
+          { id: 'delmap', label: 'Delete map', icon: 'trash', color: RED },
+        ]);
+      }
+      back();
+      els.push({ id: 'dismiss', label: 'Dismiss reports', icon: 'check', color: GREY, rect: [pad + half + 8, by, half, 22] });
+    } else if (v.type === 'confirm') {
+      back('Cancel');
+      els.push({ id: 'yes', label: v.yes || 'Yes', icon: v.icon, color: RED, rect: [pad + half + 8, by, half, 22] });
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
   drawContent(ctx, W, H) {
-    const o = this.owner, pad = 12;
-    this.text(o?.title || 'Map', pad, 20, { size: 7.5, weight: 700, maxWidth: W - 60 });
-    const L = this.engine.network.lobby;
-    this.text(L ? `Server ${L.code}  ·  ${L.count}/${L.max} players` : o?.author ? `by ${o.author}` : '', pad, 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: W - 60 });
-    // the top 5
-    const rows = o?.rows || [], me = this.engine.profile.id, top = 44, rh = 15;
+    const pad = 12;
+    if (this.view) this.drawView(ctx, W, H, pad);
+    else if (this.tab === 'map') this.drawMap(ctx, W, H, pad);
+    else if (this.tab === 'players') this.drawPlayers(ctx, W, H, pad);
+    else this.drawAdmin(ctx, W, H, pad);
+    for (const e of this.elements) if (!e.invisible) this.drawButton(e, { disabled: e.disabled, selected: e.selected });
+    if (this._pages > 1 && this.elements.some((e) => e.id === 'prev')) this.text(`${this.page + 1} / ${this._pages}`, W / 2, H - pad - 8, { size: 4.4, weight: 600, align: 'center', color: LIGHT });
+    const t = this.toast;
+    if (t && t.until > performance.now()) {
+      const w = Math.min(W - 40, PixelFont.measure(t.text, 5 / PixelFont.CAP, 600) + 24), x = (W - w) / 2, y = H / 2 - 12;
+      ctx.fillStyle = 'rgba(7,8,10,0.94)'; roundRect(ctx, x, y, w, 24, 8); ctx.fill();
+      ctx.strokeStyle = t.color; ctx.lineWidth = 1.6; roundRect(ctx, x, y, w, 24, 8); ctx.stroke();
+      this.text(t.text, W / 2, y + 12, { size: 5, weight: 600, align: 'center', maxWidth: w - 16 });
+    }
+  }
+
+  rowBg(ctx, W, pad, y, h, i, fill) {
+    ctx.fillStyle = fill || (i % 2 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0)');
+    roundRect(ctx, pad - 4, y, W - pad * 2 + 8, h, 4); ctx.fill();
+  }
+  dot(ctx, x, y, color, r = 2.4) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = color || '#ffffff'; ctx.fill(); }
+
+  drawMap(ctx, W, H, pad) {
+    const o = this.owner;
+    this.text(o?.title || 'Map', pad, 42, { size: 7.5, weight: 700, maxWidth: W - 110 });
+    const L = this.net.lobby;
+    this.text(L ? `Server ${L.code}  ·  ${L.count}/${L.max} players` : o?.author ? `by ${o.author}` : '', pad, 55, { size: 4.2, weight: 500, color: LIGHT, maxWidth: W - 110 });
+    const rows = o?.rows || [], me = this.engine.profile.id, top = 66, rh = 15;
     this.caption('Top 5', pad, top);
     if (!rows.length) this.text(o?.boardStatus || 'No runs yet. Touch the green orb to start the clock.', W / 2, top + 40, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
     const medal = ['#f0c04a', '#c9d1dc', '#d39062'];
     rows.slice(0, 5).forEach((r, i) => {
       const y = top + 6 + i * rh, cy = y + rh / 2 - 0.5;
-      const mine = r.player_id === me;
-      ctx.fillStyle = mine ? 'rgba(240,192,74,0.13)' : i % 2 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0)';
-      roundRect(ctx, pad - 4, y, W - pad * 2 + 8, rh - 1.5, 4); ctx.fill();
+      this.rowBg(ctx, W, pad, y, rh - 1.5, i, r.player_id === me ? 'rgba(240,192,74,0.13)' : null);
       this.text(String(r.rank), pad + 10, cy, { size: 5, weight: 700, align: 'right', color: medal[r.rank - 1] || LIGHT });
-      ctx.beginPath(); ctx.arc(pad + 19, cy, 2.4, 0, Math.PI * 2); ctx.fillStyle = r.color || '#ffffff'; ctx.fill();
+      this.dot(ctx, pad + 19, cy, r.color);
       this.text(r.name || 'Player', pad + 26, cy, { size: 5, weight: 600, maxWidth: W - 110 });
       this.text(formatTime(r.time_ms), W - pad, cy, { size: 5, weight: 600, align: 'right' });
     });
-    // you
-    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - 12 - 24 - 13;
-    const left = c?.running ? `This run  ${formatTime(c.elapsed)}` : 'Not running';
+    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - 12 - 22 - 12;
+    const left = o?.adminFly ? 'Flying (runs are off)' : c?.running ? `This run  ${formatTime(c.elapsed)}` : 'Not running';
     this.text(left, pad, y, { size: 4.6, weight: 600, color: c?.running ? PALETTE.white : LIGHT });
     const best = mine ? `Your best  ${formatTime(mine.time_ms)}  ·  #${mine.rank}` : c?.best ? `Your best  ${formatTime(c.best)}` : '';
     if (best) this.text(best, W - pad, y, { size: 4.6, weight: 600, align: 'right' });
-    for (const e of this.elements) this.drawButton(e);
   }
 
+  drawPlayers(ctx, W, H, pad) {
+    const all = this.players(), per = 7;
+    if (all.length === 1) this.text(this.net.lobby ? 'Nobody else is on this server yet.' : 'Not on a server.', W / 2, 120, { size: 4.8, weight: 600, align: 'center', color: LIGHT });
+    all.slice(this.page * per, this.page * per + per).forEach((p, i) => {
+      const y = 38 + i * 22, cy = y + 10.5;
+      this.rowBg(ctx, W, pad, y, 21, i, p.self ? 'rgba(240,192,74,0.10)' : null);
+      this.dot(ctx, pad + 4, cy, p.color, 3);
+      let x = pad + 12;
+      x += this.text(p.name, x, cy, { size: 5.2, weight: 700, maxWidth: p.self ? 140 : 96 }) + 5;
+      const tag = (label, color) => { x += this.text(label, x, cy, { size: 3.8, weight: 700, color }) + 5; };
+      if (p.self) tag('YOU', LIGHT);
+      if (p.info?.admin) tag('ADMIN', YELLOW);
+      if (p.info?.muted) tag('MUTED', ORANGE);
+      if (p.info?.banned) tag('BANNED', BAN_RED);
+      if (!p.self && !p.info && this.mod) tag('…', LIGHT);
+    });
+  }
+
+  drawAdmin(ctx, W, H, pad) {
+    const mod = this.mod, L = this.adminLists(), top = 54, now = performance.now();
+    if (!mod?.overview && this.sub !== 'tools' && this.sub !== 'times') { this.text(mod?.overviewError || 'Loading…', W / 2, 120, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
+    if (this.sub === 'tools') {
+      this.text('Fly: WASD, Space up, C down (VR: left stick, right stick up/down).', W / 2, top + 106, { size: 3.9, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 24 });
+      this.text('Runs are off while you fly. Noclip goes through walls.', W / 2, top + 116, { size: 3.9, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 24 });
+      return;
+    }
+    const list = L[this.sub], per = this.sub === 'times' ? 7 : 6, rh = this.sub === 'times' ? 19 : 22;
+    if (!list.length) { this.text({ reports: 'No player reports.', maps: 'No map reports.', bans: 'Nobody is banned or muted.', times: 'No times on this map.' }[this.sub], W / 2, 120, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
+    list.slice(this.page * per, this.page * per + per).forEach((it, i) => {
+      const y = top + i * rh, n = this.page * per + i;
+      if (this.sub === 'reports') {
+        this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'rep:' + n ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
+        this.dot(ctx, pad + 4, y + 7, it.color, 2.6);
+        const w = this.text(it.name, pad + 11, y + 7, { size: 5.2, weight: 700, maxWidth: 120 });
+        this.text(`${it.count} ${it.count === 1 ? 'report' : 'reports'}`, pad + 16 + w, y + 7, { size: 4.2, weight: 700, color: it.count > 1 ? ORANGE : LIGHT });
+        const reasons = [...new Set(it.reports.map((r) => r.reason))].join(', ');
+        this.text(reasons, pad + 11, y + 15.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 100 });
+        this.text(it.online ? 'Online' : 'Offline', W - pad, y + 7, { size: 4, weight: 700, align: 'right', color: it.online ? GREEN : LIGHT });
+        this.text(ago(it.last), W - pad, y + 15.5, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
+        if (it.ban || it.mute) this.text(it.ban ? 'BANNED' : 'MUTED', W - pad - 40, y + 7, { size: 3.8, weight: 700, align: 'right', color: it.ban ? BAN_RED : ORANGE });
+      } else if (this.sub === 'maps') {
+        this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'mapr:' + n ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
+        const w = this.text(it.title, pad + 2, y + 7, { size: 5.2, weight: 700, maxWidth: 130 });
+        this.text(`${it.count} ${it.count === 1 ? 'report' : 'reports'}`, pad + 8 + w, y + 7, { size: 4.2, weight: 700, color: it.count > 1 ? ORANGE : LIGHT });
+        this.text(`by ${it.author}  ·  ${[...new Set(it.reports.map((r) => r.reason))].join(', ')}`, pad + 2, y + 15.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 60 });
+        if (it.banned) this.text('BANNED', W - pad, y + 7, { size: 4, weight: 700, align: 'right', color: BAN_RED });
+        this.text(ago(it.last), W - pad, y + 15.5, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
+      } else if (this.sub === 'bans') {
+        this.rowBg(ctx, W, pad, y, rh - 2, i, 'rgba(217,67,75,0.22)');
+        if (it.s) {
+          const s = it.s, left = s.left === null ? null : Math.max(0, s.left - (now - mod.overviewAt) / 1000);
+          const w = this.text(s.name, pad + 2, y + 7, { size: 5.2, weight: 700, maxWidth: 110, color: '#ffd3d6' });
+          this.text(s.kind === 'ban' ? 'BANNED' : 'MUTED', pad + 8 + w, y + 7, { size: 4, weight: 700, color: BAN_RED });
+          this.text(s.reason ? s.reason : 'No reason', pad + 2, y + 15.5, { size: 3.8, weight: 500, color: '#e7a3a8', maxWidth: W - pad * 2 - 120 });
+          this.text(fmtLeft(left), W - pad - 56, y + 11, { size: 4.6, weight: 700, align: 'right', color: BAN_RED });
+        } else {
+          this.text(it.m.title, pad + 2, y + 7, { size: 5.2, weight: 700, maxWidth: 160, color: '#ffd3d6' });
+          this.text('MAP BANNED', pad + 2, y + 15.5, { size: 3.8, weight: 700, color: BAN_RED });
+        }
+      } else if (this.sub === 'times') {
+        this.rowBg(ctx, W, pad, y, rh - 1.5, i);
+        const cy = y + rh / 2 - 1;
+        this.text(String(it.rank), pad + 10, cy, { size: 4.8, weight: 700, align: 'right', color: LIGHT });
+        this.dot(ctx, pad + 19, cy, it.color);
+        this.text(it.name || 'Player', pad + 26, cy, { size: 4.8, weight: 600, maxWidth: W - 170 });
+        this.text(formatTime(it.time_ms), W - pad - 60, cy, { size: 4.8, weight: 600, align: 'right' });
+      }
+    });
+  }
+
+  drawView(ctx, W, H, pad) {
+    const v = this.view;
+    if (v.type === 'report' || v.type === 'mapreport') {
+      this.text(v.type === 'report' ? `Report ${v.name}` : `Report ${this.owner?.title || 'this map'}`, pad, 42, { size: 7, weight: 700, maxWidth: W - 30 });
+      this.text('Why? Pick one. An admin will check it.', pad, 56, { size: 4.4, weight: 500, color: LIGHT });
+    } else if (v.type === 'player') {
+      const t = v.target, info = t.peer ? this.mod?.peers.get(t.peer) : null;
+      this.text(t.name, pad, 42, { size: 7.5, weight: 700, maxWidth: W - 30 });
+      const ban = this.sanctionOf(t.id, 'ban'), mute = this.sanctionOf(t.id, 'mute'), now = performance.now();
+      const left = (s) => fmtLeft(s.left === null ? null : Math.max(0, s.left - (now - this.mod.overviewAt) / 1000));
+      const status = !t.id ? 'Not verified yet: wait a few seconds' : ban ? `Banned  ·  ${left(ban)}` : mute ? `Muted  ·  ${left(mute)}` : info?.muted ? 'Muted' : t.peer ? 'On this server' : where(t.online);
+      this.text(status, pad, 56, { size: 4.4, weight: 600, color: ban ? BAN_RED : mute || info?.muted ? ORANGE : LIGHT });
+    } else if (v.type === 'sanction') {
+      this.text(`${v.kind === 'ban' ? 'Ban' : 'Mute'} ${v.target.name}`, pad, 34, { size: 6.5, weight: 700, maxWidth: W - 60 });
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, pad, 68, W - pad * 2, 18, 5); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; roundRect(ctx, pad, 68, W - pad * 2, 18, 5); ctx.stroke();
+      const blink = Math.floor(performance.now() / 500) % 2 ? '' : '|';
+      this.text(v.reason ? v.reason + blink : 'Type a reason (optional)', pad + 6, 77, { size: 4.8, weight: 600, color: v.reason ? PALETTE.white : LIGHT, maxWidth: W - pad * 2 - 12 });
+      if (!v.picked) this.text('Pick how long', W - pad, 34, { size: 4.2, weight: 600, align: 'right', color: ORANGE });
+    } else if (v.type === 'repdetail') {
+      const g = v.group;
+      this.text(`${g.name}  ·  ${g.count} ${g.count === 1 ? 'report' : 'reports'}`, pad, 40, { size: 6.5, weight: 700, maxWidth: W - 30 });
+      this.text(where(g.online), pad, 52, { size: 4.2, weight: 600, color: g.online ? GREEN : LIGHT, maxWidth: W - 80 });
+      this.reportRows(ctx, W, pad, g.reports, true);
+    } else if (v.type === 'mapdetail') {
+      const g = v.group;
+      this.text(g.title, pad, 40, { size: 6.5, weight: 700, maxWidth: W - 90 });
+      this.text(`by ${g.author}${g.banned ? '  ·  BANNED' : ''}`, pad, 52, { size: 4.2, weight: 600, color: g.banned ? BAN_RED : LIGHT });
+      this.reportRows(ctx, W, pad, g.reports, false);
+    } else if (v.type === 'confirm') {
+      this.text(v.title, W / 2, 70, { size: 7, weight: 700, align: 'center', maxWidth: W - 30 });
+      if (v.text) this.text(v.text, W / 2, 88, { size: 4.6, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 30 });
+    }
+  }
+
+  reportRows(ctx, W, pad, list, people) {
+    const per = 5;
+    list.slice((this.vpage || 0) * per, (this.vpage || 0) * per + per).forEach((r, i) => {
+      const y = 66 + i * 17, cy = y + 8;
+      this.rowBg(ctx, W, pad, y, 15.5, i, 'rgba(255,255,255,0.035)');
+      const w = this.text(r.name, pad + 2, cy, { size: 4.6, weight: 700, maxWidth: 90 });
+      this.text(r.reason, pad + 8 + w, cy, { size: 4.4, weight: 600, color: ORANGE });
+      this.text(ago(r.at), W - pad - (people ? 46 : 0), cy, { size: 3.9, weight: 500, align: 'right', color: LIGHT });
+    });
+  }
+
+  // ------------------------------------------------------------------ presses
   onPress(e) {
-    const o = this.owner;
-    if (e.id === 'respawn') { o?.clock?.respawn(); o?.closeMenu(); }
-    else if (e.id === 'leave') o?.leave();
-    else if (e.id === 'close') o?.closeMenu();
+    const o = this.owner, mod = this.mod, id = e.id, v = this.view;
+    if (id === 'close') { o?.closeMenu(); return; }
+    if (id.startsWith('tab:')) { this.setTab(id.slice(4)); return; }
+    if (id.startsWith('sub:')) { this.sub = id.slice(4); this.page = 0; if (this.sub !== 'tools') mod?.loadOverview(); }
+    else if (id === 'prev') this.page = Math.max(0, this.page - 1);
+    else if (id === 'next') this.page = Math.min((this._pages || 1) - 1, this.page + 1);
+    else if (id === 'vprev') this.vpage = Math.max(0, (this.vpage || 0) - 1);
+    else if (id === 'vnext') this.vpage = (this.vpage || 0) + 1;
+    else if (id === 'vback') { this.view = v?.back || null; }
+    // map tab
+    else if (id === 'respawn') { o?.clock?.respawn(); o?.closeMenu(); return; }
+    else if (id === 'leave') { o?.leave(); return; }
+    else if (id === 'reportmap') this.go({ type: 'mapreport' });
+    // players tab
+    else if (id.startsWith('pmute:')) { const on = mod?.toggleMute(e.peer); this.say(on ? 'Muted for you' : 'Unmuted', on ? ORANGE : GREEN); }
+    else if (id.startsWith('preport:')) { const p = this.players().find((x) => x.peer === e.peer); this.go({ type: 'report', peer: e.peer, name: p?.name || 'Player' }); return; }
+    else if (id.startsWith('padmin:')) { const p = this.players().find((x) => x.peer === e.peer); this.openPlayer({ peer: e.peer, id: p?.info?.id || null, name: p?.name || 'Player' }); return; }
+    else if (id.startsWith('reason:')) {
+      if (v.type === 'report') this.run(() => mod.rpc('report_player', { p_peer: v.peer, p_reason: e.reason }).then(() => { this.view = null; }), 'Report sent. Thanks!');
+      else this.run(() => mod.rpc('report_map', { p_map: o.mapId, p_reason: e.reason }).then(() => { this.view = null; }), 'Map reported. Thanks!');
+    }
+    // admin: lists
+    else if (id.startsWith('rep:')) { const g = this.adminLists().reports[e.n]; if (g) this.go({ type: 'repdetail', group: g }); return; }
+    else if (id.startsWith('mapr:')) { const g = this.adminLists().maps[e.n]; if (g) this.go({ type: 'mapdetail', group: g }); return; }
+    else if (id.startsWith('lift:')) {
+      const it = this.adminLists().bans[e.n];
+      if (it?.s) this.run(() => mod.adminCall('admin_lift', { p_sanction: it.s.id }), `${it.s.kind === 'ban' ? 'Unbanned' : 'Unmuted'} ${it.s.name}`);
+      else if (it?.m) this.run(() => mod.adminCall('admin_set_map_banned', { p_map: it.m.id, p_banned: false }), 'Map unbanned');
+    } else if (id.startsWith('deltime:')) {
+      const r = this.adminLists().times[e.n];
+      if (r) this.go({ type: 'confirm', title: `Delete ${r.name}'s times?`, text: 'Takes them off this map\'s leaderboard.', yes: 'Delete', icon: 'trash',
+        act: () => this.run(() => mod.adminCall('admin_delete_times', { p_map: o.mapId, p_player: r.player_id }).then(() => o.refreshBoard()), 'Times deleted') });
+      return;
+    }
+    // admin: tools
+    else if (id === 'fly' || id === 'noclip') { o.setFly(o.adminFly === id ? null : id); }
+    else if (id === 'refresh') { mod.loadOverview(); mod.poll(); o.refreshBoard(); }
+    else if (id === 'closeserver') {
+      const code = this.net.lobby?.code;
+      this.go({ type: 'confirm', title: `Close server ${code}?`, text: 'Everyone on it goes back to the spaceship.', yes: 'Close it', icon: 'stop',
+        act: () => this.run(() => mod.adminCall('admin_command', { p_kind: 'close', p_lobby: code }), 'Server closed') });
+      return;
+    } else if (id === 'banthismap') {
+      const ban = !o.banned;
+      this.run(() => mod.adminCall('admin_set_map_banned', { p_map: o.mapId, p_banned: ban }).then(() => { o.banned = ban; }), ban ? 'Map banned: players were sent back' : 'Map unbanned');
+    } else if (id === 'delthismap') { this.confirmDelete(o.mapId, o.title); return; }
+    // admin: one player
+    else if (id === 'kick') this.run(() => mod.adminCall('admin_command', { p_kind: 'kick', p_target: v.target.id }), `Kicked ${v.target.name}`);
+    else if (id === 'tpme') this.run(() => o.summon(v.target.id), `Bringing ${v.target.name} to you`);
+    else if (id === 'tpthem') { o.goTo(v.target); return; }
+    else if (id === 'jointhem') { o.goTo({ id: v.group.id, name: v.group.name, online: v.group.online }); return; }
+    else if (id.startsWith('joinrep:')) { o.goTo({ id: e.r.reporter, name: e.r.name, online: e.r.online }); return; }
+    else if (id === 'mute' || id === 'ban') {
+      const t = v.type === 'player' ? v.target : { id: v.group.id, name: v.group.name };
+      this.go({ type: 'sanction', kind: id, target: t, minutes: null, picked: false, reason: '', back: v });
+      return;
+    } else if (id === 'unmute' || id === 'unban') this.run(() => mod.adminCall('admin_lift', { p_sanction: e.sanction.id }), id === 'unban' ? 'Unbanned' : 'Unmuted');
+    else if (id === 'deltimes') {
+      const t = v.target;
+      this.go({ type: 'confirm', title: `Delete ${t.name}'s times?`, text: 'Takes them off this map\'s leaderboard.', yes: 'Delete', icon: 'trash', back: v,
+        act: () => this.run(() => mod.adminCall('admin_delete_times', { p_map: o.mapId, p_player: t.id }).then(() => o.refreshBoard()), 'Times deleted') });
+      return;
+    }
+    // ban / mute: length, reason, go
+    else if (id.startsWith('len:')) { v.minutes = e.min; v.picked = true; }
+    else if (id.startsWith('key:')) { if (v.reason.length < 120) v.reason += e.key; }
+    else if (id === 'del') v.reason = v.reason.slice(0, -1);
+    else if (id === 'shift') this.shift = !this.shift;
+    else if (id === 'dosanction') {
+      const t = v.target, kind = v.kind, back = v.back?.type === 'player' ? v.back : null;
+      this.run(() => mod.adminCall('admin_sanction', { p_target: t.id, p_kind: kind, p_minutes: v.minutes, p_reason: v.reason }).then(() => { this.view = back; }),
+        `${kind === 'ban' ? 'Banned' : 'Muted'} ${t.name}${v.minutes ? ' for ' + LENGTHS.find((l) => l[1] === v.minutes)[0] : ' for good'}`);
+    }
+    // reported player / map
+    else if (id === 'dismiss') {
+      const g = v.group;
+      this.run(() => (v.type === 'repdetail' ? mod.adminCall('admin_close_reports', { p_target: g.id }) : mod.adminCall('admin_close_map_reports', { p_map: g.id })).then(() => { this.view = null; }), 'Reports dismissed');
+    } else if (id === 'gomap') { o.travel(v.group.id, v.group.title, null, null); return; }
+    else if (id === 'banmap' || id === 'unbanmap') {
+      const ban = id === 'banmap', g = v.group;
+      this.run(() => mod.adminCall('admin_set_map_banned', { p_map: g.id, p_banned: ban }).then(() => { g.banned = ban; if (g.id === o.mapId) o.banned = ban; }), ban ? 'Map banned: players were sent back' : 'Map unbanned');
+    } else if (id === 'delmap') { this.confirmDelete(v.group.id, v.group.title); return; }
+    else if (id === 'yes') { const act = v.act; this.view = v.back || null; act(); }
+    this.layout();
+  }
+
+  openPlayer(target) {
+    this.mod?.loadOverview();
+    this.go({ type: 'player', target });
+  }
+
+  confirmDelete(mapId, title) {
+    const o = this.owner, mod = this.mod;
+    this.go({ type: 'confirm', title: `Delete "${title}" for good?`, text: 'Its times go too, and anyone playing it is sent back. This can\'t be undone.', yes: 'Delete map', icon: 'trash',
+      act: () => this.run(() => mod.adminCall('admin_delete_map', { p_map: mapId }).then(() => { if (mapId === o.mapId) setTimeout(() => o.sendHome('Map deleted'), 1200); }), 'Map deleted') });
   }
 }
 
@@ -1240,22 +1849,35 @@ export class SpeedrunMap extends Component {
     this.t = 0;
     if (!this.mapId) { this.leave(); return; }
     if (this.player) this.player.flyMode = true;       // hold still until the map is built
-    if (this.joinServers) { const net = this.engine.network; net.connect(''); net.joinPublic(this.mapId); }
+    this.mod = getMod(this.engine);
+    this.mod.mapId = this.mapId;
+    this.mod.onAction = (a) => this.adminAction(a);
+    this.joinAt = window.canopyJoin || null;
+    window.canopyJoin = null;
+    if (this.joinServers) {
+      const net = this.engine.network;
+      net.connect('');
+      // banned players don't join servers
+      this.mod.poll().finally(() => { if (!this.leaving && !this.mod.ban) this.joinServer(); });
+    }
     this.load();
   }
 
   async load() {
     try {
-      const rows = await this.engine.cloud.rpc('get_map', { p_id: this.mapId });
+      const prof = await ensureProfileOnline(this.engine).catch(() => this.engine.profile);
+      const rows = await this.engine.cloud.rpc('get_map', { p_id: this.mapId, p_player: prof.id, p_secret: prof.secret });
       const m = rows?.[0];
       if (!m) throw new Error('This map no longer exists');
       if (!this.world) return;   // left meanwhile
-      this.title = m.title; this.author = m.author;
+      this.title = m.title; this.author = m.author; this.banned = !!m.banned;
       this.world.load(m.scene);
       if (this.world.markers.spawn) this.world.markers.spawn.entity.active = false;
       this.ready = true;
       this.clock = new RunClock(this.world, this.player, (ms, pb) => this.finished(ms, pb));
       if (this.player) { this.player.flyMode = false; this.clock.respawn(); }
+      const at = this.joinAt?.pos;
+      if (this.player && Array.isArray(at) && at.length === 3 && at.every(Number.isFinite)) this.player.teleport(new THREE.Vector3(...at));
       this.makeBoard();
       this.refreshBoard();
     } catch (err) {
@@ -1313,7 +1935,7 @@ export class SpeedrunMap extends Component {
   menuPressed() {
     const p = this.player;
     if (!p) return false;
-    if (!p.vr) { const k = this.engine.input; return k.getKeyDown('KeyM') || k.getKeyDown('Tab'); }
+    if (!p.vr) { const k = this.engine.input; return (!this.menu?.typing && k.getKeyDown('KeyM')) || k.getKeyDown('Tab'); }
     const gp = p.gripFor?.(0)?.userData.source?.gamepad;
     // the ≡ button (when the browser passes it to the game) or Y
     const down = !!gp && (!!gp.buttons[5]?.pressed || gp.buttons.slice(7).some((b) => b?.pressed));
@@ -1324,6 +1946,7 @@ export class SpeedrunMap extends Component {
 
   toggleMenu() {
     if (this.menu) { this.closeMenu(); return; }
+    if (this.banPanel) return;
     const p = this.player, s = p.vr ? p.playerScale : 1;
     const e = this.scene.createEntity('Map Menu');
     const menu = e.addComponent(MapMenu, {});
@@ -1334,7 +1957,7 @@ export class SpeedrunMap extends Component {
     const look = new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat); look.y = 0;
     if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
     look.normalize();
-    const world = p.headPosition().addScaledVector(look, 0.42 * s).addScaledVector(UP, -0.12 * s);
+    const world = p.headPosition().addScaledVector(look, 0.46 * s).addScaledVector(UP, -0.12 * s);
     const rig = p.object;
     this.menuLocal = world.sub(rig.position).applyQuaternion(rig.quaternion.clone().invert()).divideScalar(s);
     this.menuYaw = Math.atan2(-look.x, -look.z) - new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ').y;
@@ -1352,10 +1975,10 @@ export class SpeedrunMap extends Component {
   }
 
   // carried along with you
-  placeMenu() {
-    const p = this.player, o = this.menu.entity.object;
+  placeMenu(panel = this.menu) {
+    const p = this.player, o = panel.entity.object;
     if (!p.vr) {
-      o.position.copy(p.headPosition().addScaledVector(new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat), 0.45));
+      o.position.copy(p.headPosition().addScaledVector(new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat), 0.5));
       o.quaternion.copy(p.headQuat);
       o.scale.setScalar(1);
       return;
@@ -1382,12 +2005,18 @@ export class SpeedrunMap extends Component {
   update(dt) {
     if (!this.inited) { const p = findComp(this.scene, 'GorillaPlayer'); if (p && !p._started) return; this.init(); }
     this.t += dt;
+    this.mod?.tick(dt);
     if (!this.ready) { this.hud?.set({ text: 'Loading map…', color: LIGHT }); return; }
+    if (this.mod?.ban && !this.leaving) this.showBan(); else if (this.banPanel) this.hideBan();
     if (this.menuPressed()) this.toggleMenu();
     if (this.menu) this.placeMenu();
+    if (this.banPanel) this.placeMenu(this.banPanel);
     this.world.animate(this.t);
-    this.clock.update();
-    this.hud?.set(this.clock.hudText());
+    this.updateFly(dt);
+    if (this.adminFly || this.banPanel) { if (this.clock.running) { this.clock.running = false; this.clock.showOrbs(); } }
+    else this.clock.update();
+    const notice = this.notice && this.notice.until > performance.now() ? this.notice : null;
+    this.hud?.set(notice || (this.banPanel ? null : this.clock.hudText()));
     this._boardT = (this._boardT || 0) + dt;
     if (this._boardT > 30) this.refreshBoard();
     if (this.board) {
@@ -1397,8 +2026,158 @@ export class SpeedrunMap extends Component {
     }
   }
 
-  leave() {
+  // ------------------------------------------------------------------ moderation
+  get netComp() { return (this._netComp ||= findComp(this.scene, 'GorillaNetwork')); }
+
+  joinServer() {
+    const net = this.engine.network, code = this.joinAt?.code;
+    if (code && /^\d{1,6}$/.test(String(code))) net.joinCode(String(code)); else net.joinPublic(this.mapId);
+  }
+
+  say(text, color = ORANGE, ms = 3000) { this.notice = { text, color, until: performance.now() + ms }; }
+
+  // a command from an admin (checked by the database: only admins can make them)
+  adminAction(a) {
+    const me = this.engine.profile.id, d = a.data || {}, mine = d.by === me;
+    if (a.kind === 'kick') { if (!this.mod.ban) this.sendHome('You were kicked by an admin'); }
+    else if (a.kind === 'close') { if (!mine && a.lobby === this.engine.network.lobby?.code) this.sendHome('An admin closed this server'); }
+    else if (a.kind === 'map_closed') { if (a.map === this.mapId && (!mine || d.why === 'deleted')) this.sendHome(d.why === 'deleted' ? 'This map was deleted' : 'This map was taken down'); }
+    else if (a.kind === 'summon') this.summoned(d);
+  }
+
+  // back to the spaceship after a moment (so the message can be read)
+  sendHome(text) {
+    if (this.leaving || this._goingHome) return;
+    this._goingHome = true;
+    this.closeMenu();
+    this.say(text, ORANGE, 4000);
+    try { if (this.engine.network.lobby) this.engine.network.leave(); } catch { /* ignore */ }
+    setTimeout(() => this.leave(), 2500);
+  }
+
+  summoned(d) {
+    const pos = Array.isArray(d.pos) && d.pos.length === 3 && d.pos.every(Number.isFinite) ? new THREE.Vector3(...d.pos) : null;
+    if (d.map && d.map !== this.mapId) { this.travel(d.map, d.title, d.lobby, pos); return; }
+    const net = this.engine.network;
+    if (d.lobby && net.lobby?.code !== String(d.lobby)) net.joinCode(String(d.lobby));
+    if (pos && this.ready && this.player) {
+      this.player.teleport(pos);
+      if (this.clock?.running) { this.clock.running = false; this.clock.showOrbs(); }
+    }
+    this.say('An admin brought you to them', LIGHT, 2500);
+  }
+
+  // where your feet are, a little in front of you (for bringing someone to you)
+  feetAhead(dist = 0.7) {
+    const p = this.player, look = new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat); look.y = 0;
+    if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
+    return p.headPosition().addScaledVector(UP, -(p.vr ? p.headHeight : p.stanceHeight)).addScaledVector(look.normalize(), dist * (p.vr ? p.playerScale : 1));
+  }
+
+  summon(targetId) {
+    const L = this.engine.network.lobby;
+    if (!L) throw new Error('Join a server first');
+    const pos = this.feetAhead().toArray().map((v) => Math.round(v * 100) / 100);
+    return this.mod.adminCall('admin_command', { p_kind: 'summon', p_target: targetId, p_data: { lobby: L.code, map: this.mapId, title: this.title, pos } });
+  }
+
+  // admin: go to a player (on this server: teleport next to them; elsewhere: join their server)
+  goTo(t) {
+    const net = this.engine.network;
+    const peer = t.peer || [...(this.mod?.peers || [])].find(([, i]) => i.id === t.id)?.[0];
+    const r = peer ? this.netComp?.remotes.get(peer) || this.netComp?.remotes.get(Number(peer)) : null;
+    if (r && r.src?.head) {
+      const head = r.src.head.clone(), me = this.player.headPosition();
+      const away = me.sub(head); away.y = 0;
+      if (away.lengthSq() < 1e-6) away.set(1, 0, 0);
+      const feet = head.addScaledVector(UP, -(this.player.vr ? this.player.headHeight : this.player.stanceHeight)).addScaledVector(away.normalize(), 0.8);
+      this.player.teleport(feet);
+      if (this.clock?.running) { this.clock.running = false; this.clock.showOrbs(); }
+      this.closeMenu();
+      return;
+    }
+    const o = t.online;
+    if (!o?.map) { this.menu?.say(o ? 'They are not in a map' : 'They are offline', RED); return; }
+    if (o.map === this.mapId && o.lobby === net.lobby?.code) { this.menu?.say('They are here but not loaded in yet', LIGHT); return; }
+    this.travel(o.map, o.title, o.lobby, null);
+  }
+
+  // load another map (or this one again) and join a given server on it
+  travel(mapId, title, code, pos) {
     if (this.leaving) return;
+    this.leaving = true;
+    this.closeMenu();
+    window.canopyJoin = { code: code || null, pos: pos ? pos.toArray() : null };
+    pickMap({ id: mapId, title: title || 'Map', author: '' });
+    try { if (this.engine.network.lobby) this.engine.network.leave(); } catch { /* ignore */ }
+    setTimeout(() => this.engine.loadScene(SCENES.play).catch((err) => console.error(err.message)), 150);
+  }
+
+  // ------------------------------------------------------------------ admin fly
+  // 'fly' keeps you out of walls, 'noclip' goes through them. Runs don't count meanwhile.
+  setFly(mode) {
+    this.adminFly = mode || null;
+    if (!this.adminFly && this.player) { this.player.flyMode = false; this.player.velocity.set(0, 0, 0); }
+    this.say(mode ? (mode === 'noclip' ? 'Noclip fly on' : 'Fly on') : 'Fly off', LIGHT, 1500);
+  }
+
+  updateFly(dt) {
+    const p = this.player;
+    if (!this.adminFly || !p) return;
+    if (!this.mod?.admin) { this.setFly(null); return; }
+    p.flyMode = true;
+    const input = this.engine.input, s = p.vr ? p.playerScale : 1;
+    const look = new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat), right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.headQuat);
+    right.y = 0; right.normalize();
+    const move = new THREE.Vector3();
+    if (p.vr) {
+      const dz = (v) => (Math.abs(v || 0) > 0.15 ? v : 0);
+      const l = p.gripFor(0)?.userData.source?.gamepad?.axes || [], r = p.gripFor(1)?.userData.source?.gamepad?.axes || [];
+      move.addScaledVector(look, -dz(l[3])).addScaledVector(right, dz(l[2])).addScaledVector(UP, -dz(r[3]));
+    } else if (!this.menu?.typing) {
+      move.addScaledVector(look, input.axis('KeyS', 'KeyW')).addScaledVector(right, input.axis('KeyA', 'KeyD'))
+        .addScaledVector(UP, (input.getKey('Space') ? 1 : 0) - (input.getKey('KeyC') ? 1 : 0));
+    }
+    if (move.lengthSq() > 1) move.normalize();
+    const fast = !p.vr && (input.getKey('ShiftLeft') || input.getKey('ShiftRight')) ? 3 : 1;
+    p.object.position.addScaledVector(move, 5 * s * fast * Math.min(dt, 0.1));
+    p.velocity.set(0, 0, 0);
+    if (this.adminFly === 'fly') p.resolveBody();
+  }
+
+  // ------------------------------------------------------------------ the ban screen
+  showBan() {
+    if (this.banPanel) return;
+    this.closeMenu();
+    this.setFly(null);
+    try { if (this.engine.network.lobby) this.engine.network.leave(); } catch { /* ignore */ }
+    const p = this.player, s = p.vr ? p.playerScale : 1;
+    const e = this.scene.createEntity('Ban Screen');
+    const panel = e.addComponent(BanPanel, {});
+    panel.owner = this;
+    panel.handLock = [true, true]; panel._poked = [true, true];
+    this.banPanel = panel;
+    const look = new THREE.Vector3(0, 0, -1).applyQuaternion(p.headQuat); look.y = 0;
+    if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
+    look.normalize();
+    const world = p.headPosition().addScaledVector(look, 0.5 * s).addScaledVector(UP, -0.05 * s), rig = p.object;
+    this.menuLocal = world.sub(rig.position).applyQuaternion(rig.quaternion.clone().invert()).divideScalar(s);
+    this.menuYaw = Math.atan2(-look.x, -look.z) - new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ').y;
+    this.placeMenu(panel);
+    panel.layout(); panel.draw();
+  }
+
+  hideBan() {
+    const e = this.banPanel?.entity;
+    this.banPanel = null;
+    if (e?.scene) this.scene.destroy(e);
+    if (this.engine.network.connected && !this.engine.network.lobby && this.joinServers) this.joinServer();
+  }
+
+  leave() {
+    if (this.leaving && !this._goingHome) return;
+    if (this._left) return;
+    this._left = true;
     this.leaving = true;
     try { if (this.engine.network.lobby?.map) this.engine.network.leave(); } catch { /* ignore */ }
     setTimeout(() => openBrowser(this.engine).catch((err) => console.error(err.message)), 150);
@@ -1409,6 +2188,10 @@ export class SpeedrunMap extends Component {
 
   onDetach() {
     this.closeMenu();
+    this.hideBan();
+    if (this.mod?.onAction) this.mod.onAction = null;
+    if (this.mod) this.mod.mapId = null;
+    if (this.player) this.player.flyMode = false;
     this.hud?.dispose();
     this.world = null;     // its entities go with the scene
     const net = this.engine?.network;

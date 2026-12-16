@@ -9,6 +9,10 @@
 // Voice chat: your microphone is switched on when this starts (the Lobby Screen has a mute
 // button), and each player's voice plays from their avatar's head, quieter with distance.
 //
+// Moderation (engine.mod, from Speedrun): players the database says are banned are hidden, and
+// muted ones (server mute, or muted by you in the menu's Players tab) aren't heard. An admin's
+// game sends 'mod-ping' after a command so everyone checks the database at once.
+//
 // Each position update is 52 bytes: head position, look direction, both hand positions, avatar
 // size and arm length (VR players' avatars are sized to fit them).
 import * as THREE from 'three';
@@ -122,6 +126,7 @@ export default class GorillaNetwork extends Component {
   }
 
   onMessage(id, m) {
+    if (m?.t === 'mod-ping') { this.engine.mod?.ping(); return; }
     if (m?.t !== 'profile') return;
     const prof = { name: cleanName(m.name), color: cleanColor(m.color) };
     this.profiles.set(id, prof);
@@ -257,9 +262,15 @@ export default class GorillaNetwork extends Component {
       r.src.scale = size > 0.05 && size < 5 ? size : 0;
       const fit = b.f[12];
       r.src.armFit = fit > 0.2 && fit < 3 ? fit : 0;
-      r.entity.object.visible = true;
-      if (r.tag) { r.tag.visible = true; r.tag.position.copy(r.src.head).y += this.nameHeight; }
-      if (r.voice) r.voice.sound.position.copy(r.src.head);
+      const mod = this.engine.mod, peer = String(r.id);
+      const hidden = !!mod?.hidden(peer), quiet = hidden || !!mod?.silenced(peer);
+      r.entity.object.visible = !hidden;
+      if (r.tag) { r.tag.visible = !hidden; r.tag.position.copy(r.src.head).y += this.nameHeight; }
+      if (r.voice) {
+        r.voice.sound.position.copy(r.src.head);
+        const vol = quiet ? 0 : this.voiceVolume;
+        if (r.voice.vol !== vol) { r.voice.vol = vol; r.voice.sound.setVolume(vol); }
+      }
     }
   }
 }
