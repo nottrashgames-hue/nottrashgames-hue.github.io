@@ -275,7 +275,7 @@ class MapWorld {
     o.position.fromArray(d.p || [0, 0, 0]);
     o.quaternion.fromArray(d.q || [0, 0, 0, 1]).normalize();
     o.scale.fromArray(d.s || [1, 1, 1]);
-    const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh] };
+    const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh], g: Number.isInteger(d.g) ? d.g : null };
     this.items.push(it);
     this.setMaterial(it, d.m);
     return it;
@@ -295,7 +295,7 @@ class MapWorld {
     vis.add(glow, gem, halo, ghost);
     e.object.add(vis);
     e.object.position.fromArray(d?.p || [0, 0, 0]);
-    const it = { kind: 'orb', entity: e, vis, gem, ghost, pick: [halo], phase: Math.random() * 6.28 };
+    const it = { kind: 'orb', entity: e, vis, gem, ghost, pick: [halo], phase: Math.random() * 6.28, g: Number.isInteger(d?.g) ? d.g : null };
     this.items.push(it);
     return it;
   }
@@ -408,9 +408,9 @@ class MapWorld {
     const yawOf = (o) => r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y);
     for (const it of this.items) {
       const o = it.entity.object;
-      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: o.position.toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}) });
+      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: o.position.toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}) });
       else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
-      else if (it.kind === 'orb') (out.orbs ||= []).push({ p: o.position.toArray().map(r3) });
+      else if (it.kind === 'orb') (out.orbs ||= []).push({ p: o.position.toArray().map(r3), ...(it.g != null ? { g: it.g } : {}) });
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
     }
     return out;
@@ -439,7 +439,7 @@ class MapWorld {
     }
     const sp = this.markers.spawn;
     if (sp?.ghost && sp.ghostFloor != null) {
-      const k = sp.ghostAvatar?.currentScale || sp.ghostAvatar?.modelScale || 0.5;
+      const k = (sp.ghostAvatar?.currentScale || sp.ghostAvatar?.modelScale || 0.5) * (this.ghostRatio || 1);
       sp.ghost.object.scale.setScalar(k);
       sp.ghost.object.position.y = -sp.ghostFloor * k;
     }
@@ -2327,11 +2327,12 @@ class MakerMenu extends TouchPanel {
       row(163, 26, [
         { id: 'undo', label: 'Undo', icon: 'undo', color: GREY, disabled: !m.undoStack.length },
         { id: 'redo', label: 'Redo', icon: 'redo', color: GREY, disabled: !m.redoStack.length },
-        { id: 'copy', label: 'Duplicate', icon: 'copy', color: GREY, disabled: none || m.selected.kind !== 'shape' },
+        { id: 'copy', label: 'Copy', icon: 'copy', color: GREY, disabled: none || (m.selected.kind !== 'shape' && m.selected.kind !== 'multi') },
+        { id: 'group', label: m.selected?.g != null && m.selected?.kind === 'multi' ? 'Ungroup' : 'Group', icon: 'grid', color: GREY, disabled: m.selected?.kind !== 'multi' },
         { id: 'delete', label: 'Delete', icon: 'trash', color: none ? GREY : mix(RED, PALETTE.slate, 0.3), disabled: none },
       ], x0, x1, 4);
-      // materials: only for a selected block
-      if (m.selected?.kind === 'shape') {
+      // materials: only for selected blocks
+      if (m.selShapes.length) {
         row(207, 26, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x1, 4);
       }
     } else if (this.page === 'map') {
@@ -2399,12 +2400,12 @@ class MakerMenu extends TouchPanel {
       this.caption('Recent', x0 + 197, 101);
       this.caption('Edit', x0, 157);
       this.caption('Materials', x0, 201);
-      if (m.selected?.kind !== 'shape') {
+      if (!m.selShapes.length) {
         ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
         roundRect(ctx, x0 + 0.5, 207.5, x1 - x0 - 1, 25, 7); ctx.stroke(); ctx.restore();
         this.text('Select a block to make it slippery, bouncy or a respawn block', (x0 + x1) / 2, 220, { size: 3.9, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 - 12 });
       }
-      hint(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select  ·  X undo' : 'WASD to fly  ·  click to select and drag  ·  Z undo  ·  Y redo');
+      hint(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select (hold in the air and swipe for many)  ·  X undo' : 'WASD to fly  ·  click to select (hold in the air and swipe for many)  ·  Z undo');
     } else if (this.page === 'map') {
       this.caption('Name', x0, 40);
       const miss = m.missing();
@@ -2447,7 +2448,7 @@ class MakerMenu extends TouchPanel {
     for (const e of this.elements) {
       if (e.tab) continue;   // drawn with the frame
       if (e.mat) {
-        const on = m.selected?.m === e.mat, tint = MATERIALS[e.mat].tint;
+        const sh = m.selShapes, on = sh.length > 0 && sh.every((x) => x.m === e.mat), tint = MATERIALS[e.mat].tint;
         this.drawButton(e, { selected: on, color: on ? mix(tint, PALETTE.slate, 0.45) : GREY });
         continue;
       }
@@ -2719,7 +2720,11 @@ export class MapMaker extends Component {
   // ------------------------------------------------------------------ state
   get editId() { return this.draft?.publishedId || null; }
   get rigScale() { return this.player?.vr ? this.player.playerScale : 1; }
-  get signature() { const m = this.world.serialize(); delete m.board; return JSON.stringify(m); }
+  get signature() {
+    const m = this.world.serialize(); delete m.board;
+    for (const x of [...m.shapes, ...(m.orbs || [])]) delete x.g;
+    return JSON.stringify(m);
+  }
   get tested() { return !!this.draft.testMs && this.draft.testedSig === this.signature; }
 
   missing() {
@@ -2822,7 +2827,9 @@ export class MapMaker extends Component {
     if (!this.player) return;
     this.t += dt;
     const p = this.player, vr = p.vr;
+    this.world.ghostRatio = vr && p.playerScale > 0 && this.normalScale > 0 ? this.normalScale / p.playerScale : 1;
     this.world.animate(this.t);
+    this.updateHighlights();
     const input = this.engine.input;
 
     // menu (Y on the left controller, Tab on desktop) and undo (X / Z)
@@ -2961,9 +2968,9 @@ export class MapMaker extends Component {
 
   // use a colour: for new shapes and on the selected shape; it goes to the front of Recent
   paint(c, start) {
-    if (this.selected?.kind === 'shape') {
+    if (this.selShapes.length) {
       if (start) this.pushUndo();
-      this.world.setColor(this.selected, c);
+      for (const x of this.selShapes) this.world.setColor(x, c);
       clearTimeout(this._paintSave);
       this._paintSave = setTimeout(() => this.saveDraft(), 400);
     }
@@ -2984,7 +2991,7 @@ export class MapMaker extends Component {
     else if (id.startsWith('recent:')) this.paint(e.color, true);
     else if (id.startsWith('color:')) {
       this.color = e.color;
-      if (this.selected?.kind === 'shape') { this.pushUndo(); this.world.setColor(this.selected, e.color); this.saveDraft(); }
+      if (this.selShapes.length) { this.pushUndo(); for (const x of this.selShapes) this.world.setColor(x, e.color); this.saveDraft(); }
     }
     else if (id === 'undo') this.undo();
     else if (id === 'redo') this.redo();
@@ -2992,6 +2999,7 @@ export class MapMaker extends Component {
     else if (id === 'clearorbs') this.clearOrbs();
     else if (id === 'unboard') { const b = this.world.markers.board; if (b) { if (this.selected === b) this.select(null); this.pushUndo(); this.world.remove(b); this.saveDraft(); this.info('Leaderboard removed', LIGHT); } }
     else if (id === 'copy') this.duplicate();
+    else if (id === 'group') this.toggleGroup();
     else if (id === 'delete') this.deleteSelected();
     else if (id === 'test') this.startTest();
     else if (id === 'stoptest') this.stopTest();
@@ -3066,7 +3074,7 @@ export class MapMaker extends Component {
     const orbs = this.world.orbs;
     if (!orbs.length) return;
     this.pushUndo();
-    if (orbs.includes(this.selected)) this.select(null);
+    if (orbs.includes(this.selected) || this.selected?.members?.some((x) => orbs.includes(x))) this.select(null);
     for (const o of orbs) this.world.remove(o);
     this.saveDraft();
     this.info('Orbs cleared  ·  undo brings them back', LIGHT);
@@ -3074,17 +3082,18 @@ export class MapMaker extends Component {
 
   // the selected block's material (pressing the one it has turns it back to normal)
   setMaterial(k) {
-    const it = this.selected;
-    if (it?.kind !== 'shape') return;
+    const shapes = this.selShapes;
+    if (!shapes.length) return;
     this.pushUndo();
-    const m = it.m === k ? null : k;
-    this.world.setMaterial(it, m);
+    const m = shapes.every((x) => x.m === k) ? null : k;
+    for (const x of shapes) this.world.setMaterial(x, m);
     this.saveDraft();
     this.info(m ? `${MATERIALS[m].label.toUpperCase()} BLOCK` : 'NORMAL BLOCK', m ? MATERIALS[m].tint : LIGHT, 1200);
   }
 
   duplicate() {
     const it = this.selected;
+    if (it?.kind === 'multi') { this.duplicateMany(it); return; }
     if (it?.kind !== 'shape') return;
     this.pushUndo();
     const o = it.entity.object;
@@ -3099,8 +3108,113 @@ export class MapMaker extends Component {
     this.pushUndo();
     const it = this.selected;
     this.select(null);
-    this.world.remove(it);
+    for (const x of it.kind === 'multi' ? it.members : [it]) this.world.remove(x);
     this.saveDraft();
+  }
+
+  // ------------------------------------------------------------------ many at once, and groups
+  // A multi-selection moves, turns and resizes around its middle (a pivot); each block keeps where it
+  // sits relative to that pivot. Blocks and orbs that share a group number select as one.
+  get selShapes() {
+    const it = this.selected;
+    return !it ? [] : it.kind === 'multi' ? it.members.filter((x) => x.kind === 'shape') : it.kind === 'shape' ? [it] : [];
+  }
+
+  groupMembers(g) { return this.world.items.filter((x) => x.g === g && (x.kind === 'shape' || x.kind === 'orb')); }
+  nextGroupId() { return this.world.items.reduce((n, x) => (x.g != null ? Math.max(n, x.g + 1) : n), 1); }
+
+  makeMulti(items, g = null) {
+    const pivot = new THREE.Object3D(), box = new THREE.Box3();
+    this.world.root.object.updateMatrixWorld(true);
+    for (const x of items) box.expandByObject(x.kind === 'orb' ? x.pick[0] : x.entity.object);
+    box.getCenter(pivot.position);
+    pivot.updateMatrix();
+    const inv = pivot.matrix.clone().invert();
+    const rel = items.map((x) => { const o = x.entity.object; o.updateMatrix(); return inv.clone().multiply(o.matrix); });
+    return { kind: 'multi', members: items, g, entity: { object: pivot }, rel, pick: [] };
+  }
+
+  // after the pivot moved: put every member where it belongs
+  applyMulti(it) {
+    const P = it.entity.object, M = new THREE.Matrix4(), pos = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+    P.updateMatrix();
+    it.members.forEach((x, i) => {
+      M.multiplyMatrices(P.matrix, it.rel[i]).decompose(pos, q, sc);
+      const o = x.entity.object;
+      o.position.copy(pos);
+      if (x.kind === 'shape') { o.quaternion.copy(q); o.scale.copy(sc); }
+    });
+  }
+
+  // what clicking an item selects: its group, or the multi-selection it's part of
+  targetFor(item) {
+    const s = this.selected;
+    if (s?.kind === 'multi' && s.members.includes(item)) return s;
+    if (item.g != null && (item.kind === 'shape' || item.kind === 'orb')) {
+      const ms = this.groupMembers(item.g);
+      if (ms.length > 1) return this.makeMulti(ms, item.g);
+    }
+    return item;
+  }
+
+  addToSweep(item) {
+    if (item.kind !== 'shape' && item.kind !== 'orb') return;
+    for (const x of item.g != null ? this.groupMembers(item.g) : [item]) if (!this.sweep.items.includes(x)) { this.sweep.items.push(x); beep(700 + Math.min(600, this.sweep.items.length * 25), 0.03, 0.05, 'sine'); }
+  }
+
+  finishSweep() {
+    const items = this.sweep?.items || [];
+    this.sweep = null;
+    if (!items.length) return;
+    if (items.length === 1) { this.select(items[0]); return; }
+    const gs = new Set(items.map((x) => x.g));
+    const g = gs.size === 1 && items[0].g != null ? items[0].g : null;
+    this.select(this.makeMulti(items, g));
+    this.info(`${items.length} SELECTED${g == null ? '  ·  Group them in the menu' : ''}`, '#a7f070', 1600);
+  }
+
+  toggleGroup() {
+    const it = this.selected;
+    if (it?.kind !== 'multi') return;
+    this.pushUndo();
+    if (it.g != null) { for (const x of it.members) x.g = null; it.g = null; this.info('UNGROUPED', LIGHT, 1200); }
+    else { const g = this.nextGroupId(); for (const x of it.members) x.g = g; it.g = g; this.info(`GROUPED ${it.members.length}`, '#a7f070', 1200); }
+    this.saveDraft();
+    if (this.menu) { this.menu.layout(); this.menu.draw(); }
+  }
+
+  duplicateMany(it) {
+    this.pushUndo();
+    const box = new THREE.Box3();
+    this.world.root.object.updateMatrixWorld(true);
+    for (const x of it.members) box.expandByObject(x.kind === 'orb' ? x.pick[0] : x.entity.object);
+    const off = new THREE.Vector3(0, Math.max(GRID, Math.ceil((box.max.y - box.min.y) / GRID) * GRID), 0);
+    const g = it.g != null ? this.nextGroupId() : null;
+    const copies = it.members.map((x) => {
+      const o = x.entity.object, p = o.position.clone().add(off).toArray();
+      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, m: x.m, g });
+    });
+    this.select(this.makeMulti(copies, g));
+    this.saveDraft();
+  }
+
+  // outlines round everything in a multi-selection (and what a swipe has picked up so far)
+  updateHighlights() {
+    const list = this.mode !== 'edit' ? [] : this.sweep ? this.sweep.items : this.selected?.kind === 'multi' ? this.selected.members : [];
+    const color = this.sweep ? 0xb59cff : 0xa7f070;
+    this.hl ||= [];
+    while (this.hl.length < list.length) {
+      const h = new THREE.Box3Helper(new THREE.Box3(), 0xffffff);
+      h.material.depthTest = false; h.material.transparent = true; h.material.opacity = 0.9; h.material.toneMapped = false;
+      h.renderOrder = 105;
+      this.object.add(h);
+      this.hl.push(h);
+    }
+    this.hl.forEach((h, i) => {
+      const x = list[i];
+      h.visible = !!x;
+      if (x) { h.box.setFromObject(x.kind === 'orb' ? x.pick[0] : x.entity.object); h.material.color.setHex(color); }
+    });
   }
 
   select(it) {
@@ -3156,7 +3270,7 @@ export class MapMaker extends Component {
       else if (i === 1) down = input.getMouseButton(0);
       const pressed = down && !this.trig[i], released = !down && this.trig[i];
       this.trig[i] = down;
-      if (!ray) { L.line.visible = L.dot.visible = false; if (this.drag?.hand === i) this.endDrag(); continue; }
+      if (!ray) { L.line.visible = L.dot.visible = false; if (this.drag?.hand === i) this.endDrag(); if (this.sweep?.hand === i) this.finishSweep(); continue; }
       // dragging on the menu (the colour picker) with this hand's laser
       if (this.laserMenuDrag?.hand === i) {
         if (!down || !this.menu) this.laserMenuDrag = null;
@@ -3174,6 +3288,16 @@ export class MapMaker extends Component {
         this.showLaser(L, ray, this.drag ? this.drag.lastPoint : null, 0xffcd75, vr);
         continue;
       }
+      // swiping: everything the laser passes over while the trigger is held
+      if (this.sweep?.hand === i) {
+        if (!down) this.finishSweep();
+        else {
+          const h = this.aim(ray);
+          if (h?.type === 'item') this.addToSweep(h.item);
+          this.showLaser(L, ray, h?.point || null, 0xb59cff, vr);
+          continue;
+        }
+      }
       const hit = this.aim(ray);
       if (hit?.type === 'menu') menuHover = hit.element?.id || menuHover;
       this.hoverHandle = hit?.type === 'handle' ? hit.handle : this.drag ? this.hoverHandle : null;
@@ -3187,10 +3311,11 @@ export class MapMaker extends Component {
       else if (testing) continue;
       else if (hit?.type === 'handle') this.beginDrag(hit.handle, ray, hit, i);
       else if (hit?.type === 'item') {
-        if (this.selected !== hit.item) this.select(hit.item);
+        const target = this.targetFor(hit.item);
+        if (this.selected !== target) this.select(target);
         // grab the selected thing itself and move it around
         this.beginDrag({ kind: 'free' }, ray, hit, i);
-      } else if (!this.menu) this.select(null);
+      } else if (!this.menu) { this.select(null); this.sweep = { hand: i, items: [] }; }
     }
     if (this.menu && this.menu.laserHover !== menuHover) { this.menu.laserHover = menuHover; }
     if (!vr) this.lasers[0].line.visible = this.lasers[0].dot.visible = false;
@@ -3236,7 +3361,7 @@ export class MapMaker extends Component {
       this.gizmoPicks.push(pick);
       this.handleMeshes.push(handle);
     };
-    const tool = it.kind === 'orb' ? 'move' : it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
+    const tool = it.kind === 'multi' ? this.tool : it.kind === 'orb' ? 'move' : it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
     this.gizmoTool = tool;
     if (tool === 'move') {
       AXES.forEach((a, k) => {
@@ -3339,14 +3464,15 @@ export class MapMaker extends Component {
       if (Math.abs(sy) > 0.2) d.dist = Math.max(0.2 * this.rigScale, d.dist * (1 - sy * this.engine.deltaTime * 1.5));
       const point = ray.origin.clone().addScaledVector(ray.dir, d.dist);
       const pos = d.p0.clone().add(point.clone().sub(d.hit0));
-      if (this.snap) pos.set(snapTo(pos.x, GRID), snapTo(pos.y, GRID), snapTo(pos.z, GRID));
+      if (this.snap && it.kind === 'multi') { const m = pos.sub(d.p0); pos.set(snapTo(m.x, GRID), snapTo(m.y, GRID), snapTo(m.z, GRID)).add(d.p0); }   // a group moves in whole grid steps
+      else if (this.snap) pos.set(snapTo(pos.x, GRID), snapTo(pos.y, GRID), snapTo(pos.z, GRID));
       o.position.copy(pos);
       d.lastPoint = point;
     } else if (h.kind === 'axis') {
       const t = lineParam(d.p0, d.axis, ray);
       if (t === null) return;
-      const pos = d.p0.clone().addScaledVector(d.axis, t - d.t0);
-      if (this.snap) pos.setComponent(h.axis, snapTo(pos.getComponent(h.axis), GRID));
+      const pos = d.p0.clone().addScaledVector(d.axis, this.snap && it.kind === 'multi' ? snapTo(t - d.t0, GRID) : t - d.t0);
+      if (this.snap && it.kind !== 'multi') pos.setComponent(h.axis, snapTo(pos.getComponent(h.axis), GRID));
       o.position.copy(pos);
       d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
     } else if (h.kind === 'ring') {
@@ -3380,6 +3506,7 @@ export class MapMaker extends Component {
       }
       d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
     }
+    if (it.kind === 'multi') this.applyMulti(it);
     d.changed = true;
   }
 
