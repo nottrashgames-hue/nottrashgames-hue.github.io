@@ -38,6 +38,7 @@ const COLORS = ['#c9ced6', '#f4f4f2', '#6b7280', '#2f343d', '#d9434b', '#e8833a'
 const RECENT_KEY = 'canopy.recentColors';
 const KEYS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
 const GRID = 0.25;
+const SHAPES = ['cube', 'sphere', 'pyramid', 'cylinder', 'cone'];
 const UP = new THREE.Vector3(0, 1, 0);
 const AXES = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
 const AXIS_COLORS = [0xff4d5e, 0x5dff7a, 0x4da3ff];
@@ -293,7 +294,7 @@ class MapWorld {
 
   addShape(d) {
     const e = this.scene.createEntity('Shape', this.root);
-    const t = ['cube', 'sphere', 'pyramid'].includes(d.t) ? d.t : 'cube';
+    const t = SHAPES.includes(d.t) ? d.t : 'cube';
     const mr = e.addComponent('MeshRenderer', { shape: t === 'cube' ? 'box' : t, color: d.c || COLORS[0], roughness: 0.9 });
     if (t === 'cube') e.addComponent('BoxCollider');
     else e.addComponent('MeshCollider');
@@ -304,6 +305,7 @@ class MapWorld {
     const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh], g: Number.isInteger(d.g) ? d.g : null };
     this.items.push(it);
     this.setMaterial(it, d.m);
+    this.setOpacity(it, d.o);
     const mv = Array.isArray(d.mv) && d.mv.length === 3 && d.mv.every(Number.isFinite) ? new THREE.Vector3().fromArray(d.mv) : null;
     this.setMotion(it, mv, d.sp);
     return it;
@@ -344,6 +346,22 @@ class MapWorld {
     if (it.fx) this.tintFx(it);
   }
 
+  // How see-through a block is: o = 1 solid ... 0 invisible (still solid to touch). While you build,
+  // an invisible block still shows faintly so you can find it; in a test run and in play it's the real thing.
+  setOpacity(it, o) {
+    if (it.kind !== 'shape') return;
+    it.o = Number.isFinite(Number(o)) ? Math.min(1, Math.max(0, Math.round(Number(o) * 20) / 20)) : 1;
+    this.applyLook(it);
+  }
+
+  applyLook(it) {
+    const shown = this.editing && !this.running ? Math.max(it.o, 0.2) : it.o, mr = it.renderer;
+    if (mr.opacity === shown && mr.castShadow === it.o > 0.6) return;
+    mr.opacity = shown; mr.castShadow = it.o > 0.6;
+    mr.apply();
+    mr.mesh.visible = shown > 0.001;
+  }
+
   // A moving block: mv is where its second point is (from where it sits), sp its top speed in m/s.
   // null = it stays put.
   setMotion(it, mv, sp = it.sp) {
@@ -361,7 +379,7 @@ class MapWorld {
   // physics picks up the new places at the start of the next frame. Each one's entity gets
   // moveDelta (how far it moved this frame) and moveVel (its speed): the player rides on those.
   move(now = worldClock()) {
-    this.running = true;
+    if (!this.running) { this.running = true; for (const it of this.items) if (it.kind === 'shape') this.applyLook(it); }
     for (const it of this.items) {
       if (!it.mv) continue;
       const e = it.entity, o = e.object, first = !it.home;
@@ -379,6 +397,7 @@ class MapWorld {
   stopMoving() {
     if (!this.running) return;
     this.running = false;
+    for (const it of this.items) if (it.kind === 'shape') this.applyLook(it);
     for (const it of this.items) {
       if (it.home) { it.entity.object.position.copy(it.home); it.home = null; }
       if (it.entity.moveVel) { it.entity.moveVel.set(0, 0, 0); it.entity.moveDelta.set(0, 0, 0); }
@@ -543,7 +562,7 @@ class MapWorld {
     const yawOf = (o) => r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y);
     for (const it of this.items) {
       const o = it.entity.object;
-      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
+      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.o < 1 ? { o: it.o } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
       else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
       else if (it.kind === 'orb') (out.orbs ||= []).push({ p: o.position.toArray().map(r3), ...(it.g != null ? { g: it.g } : {}) });
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
@@ -1385,7 +1404,7 @@ class Moderation {
       const net = this.engine.network, L = net.lobby;
       const r = await this.rpc('mod_poll', { p_peer: net.connected && net.id ? String(net.id) : null, p_lobby: L?.code || null, p_map: this.mapId || null, p_after: this.last });
       const was = JSON.stringify([this.admin, this.ban, this.mute]);
-      this.admin = !!r.admin; this.ban = r.ban || null; this.mute = r.mute || null; this.statusAt = performance.now();
+      this.admin = !!r.admin; this.role = r.role || null; this.ban = r.ban || null; this.mute = r.mute || null; this.statusAt = performance.now();
       this.last = Math.max(this.last ?? 0, Number(r.last) || 0);
       if (JSON.stringify([this.admin, this.ban, this.mute]) !== was) this.changed();
       this.applyMute();
@@ -1465,6 +1484,16 @@ class Moderation {
       this.rpc('report_player', { p_peer: peer, p_reason: 'Cheating', p_detail: `Seen moving ${w.speed} m/s (auto)` }).catch(() => { w.reported = false; });
     }
   }
+
+  // Staff (the owner and mods). A mod's tools don't work on staff: only the owner can do that (the
+  // database refuses it either way; this just greys the buttons out).
+  isStaff(id) {
+    if (!id) return false;
+    if ((this.overview?.staff || []).includes(id)) return true;
+    for (const p of this.peers.values()) if (p.id === id && p.admin) return true;
+    return false;
+  }
+  canTouch(id) { return !id || this.role === 'owner' || !this.isStaff(id); }
 
   async loadOverview() {
     if (!this.admin || this._loading) return;
@@ -1596,7 +1625,7 @@ class MapMenu extends TouchPanel {
   // ------------------------------------------------------------------ who's here
   players() {
     const netComp = this.owner?.netComp, prof = this.engine.profile;
-    const list = [{ self: true, name: prof.name, color: prof.color, info: { id: prof.id, admin: this.mod?.admin } }];
+    const list = [{ self: true, name: prof.name, color: prof.color, info: { id: prof.id, admin: this.mod?.admin, role: this.mod?.role } }];
     for (const p of this.net.readyPeers) {
       const peer = String(p.id), info = this.mod?.peers.get(peer) || null, prof2 = netComp?.profiles.get(p.id) || netComp?.profiles.get(peer);
       list.push({ peer, info, name: info?.name || prof2?.name || p.name || 'Player', color: info?.color || prof2?.color || '#ffffff', unverified: !!this.mod?.unverified(peer) });
@@ -1667,8 +1696,9 @@ class MapMenu extends TouchPanel {
       els.push({ id: 'closeserver', label: 'Close this server', icon: 'stop', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 34, half, 24], disabled: !this.net.lobby });
       els.push({ id: 'refresh', label: 'Refresh', icon: 'refresh', color: GREY, rect: [pad + half + 6, top + 34, half, 24] });
       if (o?.mapId) {
-        els.push({ id: 'banthismap', label: o.banned ? 'Unban this map' : 'Ban this map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 64, half, 24] });
-        els.push({ id: 'delthismap', label: 'Delete this map', icon: 'trash', color: RED, rect: [pad + half + 6, top + 64, half, 24] });
+        const locked = !this.mod?.canTouch(o.authorId);
+        els.push({ id: 'banthismap', label: o.banned ? 'Unban this map' : 'Ban this map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 64, half, 24], disabled: locked });
+        els.push({ id: 'delthismap', label: 'Delete this map', icon: 'trash', color: RED, rect: [pad + half + 6, top + 64, half, 24], disabled: locked });
       }
       return;
     }
@@ -1679,8 +1709,8 @@ class MapMenu extends TouchPanel {
       const n = this.page * per + i, y = top + i * rh;
       if (this.sub === 'reports') els.push({ id: 'rep:' + n, n, rect: [pad - 4, y, W - pad * 2 + 8, rh - 2], invisible: true });
       else if (this.sub === 'maps') els.push({ id: 'mapr:' + n, n, rect: [pad - 4, y, W - pad * 2 + 8, rh - 2], invisible: true });
-      else if (this.sub === 'bans') els.push({ id: 'lift:' + n, n, label: item.s ? (item.s.kind === 'ban' ? 'Unban' : 'Unmute') : 'Unban', color: GREY, rect: [W - pad - 50, y + 3, 50, 15] });
-      else if (this.sub === 'times') els.push({ id: 'deltime:' + n, n, label: 'Delete', icon: 'trash', color: mix(RED, PALETTE.slate, 0.3), rect: [W - pad - 52, y + 1.5, 52, 15] });
+      else if (this.sub === 'bans') els.push({ id: 'lift:' + n, n, label: item.s ? (item.s.kind === 'ban' ? 'Unban' : 'Unmute') : 'Unban', color: GREY, rect: [W - pad - 50, y + 3, 50, 15], disabled: !this.mod?.canTouch(item.s ? item.s.player_id : item.m?.author_id) });
+      else if (this.sub === 'times') els.push({ id: 'deltime:' + n, n, label: 'Delete', icon: 'trash', color: mix(RED, PALETTE.slate, 0.3), rect: [W - pad - 52, y + 1.5, 52, 15], disabled: !this.mod?.canTouch(item.player_id) });
     });
     if (pages > 1) this.pager(els, W, H, pad, pages);
   }
@@ -1695,17 +1725,17 @@ class MapMenu extends TouchPanel {
       back('Cancel');
     } else if (v.type === 'player') {
       const t = v.target, here = !!(t.peer && this.net.peers.get(t.peer)), known = !!t.id;
-      const ban = this.sanctionOf(t.id, 'ban'), mute = this.sanctionOf(t.id, 'mute');
+      const ban = this.sanctionOf(t.id, 'ban'), mute = this.sanctionOf(t.id, 'mute'), locked = !this.mod?.canTouch(t.id);
       const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 24] }));
       row(70, [
-        { id: 'kick', label: 'Kick', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), disabled: !known },
-        { id: 'tpme', label: 'TP to me', icon: 'pin', color: GREY, disabled: !known || !this.net.lobby },
+        { id: 'kick', label: 'Kick', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), disabled: !known || locked },
+        { id: 'tpme', label: 'TP to me', icon: 'pin', color: GREY, disabled: !known || !this.net.lobby || locked },
         { id: 'tpthem', label: 'TP to them', icon: 'person', color: GREY, disabled: !here && !t.online },
       ]);
       row(100, [
-        mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: !known },
-        ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: !known },
-        { id: 'deltimes', label: 'Delete times', icon: 'trash', color: GREY, disabled: !known || !this.owner?.rows?.some((r) => r.player_id === t.id) },
+        mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute, disabled: locked } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: !known || locked },
+        ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban, disabled: locked } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: !known || locked },
+        { id: 'deltimes', label: 'Delete times', icon: 'trash', color: GREY, disabled: !known || locked || !this.owner?.rows?.some((r) => r.player_id === t.id) },
       ]);
       back();
     } else if (v.type === 'sanction') {
@@ -1736,22 +1766,23 @@ class MapMenu extends TouchPanel {
         els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 50, 24, 13], disabled: this.vpage >= pages - 1 });
       }
       const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 22] }));
+      const locked = !this.mod?.canTouch(v.type === 'repdetail' ? g.id : g.author_id);
       if (v.type === 'repdetail') {
         const ban = this.sanctionOf(g.id, 'ban'), mute = this.sanctionOf(g.id, 'mute');
         row(H - pad - 22 - 28, [
           { id: 'jointhem', label: 'Join them', icon: 'person', color: mix(GREEN, PALETTE.slate, 0.3), disabled: !g.online },
-          mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3) },
-          ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED },
+          mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute, disabled: locked } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: locked },
+          ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban, disabled: locked } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: locked },
         ]);
       } else {
         row(H - pad - 22 - 28, [
           { id: 'gomap', label: 'Go to map', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.3), disabled: g.id === this.owner?.mapId },
-          { id: g.banned ? 'unbanmap' : 'banmap', label: g.banned ? 'Unban map' : 'Ban map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25) },
-          { id: 'delmap', label: 'Delete map', icon: 'trash', color: RED },
+          { id: g.banned ? 'unbanmap' : 'banmap', label: g.banned ? 'Unban map' : 'Ban map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), disabled: locked },
+          { id: 'delmap', label: 'Delete map', icon: 'trash', color: RED, disabled: locked },
         ]);
       }
       back();
-      els.push({ id: 'dismiss', label: 'Dismiss reports', icon: 'check', color: GREY, rect: [pad + half + 8, by, half, 22] });
+      els.push({ id: 'dismiss', label: 'Dismiss reports', icon: 'check', color: GREY, rect: [pad + half + 8, by, half, 22], disabled: locked });
     } else if (v.type === 'confirm') {
       back('Cancel');
       els.push({ id: 'yes', label: v.yes || 'Yes', icon: v.icon, color: RED, rect: [pad + half + 8, by, half, 22] });
@@ -1817,7 +1848,7 @@ class MapMenu extends TouchPanel {
       x += this.text(p.name, x, cy, { size: 5.2, weight: 700, maxWidth: p.self ? 140 : 96 }) + 5;
       const tag = (label, color) => { x += this.text(label, x, cy, { size: 3.8, weight: 700, color }) + 5; };
       if (p.self) tag('YOU', LIGHT);
-      if (p.info?.admin) tag('ADMIN', YELLOW);
+      if (p.info?.admin) tag(p.info.role === 'owner' ? 'OWNER' : p.info.role === 'mod' ? 'MOD' : 'STAFF', YELLOW);
       if (p.info?.muted) tag('MUTED', ORANGE);
       if (p.info?.banned) tag('BANNED', BAN_RED);
       if (p.unverified) tag('UNVERIFIED', BAN_RED);
@@ -1889,6 +1920,7 @@ class MapMenu extends TouchPanel {
       const left = (s) => fmtLeft(s.left === null ? null : Math.max(0, s.left - (now - this.mod.overviewAt) / 1000));
       const status = !t.id ? 'Not verified yet: wait a few seconds' : ban ? `Banned  ·  ${left(ban)}` : mute ? `Muted  ·  ${left(mute)}` : info?.muted ? 'Muted' : t.peer ? 'On this server' : where(t.online);
       this.text(status, pad, 56, { size: 4.4, weight: 600, color: ban ? BAN_RED : mute || info?.muted ? ORANGE : LIGHT });
+      if (t.id && !this.mod?.canTouch(t.id)) this.text('Staff: only the owner can use these on them', pad, 136, { size: 4.4, weight: 600, color: YELLOW });
     } else if (v.type === 'sanction') {
       this.text(`${v.kind === 'ban' ? 'Ban' : 'Mute'} ${v.target.name}`, pad, 34, { size: 6.5, weight: 700, maxWidth: W - 60 });
       ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, pad, 68, W - pad * 2, 18, 5); ctx.fill();
@@ -2068,7 +2100,7 @@ export class SpeedrunMap extends Component {
       const m = rows?.[0];
       if (!m) throw new Error('This map no longer exists');
       if (!this.world) return;   // left meanwhile
-      this.title = m.title; this.author = m.author; this.banned = !!m.banned;
+      this.title = m.title; this.author = m.author; this.authorId = m.author_id || null; this.banned = !!m.banned;
       this.world.load(m.scene);
       this.mod.platSpeed = Math.min(MOVE_MAX, this.world.maxSpeed);
       if (this.world.markers.spawn) this.world.markers.spawn.entity.active = false;
@@ -2460,9 +2492,9 @@ class MakerMenu extends TouchPanel {
     }
     if (this.page === 'build') {
       // shapes
-      const tw = (iw - 10) / 3;
-      [{ id: 'add:cube', label: 'Cube', icon: 'cube' }, { id: 'add:sphere', label: 'Sphere', icon: 'sphere' }, { id: 'add:pyramid', label: 'Pyramid', icon: 'pyramid' }]
-        .forEach((t, i) => els.push({ ...t, tile: true, color: GREY, rect: [x0 + i * (tw + 5), 47, tw, 42] }));
+      const tw = (iw - 16) / 5;
+      [['cube', 'Cube'], ['sphere', 'Sphere'], ['pyramid', 'Pyramid'], ['cylinder', 'Cylinder'], ['cone', 'Cone']]
+        .forEach(([t, label], i) => els.push({ id: 'add:' + t, label, icon: t, tile: true, color: GREY, rect: [x0 + i * (tw + 4), 47, tw, 42] }));
       // colour: the spectrum, greys, and your last 5 colours
       const cy = 107, ch = 38;
       els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [x0, cy, 172, ch] });
@@ -2479,7 +2511,8 @@ class MakerMenu extends TouchPanel {
       ], x0, x1, 4);
       // materials: only for selected blocks
       if (m.selShapes.length) {
-        row(207, 26, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x1, 4);
+        row(207, 26, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x0 + 186, 4);
+        els.push({ id: 'clear', drag: true, clear: true, rect: [x0 + 191, 207, x1 - x0 - 191, 26] });
       }
     } else if (this.page === 'map') {
       // the name: tap to rename
@@ -2561,10 +2594,11 @@ class MakerMenu extends TouchPanel {
       this.caption('Recent', x0 + 197, 101);
       this.caption('Edit', x0, 157);
       this.caption('Materials', x0, 201);
+      if (m.selShapes.length) this.caption('See-through', x0 + 191, 201);
       if (!m.selShapes.length) {
         ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
         roundRect(ctx, x0 + 0.5, 207.5, x1 - x0 - 1, 25, 7); ctx.stroke(); ctx.restore();
-        this.text('Select a block to make it slippery, bouncy or a respawn block', (x0 + x1) / 2, 220, { size: 3.9, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 - 12 });
+        this.text('Select a block to give it a material or make it see-through', (x0 + x1) / 2, 220, { size: 3.9, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 - 12 });
       }
       hint(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select (hold in the air and swipe for many)  ·  X undo' : 'WASD to fly  ·  click to select (hold in the air and swipe for many)  ·  Z undo');
     } else if (this.page === 'map') {
@@ -2634,6 +2668,7 @@ class MakerMenu extends TouchPanel {
       }
       if (e.spectrum || e.greys) { this.drawSpectrum(e, m); continue; }
       if (e.slider) { this.drawSlider(e, m); continue; }
+      if (e.clear) { this.drawClear(e, m); continue; }
       if (e.preset) { const on = m.moveSpeed === e.preset; this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.18) : GREY }); continue; }
       if (e.swatch) { this.drawSwatch(e, m); continue; }
       if (e.tile) { this.drawTile(e, m); continue; }
@@ -2754,6 +2789,24 @@ class MakerMenu extends TouchPanel {
     const kx = x + 2 + (w - 4) * k;
     ctx.fillStyle = '#ffffff'; roundRect(ctx, kx - 1.6, y + 3, 3.2, h - 6, 1.6); ctx.fill();
     this.text(`${v.toFixed(1)} m/s`, x + w / 2, y + h / 2 + 0.5, { size: 6, weight: 700, align: 'center' });
+  }
+
+  // how see-through the selected block is: solid on the left, invisible on the right
+  drawClear(e, m) {
+    const [x, y, w, h] = e.rect, { ctx } = this, o = m.selOpacity, k = 1 - o;
+    this.box(x, y, w, h, { fill: this.background, inset: true, radius: 7 });
+    ctx.save();
+    roundRect(ctx, x + 2, y + 2, w - 4, h - 4, 5.5); ctx.clip();
+    for (let cx = 0; cx < w; cx += 4) for (let cy = 0; cy < h; cy += 4) if (((cx + cy) / 4) % 2 === 0) { ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(x + cx, y + cy, 4, 4); }
+    const g = ctx.createLinearGradient(x, 0, x + w, 0);
+    const c = m.selShapes[0]?.c || '#c9ced6';
+    g.addColorStop(0, c); g.addColorStop(1, c + '00');
+    ctx.fillStyle = g; ctx.fillRect(x + 2, y + 2, w - 4, h - 4);
+    ctx.restore();
+    const kx = x + 3 + (w - 6) * k;
+    ctx.fillStyle = '#ffffff'; roundRect(ctx, kx - 1.6, y + 3, 3.2, h - 6, 1.6); ctx.fill();
+    const label = o >= 1 ? 'Solid' : o <= 0 ? 'Invisible' : `${Math.round(k * 100)}%`;
+    this.text(label, x + w / 2, y + h / 2 + 0.5, { size: 4.6, weight: 700, align: 'center' });
   }
 
   // a little picture of the path: where it is now, moving at its real speed
@@ -3174,6 +3227,11 @@ export class MapMaker extends Component {
 
   // colour picked on the spectrum / greys (dragged: start = first touch)
   menuDrag(e, x, y, start) {
+    if (e.clear) {
+      const [rx, , rw] = e.rect;
+      this.setOpacity(1 - THREE.MathUtils.clamp((x - rx - 3) / (rw - 6), 0, 1), start);
+      return;
+    }
     if (e.slider) {
       const [rx, , rw] = e.rect;
       this.setSpeed(MOVE_MIN + THREE.MathUtils.clamp((x - rx) / rw, 0, 1) * (MOVE_MAX - MOVE_MIN), start);
@@ -3325,7 +3383,7 @@ export class MapMaker extends Component {
     this.pushUndo();
     const o = it.entity.object;
     const off = new THREE.Vector3(0, Math.max(GRID, o.scale.y), 0);
-    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c, m: it.m, mv: it.mv?.toArray(), sp: it.sp });
+    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c, m: it.m, o: it.o, mv: it.mv?.toArray(), sp: it.sp });
     this.select(copy);
     this.saveDraft();
   }
@@ -3346,6 +3404,19 @@ export class MapMaker extends Component {
   get selShapes() {
     const it = this.selected;
     return !it ? [] : it.kind === 'multi' ? it.members.filter((x) => x.kind === 'shape') : it.kind === 'shape' ? [it] : it.kind === 'pathEnd' ? it.owners : [];
+  }
+
+  get selOpacity() { return this.selShapes[0]?.o ?? 1; }
+
+  setOpacity(v, start = true) {
+    const shapes = this.selShapes;
+    if (!shapes.length) return;
+    const o = Math.min(1, Math.max(0, Math.round(v * 20) / 20));
+    if (shapes.every((x) => x.o === o)) return;
+    if (start) this.pushUndo();
+    for (const x of shapes) this.world.setOpacity(x, o);
+    clearTimeout(this._clearSave);
+    this._clearSave = setTimeout(() => this.saveDraft(), 300);
   }
 
   // ------------------------------------------------------------------ moving blocks
@@ -3500,7 +3571,7 @@ export class MapMaker extends Component {
     const g = it.g != null ? this.nextGroupId() : null;
     const copies = it.members.map((x) => {
       const o = x.entity.object, p = o.position.clone().add(off).toArray();
-      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, m: x.m, g, mv: x.mv?.toArray(), sp: x.sp });
+      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, m: x.m, o: x.o, g, mv: x.mv?.toArray(), sp: x.sp });
     });
     this.select(this.makeMulti(copies, g));
     this.saveDraft();
