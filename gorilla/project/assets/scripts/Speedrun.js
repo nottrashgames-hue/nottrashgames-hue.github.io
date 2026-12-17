@@ -838,6 +838,7 @@ export class MapBrowser extends TouchPanel {
       this.scrollTo(this.scrollTarget + e.deltaY * (e.deltaMode === 1 ? 12 : 0.25));
     };
     window.addEventListener('wheel', this._onWheel, { passive: true });
+    this.ship = new ShipHost(this);
     const want = window.canopyOpenBrowser;
     window.canopyOpenBrowser = false;
     if (want) this.show(want === 'mine' ? 'mine' : 'all');
@@ -870,6 +871,7 @@ export class MapBrowser extends TouchPanel {
   }
 
   update(dt) {
+    this.ship?.update(dt);
     if (!this.open) return;
     super.update(dt);
     const sec = dt > 1 ? dt / 1000 : dt || 1 / 60;
@@ -945,7 +947,7 @@ export class MapBrowser extends TouchPanel {
     ];
   }
 
-  onDetach() { for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
+  onDetach() { this.ship?.dispose(); for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
 
   async fetch() {
     this.saved = LocalMaps.all();
@@ -1479,7 +1481,7 @@ class Moderation {
     this.changed();
     return on;
   }
-  silenced(peer) { const i = this.peers.get(peer); return !!(i?.muted || i?.banned) || this.isMuted(peer) || this.unverified(peer); }
+  silenced(peer) { const i = this.peers.get(peer); return !!(i?.muted || i?.banned) || this.isMuted(peer) || this.unverified(peer) || !!this.engine.friends?.isBlocked(i?.id); }
   hidden(peer) { return !!this.peers.get(peer)?.banned || this.unverified(peer); }
   // on the server for a while but never checked in with the game's database (a modified or very old
   // copy of the game, e.g. dodging a ban): hidden and silent
@@ -1539,6 +1541,248 @@ class Moderation {
     setTimeout(() => this.refreshPeers(), 1200);
     return r;
   }
+}
+
+// ================================================================= friends
+// Your friends, friend requests, blocks and notifications (Supabase: friends_poll and co.). One per
+// game, kept across scenes. It checks in every few seconds while the game is open: that's what makes
+// you show as online to your friends (unless you picked "Show me as offline").
+const NOTE_POP_KEY = 'canopy.friendNotePopped', NOTE_READ_KEY = 'canopy.friendNoteRead';
+export function getFriends(engine) { return (engine.friends ||= new Friends(engine)); }
+
+class Friends {
+  constructor(engine) {
+    this.engine = engine;
+    this.me = { appear_offline: false, joinable: true };
+    this.friends = []; this.requests = []; this.sent = new Set(); this.blocked = []; this.notes = [];
+    this.loaded = false; this.error = ''; this.version = 0;
+    this.place = 'ship';               // ship, map or maker: what your friends see
+    this.queue = [];                   // notifications waiting to pop up
+    this.search = { q: '', results: [], busy: false, error: '', seq: 0 };
+    const num = (k) => { const v = Number(localStorage.getItem(k)); return Number.isFinite(v) && v > 0 ? v : null; };
+    this.popped = num(NOTE_POP_KEY);   // null: first time on this device (old notifications don't pop up)
+    this.read = num(NOTE_READ_KEY) || 0;
+    this._t = 99;
+    this._timer = setInterval(() => this.tick(), 1000);
+  }
+
+  changed() { this.version++; }
+  tick() { if (document.hidden) return; if (++this._t >= 8) { this._t = 0; this.poll(); } }
+  soon() { this._t = 99; }
+
+  async rpc(name, args = {}) {
+    await this.engine.cloud.ready;
+    if (!this.engine.cloud.enabled) throw new Error('Offline');
+    const p = await ensureProfileOnline(this.engine);
+    return this.engine.cloud.rpc(name, { p_id: p.id, p_secret: p.secret, ...args });
+  }
+
+  async poll() {
+    if (this.busy) { this.again = true; return; }
+    this.busy = true;
+    try {
+      this.apply(await this.rpc('friends_poll', { p_place: this.place }));
+      this.loaded = true; this.error = '';
+    } catch (err) {
+      this.error = err.message;
+    } finally {
+      this.busy = false; this.changed();
+      if (this.again) { this.again = false; this.poll(); }
+    }
+  }
+
+  apply(r) {
+    this.me = r?.me || this.me;
+    this.friends = r?.friends || []; this.requests = r?.requests || []; this.sent = new Set(r?.sent || []);
+    this.blocked = r?.blocked || []; this.notes = r?.notes || [];
+    const top = this.notes.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
+    if (this.popped === null) this.popped = top;
+    else {
+      const now = performance.now();
+      for (const n of [...this.notes].reverse()) {
+        if (Number(n.id) <= this.popped) continue;
+        if (n.kind === 'request' && !this.requests.some((q) => q.id === n.other)) continue;   // already answered
+        this.queue.push({ ...n, got: now });
+      }
+    }
+    this.popped = Math.max(this.popped, top);
+    try { localStorage.setItem(NOTE_POP_KEY, String(this.popped)); } catch { /* full */ }
+  }
+
+  // the next notification to pop up (ones that waited too long are dropped)
+  nextPopup() {
+    const now = performance.now();
+    while (this.queue.length && now - this.queue[0].got > 20000) this.queue.shift();
+    return this.queue.shift() || null;
+  }
+
+  // the Notifications tab: friend requests waiting for you, then who accepted yours
+  get items() {
+    return [...this.requests.map((r) => ({ type: 'request', ...r })), ...this.notes.filter((n) => n.kind === 'accepted').map((n) => ({ type: 'accepted', id: n.other, name: n.name, color: n.color, at: n.at, nid: Number(n.id) }))];
+  }
+  get unread() { return this.requests.length + this.notes.filter((n) => n.kind === 'accepted' && Number(n.id) > this.read).length; }
+  markRead() {
+    const top = this.notes.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
+    if (top <= this.read) return;
+    this.read = top;
+    try { localStorage.setItem(NOTE_READ_KEY, String(top)); } catch { /* full */ }
+    this.changed();
+  }
+
+  friend(id) { return this.friends.find((f) => f.id === id) || null; }
+  // a player's published maps: { list (null while loading), error }
+  mapsOf(id) {
+    this._maps ||= new Map();
+    let m = this._maps.get(id);
+    if (!m) this._maps.set(id, (m = { list: null, error: '', at: -Infinity, busy: false }));
+    if (!m.busy && performance.now() - m.at > 60000) {
+      m.busy = true;
+      this.engine.cloud.rpc('list_my_maps', { p_player: id })
+        .then((r) => { m.list = r || []; m.error = ''; })
+        .catch((err) => { m.error = err.message; if (!m.list) m.list = null; })
+        .finally(() => { m.busy = false; m.at = performance.now(); this.changed(); });
+    }
+    return m;
+  }
+  isBlocked(id) { return !!id && this.blocked.some((b) => b.id === id); }
+  canJoin(f) { return !!(f?.online && f.joinable && f.where?.map); }
+
+  // ---------------------------------------------------------------- actions (then check again)
+  async request(id) {
+    const r = await this.rpc('friend_request', { p_target: id });
+    if (r === 'sent') this.sent.add(id); else this.requests = this.requests.filter((q) => q.id !== id);
+    this.changed(); this.poll();
+    return r;
+  }
+  async respond(id, accept) {
+    const r = await this.rpc('friend_respond', { p_from: id, p_accept: accept });
+    this.requests = this.requests.filter((q) => q.id !== id); this.changed(); this.poll();
+    return r;
+  }
+  async unfriend(id) {
+    await this.rpc('unfriend', { p_target: id });
+    this.friends = this.friends.filter((f) => f.id !== id); this.changed(); this.poll();
+  }
+  async block(id, on) {
+    await this.rpc('set_block', { p_target: id, p_block: on });
+    if (on) { this.friends = this.friends.filter((f) => f.id !== id); this.requests = this.requests.filter((q) => q.id !== id); }
+    else this.blocked = this.blocked.filter((b) => b.id !== id);
+    this.search.results = this.search.results.filter((x) => x.id !== id);
+    this.changed(); this.poll();
+    this.engine.mod?.changed();
+  }
+  async setting(args) {
+    this.me = await this.rpc('set_friend_settings', args) || this.me;
+    this.changed();
+  }
+  async find(q) {
+    const s = this.search, seq = ++s.seq;
+    s.q = q; s.busy = true; s.error = ''; this.changed();
+    try {
+      const r = q.trim() ? await this.rpc('search_players', { p_query: q }) : [];
+      if (seq === s.seq) s.results = r || [];
+    } catch (err) { if (seq === s.seq) { s.results = []; s.error = err.message; } }
+    finally { if (seq === s.seq) { s.busy = false; this.changed(); } }
+  }
+}
+
+// What a friend is doing, for their row and their profile.
+function friendStatus(f) {
+  if (!f?.online) return ['Offline', LIGHT];
+  if (f.where?.map) return [`Playing ${f.where.title || 'a map'}`, GREEN];
+  return [{ ship: 'On the spaceship', maker: 'Building a map', map: 'In a map' }[f.place] || 'Online', GREEN];
+}
+
+// ================================================================= the friend pop-up
+// A friend request or an accepted request, at the top of your view for 3 seconds.
+class FriendPopup {
+  constructor(player) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 760; this.canvas.height = 150;
+    this.ctx = this.canvas.getContext('2d');
+    this.tex = new THREE.CanvasTexture(this.canvas); this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.24 * 150 / 760), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, fog: false }));
+    this.mesh.renderOrder = 999;
+    this.mesh.position.set(0, 0.085, -0.45);
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    this.player = player;
+    this.cur = null;
+  }
+  attach() {
+    const cam = this.player?.camComp?.camera;
+    if (cam && this.mesh.parent !== cam) cam.add(this.mesh);
+  }
+  update(friends) {
+    this.attach();
+    const now = performance.now();
+    if (this.cur && now < this.cur.until) return;
+    const n = friends?.nextPopup();
+    if (!n) { if (this.cur) { this.cur = null; this.mesh.visible = false; } return; }
+    this.cur = { ...n, until: now + 3000 };
+    this.draw(n);
+    this.mesh.visible = true;
+  }
+  draw(n) {
+    const { ctx, canvas } = this, W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    const x = 6, y = 6, w = W - 12, h = H - 12;
+    ctx.fillStyle = 'rgba(12,14,18,0.9)'; roundRect(ctx, x, y, w, h, 30); ctx.fill();
+    ctx.strokeStyle = n.kind === 'accepted' ? GREEN : YELLOW; ctx.lineWidth = 5; roundRect(ctx, x + 2.5, y + 2.5, w - 5, h - 5, 28); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x + 62, H / 2, 30, 0, Math.PI * 2); ctx.fillStyle = n.color || '#ffffff'; ctx.fill();
+    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.stroke();
+    const tx = x + 118, maxW = w - 140;
+    const s1 = Math.min(5.2, PixelFont.fit(n.name || 'Player', maxW, 40, 12, 700));
+    PixelFont.draw(ctx, n.name || 'Player', tx, H / 2 - 22, { scale: s1, color: '#ffffff', weight: 700 });
+    const line = n.kind === 'accepted' ? 'accepted your friend request' : 'sent you a friend request';
+    const s2 = Math.min(3.6, PixelFont.fit(line, maxW, 30, 12, 600));
+    PixelFont.draw(ctx, line, tx, H / 2 + 24, { scale: s2, color: n.kind === 'accepted' ? '#9fe8b8' : '#ffe08a', weight: 600 });
+    this.tex.needsUpdate = true;
+  }
+  dispose() { this.mesh.removeFromParent(); this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.tex.dispose(); }
+}
+
+// ================================================================= the spaceship's menu
+// The same menu as in maps (menu button / Y, desktop M or Tab), with Profile, Notifications and
+// Friends. Run by the Map Browser, which is always on the spaceship.
+class ShipHost {
+  constructor(browser) {
+    this.engine = browser.engine; this.scene = browser.scene;
+    this.isShip = true; this.menu = null; this.mod = null; this.lastTab = 'profile';
+    this.friends = getFriends(this.engine);
+    this.friends.place = 'ship'; this.friends.soon();
+  }
+  update() {
+    const p = (this.player ||= findComp(this.scene, 'GorillaPlayer'));
+    if (!p || !p._started) return;
+    this.popup ||= new FriendPopup(p);
+    if (this.menuPressed()) this.toggleMenu();
+    if (this.menu) this.placeMenu();
+    this.popup.update(this.friends);
+  }
+  menuPressed() { return SpeedrunMap.prototype.menuPressed.call(this); }
+  toggleMenu() {
+    SpeedrunMap.prototype.toggleMenu.call(this);
+    if (this.menu) { this.menu.setTab(this.lastTab); }
+  }
+  closeMenu() { if (this.menu) this.lastTab = this.menu.tab; SpeedrunMap.prototype.closeMenu.call(this); }
+  placeMenu(panel = this.menu) { SpeedrunMap.prototype.placeMenu.call(this, panel); }
+  // a friend's server: load their map and join it
+  joinFriend(f) {
+    const w = f?.where;
+    if (!w?.map) { this.menu?.say(f?.place === 'maker' ? 'They are building a map' : 'They are on the spaceship', LIGHT); return; }
+    this.playMap(w.map, w.title, w.lobby);
+  }
+  // a map from someone's profile (a public server on it), or a given server
+  playMap(id, title, code = null) {
+    if (this.leaving) return;
+    this.leaving = true;
+    this.closeMenu();
+    window.canopyJoin = { code: code || null, pos: null };
+    pickMap({ id, title: title || 'Map', author: '' });
+    setTimeout(() => this.engine.loadScene(SCENES.play).catch((err) => { this.leaving = false; console.error(err.message); }), 150);
+  }
+  dispose() { this.closeMenu(); this.popup?.dispose(); }
 }
 
 // ================================================================= the ban screen
@@ -1610,6 +1854,12 @@ class MapMenu extends TouchPanel {
     this.reticle.renderOrder = 901;
     // desktop: type a ban reason on the keyboard too
     this._onKey = (e) => {
+      if (this.view?.type === 'search') {
+        if (e.key === 'Backspace') this.typeSearch(null);
+        else if (e.key.length === 1 && /[A-Za-z0-9 _.\-]/.test(e.key)) this.typeSearch(e.key);
+        else return;
+        e.preventDefault(); return;
+      }
       if (this.view?.type !== 'sanction') return;
       if (e.key === 'Backspace') this.view.reason = this.view.reason.slice(0, -1);
       else if (e.key.length === 1 && this.view.reason.length < 120) this.view.reason += e.key;
@@ -1619,17 +1869,19 @@ class MapMenu extends TouchPanel {
     window.addEventListener('keydown', this._onKey);
   }
 
-  onDetach() { window.removeEventListener('keydown', this._onKey); super.onDetach(); }
+  onDetach() { window.removeEventListener('keydown', this._onKey); clearTimeout(this._searchT); super.onDetach(); }
 
   get mod() { return this.owner?.mod || null; }
   get net() { return this.engine.network; }
-  get typing() { return this.view?.type === 'sanction'; }
+  get typing() { return this.view?.type === 'sanction' || this.view?.type === 'search'; }
   say(text, color = GREEN) { this.toast = { text, color, until: performance.now() + 2800 }; this.layout(); this.draw(); }
   go(view) { this.view = view; this.vpage = 0; this.layout(); this.draw(); }
   setTab(t) {
     this.tab = t; this.view = null; this.page = 0;
     if (t === 'admin') this.mod?.loadOverview();
     if (t === 'players') this.mod?.refreshPeers();
+    if (t === 'notes') this.friends?.markRead();
+    if (t === 'profile' || t === 'notes' || t === 'friends') this.friends?.poll();
     this.layout(); this.draw();
   }
   async run(fn, done) {
@@ -1646,6 +1898,9 @@ class MapMenu extends TouchPanel {
     let key = `${this.mod?.version}|${this.net.readyPeers.length}|${this.toast && this.toast.until > now}`;
     if (this.tab === 'map' && o?.clock?.running) key += '|' + Math.floor(o.clock.elapsed / 100);
     if (this.tab === 'admin' || this.view?.type === 'player') key += '|' + Math.floor(now / 1000);
+    key += '|' + (this.friends?.version ?? '');
+    if (this.view?.type === 'search') key += '|' + Math.floor(now / 500);
+    if (this.tab === 'notes' && !this.view && this.friends?.unread) this.friends.markRead();
     if (key !== this._key) { this._key = key; this.layout(); this.draw(); }
     if (this.tab === 'admin' && now - (this.mod?.overviewAt || 0) > 10000) this.mod?.loadOverview();
   }
@@ -1665,13 +1920,18 @@ class MapMenu extends TouchPanel {
   // ------------------------------------------------------------------ layout
   layout() {
     const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
-    const tabs = [['map', 'Map', 'map'], ['players', `Players ${this.net.readyPeers.length + 1}`, 'person']];
-    if (this.mod?.admin) tabs.push(['admin', 'Admin', 'gear']);
-    tabs.forEach(([id, label, icon], i) => els.push({ id: 'tab:' + id, label, icon, color: GREY, selected: this.tab === id, rect: [pad + i * 79, 9, 74, 18] }));
+    const tabs = this.tabList(), gap = 4, room = W - pad * 2 - 22 - 6 - gap * (tabs.length - 1), ts = 5.4 / PixelFont.CAP;
+    const want = tabs.map(([, label, icon]) => Math.max(icon ? 74 : 0, PixelFont.measure(label, ts, 600) + 16 + (icon ? 13 : 0)));
+    const k = Math.min(1, room / want.reduce((a, b) => a + b, 0));
+    let tx = pad;
+    tabs.forEach(([id, label, icon], i) => { const w = want[i] * k; els.push({ id: 'tab:' + id, label, icon, color: GREY, selected: this.tab === id, rect: [tx, 9, w, 18] }); tx += w + gap; });
     els.push({ id: 'close', icon: 'close', color: GREY, rect: [W - pad - 22, 9, 22, 18] });
     if (this.view) this.layoutView(els, W, H, pad);
     else if (this.tab === 'map') this.layoutMap(els, W, H, pad);
     else if (this.tab === 'players') this.layoutPlayers(els, W, H, pad);
+    else if (this.tab === 'profile') this.layoutProfile(els, W, H, pad);
+    else if (this.tab === 'notes') this.layoutNotes(els, W, H, pad);
+    else if (this.tab === 'friends') this.layoutFriends(els, W, H, pad);
     else this.layoutAdmin(els, W, H, pad);
     if (this.busy) for (const e of els) if (!e.id.startsWith('tab:') && e.id !== 'close') e.disabled = true;
     this.elements = els;
@@ -1744,6 +2004,7 @@ class MapMenu extends TouchPanel {
   }
 
   layoutView(els, W, H, pad) {
+    if (['friend', 'search', 'blocked'].includes(this.view.type)) { this.layoutSocialView(els, W, H, pad); return; }
     const v = this.view, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, by = H - pad - 22;
     const back = (label = 'Back') => els.push({ id: 'vback', label, icon: 'back', color: GREY, rect: [pad, by, half, 22] });
     if (v.type === 'report' || v.type === 'mapreport') {
@@ -1823,8 +2084,18 @@ class MapMenu extends TouchPanel {
     if (this.view) this.drawView(ctx, W, H, pad);
     else if (this.tab === 'map') this.drawMap(ctx, W, H, pad);
     else if (this.tab === 'players') this.drawPlayers(ctx, W, H, pad);
+    else if (this.tab === 'profile') this.drawProfile(ctx, W, H, pad);
+    else if (this.tab === 'notes') this.drawNotes(ctx, W, H, pad);
+    else if (this.tab === 'friends') this.drawFriends(ctx, W, H, pad);
     else this.drawAdmin(ctx, W, H, pad);
     for (const e of this.elements) if (!e.invisible) this.drawButton(e, { disabled: e.disabled, selected: e.selected });
+    // how many notifications you haven't seen, on the Notifications tab
+    const unread = this.friends?.unread || 0, nt = this.elements.find((e) => e.id === 'tab:notes');
+    if (unread && nt) {
+      const [x, y, w] = nt.rect, label = unread > 9 ? '9+' : String(unread), bx = x + w - 2, by = y + 1;
+      this.dot(ctx, bx, by, RED, 5);
+      this.text(label, bx, by + 0.3, { size: 3.6, weight: 700, align: 'center' });
+    }
     if (this._pages > 1 && this.elements.some((e) => e.id === 'prev')) this.text(`${this.page + 1} / ${this._pages}`, W / 2, H - pad - 8, { size: 4.4, weight: 600, align: 'center', color: LIGHT });
     const t = this.toast;
     if (t && t.until > performance.now()) {
@@ -1937,6 +2208,7 @@ class MapMenu extends TouchPanel {
   }
 
   drawView(ctx, W, H, pad) {
+    if (['friend', 'search', 'blocked'].includes(this.view.type)) { this.drawSocialView(ctx, W, H, pad); return; }
     const v = this.view;
     if (v.type === 'report' || v.type === 'mapreport') {
       this.text(v.type === 'report' ? `Report ${v.name}` : `Report ${this.owner?.title || 'this map'}`, pad, 42, { size: 7, weight: 700, maxWidth: W - 30 });
@@ -1984,11 +2256,300 @@ class MapMenu extends TouchPanel {
     });
   }
 
+  // ------------------------------------------------------------------ profile, notifications, friends
+  get friends() { return this.owner?.friends || null; }
+
+  tabList() {
+    if (this.owner?.isShip) return [['profile', 'Profile', 'person'], ['notes', 'Notifications', 'bell'], ['friends', 'Friends', 'friends']];
+    const tabs = [['map', 'Map'], ['players', `Players ${this.net.readyPeers.length + 1}`]];
+    if (this.mod?.admin) tabs.push(['admin', 'Admin']);
+    return [...tabs, ['profile', 'Profile'], ['notes', 'Notifications'], ['friends', 'Friends']];
+  }
+
+  // the on-screen keyboard (ban reasons, player search)
+  keyboard(els, top, kh, prefix, del) {
+    const W = this.canvas.width, pad = 12, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
+    KEYS.forEach((keys, r) => {
+      const off = (10 - keys.length) * (kw + kgap) / 2 - (r === 3 ? (kw + kgap) * 0.75 : 0);
+      [...keys].forEach((ch, c) => {
+        const label = /[A-Z]/.test(ch) && !this.shift ? ch.toLowerCase() : ch;
+        els.push({ id: prefix + label, key: label, label, color: GREY, rect: [pad + off + c * (kw + kgap), top + r * (kh + kgap), kw, kh] });
+      });
+      if (r === 3) els.push({ id: del, label: '←', color: GREY, rect: [pad + off + keys.length * (kw + kgap), top + r * (kh + kgap), kw * 1.5 + kgap, kh] });
+    });
+    const y = top + 4 * (kh + kgap);
+    els.push({ id: 'shift', label: this.shift ? 'ABC' : 'abc', color: GREY, rect: [pad, y, kw * 2 + kgap, kh] });
+    els.push({ id: prefix + ' ', key: ' ', label: 'space', color: GREY, rect: [pad + (kw + kgap) * 2, y, kw * 8 + kgap * 7, kh] });
+  }
+
+  typeSearch(ch) {
+    const v = this.view;
+    if (v?.type !== 'search') return;
+    if (ch === null) v.q = v.q.slice(0, -1);
+    else if (v.q.length < 16) v.q += ch;
+    this.vpage = 0;
+    clearTimeout(this._searchT);
+    this._searchT = setTimeout(() => { if (this.view === v) this.friends?.find(v.q); }, 350);
+    this.layout(); this.draw();
+  }
+
+  joinFriend(id) {
+    const f = this.friends?.friend(id);
+    if (!f) { this.say('They are not your friend anymore', RED); return; }
+    if (!this.friends.canJoin(f)) { this.say(!f.online ? 'They are offline' : !f.joinable ? 'They turned off joining' : f.place === 'maker' ? 'They are building a map' : 'They are on the spaceship', LIGHT); return; }
+    this.owner?.joinFriend(f);
+  }
+
+  setting(args) {
+    const f = this.friends, was = { ...f.me };
+    if ('p_appear_offline' in args) f.me.appear_offline = args.p_appear_offline;
+    if ('p_joinable' in args) f.me.joinable = args.p_joinable;
+    f.changed();
+    this.run(() => f.setting(args).catch((err) => { f.me = was; f.changed(); throw err; }), 'Saved');
+  }
+
+  layoutProfile(els, W, H, pad) {
+    const f = this.friends, me = f?.me || {};
+    const toggle = (id, on, y) => els.push({ id, label: on ? 'On' : 'Off', color: on ? mix(GREEN, PALETTE.slate, 0.25) : GREY, selected: on, rect: [W - 12 - 58, y + 4, 58, 18], disabled: !f?.loaded });
+    toggle('set:offline', !!me.appear_offline, 86);
+    toggle('set:joinable', me.joinable !== false, 114);
+    this.layoutMaps(els, W, pad, 148, this.engine.profile.id);
+  }
+
+  // a player's maps: 3 at a time, Play on each
+  layoutMaps(els, W, pad, y0, who) {
+    const list = this.friends?.mapsOf(who).list || [], per = 3, pages = Math.max(1, Math.ceil(list.length / per));
+    this.mp ||= {};
+    const pg = (this.mp[who] = Math.min(this.mp[who] || 0, pages - 1));
+    list.slice(pg * per, pg * per + per).forEach((m, i) => {
+      els.push({ id: 'pmap:' + m.id, map: m, label: m.id === this.owner?.mapId ? 'Here' : 'Play', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 50, y0 + 8 + i * 17 + 1.5, 50, 14], disabled: m.id === this.owner?.mapId });
+    });
+    if (pages > 1) {
+      els.push({ id: 'mprev', who, icon: 'back', color: GREY, rect: [W - pad - 52, y0 - 6, 24, 12], disabled: pg <= 0 });
+      els.push({ id: 'mnext', who, icon: 'next', color: GREY, rect: [W - pad - 24, y0 - 6, 24, 12], disabled: pg >= pages - 1 });
+    }
+  }
+
+  drawMaps(ctx, W, pad, y0, who, mine) {
+    const m = this.friends?.mapsOf(who), list = m?.list || [], per = 3, pg = this.mp?.[who] || 0;
+    this.caption(mine ? `Your maps  ${list.length}` : `Maps  ${list.length}`, pad, y0);
+    if (!list.length) {
+      const msg = m?.list === null ? (m.error ? `Can't load maps: ${m.error}` : 'Loading maps…') : mine ? 'You haven\'t published a map yet.' : 'No published maps yet.';
+      this.text(msg, pad + 2, y0 + 17, { size: 4.4, weight: 600, color: LIGHT, maxWidth: W - pad * 2 });
+      return;
+    }
+    list.slice(pg * per, pg * per + per).forEach((mp, i) => {
+      const y = y0 + 8 + i * 17;
+      this.rowBg(ctx, W, pad, y, 16, i, 'rgba(255,255,255,0.035)');
+      const tw = this.text(mp.title, pad + 2, y + 8, { size: 5, weight: 700, maxWidth: W - pad * 2 - 150 });
+      const runners = Number(mp.runners) || 0;
+      this.text(`${runners} ${runners === 1 ? 'player' : 'players'}${mp.best_ms ? '  ·  best ' + formatTime(mp.best_ms) : ''}`, pad + 8 + tw, y + 8, { size: 3.9, weight: 600, color: LIGHT, maxWidth: W - pad * 2 - 64 - tw });
+    });
+  }
+
+  drawProfile(ctx, W, H, pad) {
+    const f = this.friends, prof = this.engine.profile, me = f?.me || {};
+    this.dot(ctx, pad + 18, 62, prof.color, 16);
+    ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 62, 16, 0, Math.PI * 2); ctx.stroke();
+    this.text(prof.name || 'Player', pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad - 60 });
+    const [st, sc] = !f?.loaded ? [f?.error ? `Can't reach the server: ${f.error}` : 'Connecting…', LIGHT] : me.appear_offline ? ['Showing as offline', LIGHT] : ['Online', GREEN];
+    this.dot(ctx, pad + 47, 70, sc, 2.6);
+    this.text(st, pad + 53, 70, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
+    const row = (y, label, hint) => {
+      this.rowBg(ctx, W, pad, y, 26, 1, 'rgba(255,255,255,0.045)');
+      this.text(label, pad + 2, y + 8.5, { size: 5.2, weight: 700 });
+      this.text(hint, pad + 2, y + 18.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 70 });
+    };
+    row(86, 'Show me as offline', 'Your friends see you as offline');
+    row(114, 'Joinable by friends', 'Your friends can join your server');
+    const n = f?.friends.length || 0;
+    this.text(`${n} ${n === 1 ? 'friend' : 'friends'}`, W - pad, 70, { size: 4.4, weight: 600, align: 'right', color: LIGHT });
+    this.drawMaps(ctx, W, pad, 148, prof.id, true);
+  }
+
+  layoutNotes(els, W, H, pad) {
+    const items = this.friends?.items || [], per = 6, rh = 26, pages = Math.max(1, Math.ceil(items.length / per));
+    this.page = Math.min(this.page, pages - 1);
+    items.slice(this.page * per, this.page * per + per).forEach((it, i) => {
+      if (it.type !== 'request') return;
+      const y = 36 + i * rh + 4;
+      els.push({ id: 'acc:' + it.id, pid: it.id, name: it.name, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 17] });
+      els.push({ id: 'dec:' + it.id, pid: it.id, name: it.name, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 17] });
+    });
+    if (pages > 1) this.pager(els, W, H, pad, pages);
+  }
+
+  drawNotes(ctx, W, H, pad) {
+    const f = this.friends, items = f?.items || [], per = 6, rh = 26;
+    if (!items.length) { this.text(f?.loaded ? 'No notifications yet.' : 'Loading…', W / 2, 110, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
+    items.slice(this.page * per, this.page * per + per).forEach((it, i) => {
+      const y = 36 + i * rh, req = it.type === 'request';
+      this.rowBg(ctx, W, pad, y, rh - 2, i, req ? 'rgba(240,192,74,0.10)' : 'rgba(255,255,255,0.035)');
+      this.dot(ctx, pad + 5, y + 12, it.color, 3.4);
+      this.text(it.name, pad + 14, y + 8, { size: 5.2, weight: 700, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
+      this.text(req ? 'sent you a friend request' : 'accepted your friend request', pad + 14, y + 17.5, { size: 3.9, weight: 600, color: req ? YELLOW : GREEN, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
+      if (!req) this.text(ago(it.at), W - pad, y + 12, { size: 3.9, weight: 500, align: 'right', color: LIGHT });
+    });
+  }
+
+  layoutFriends(els, W, H, pad) {
+    const f = this.friends, list = f?.friends || [], per = 6, rh = 24, pages = Math.max(1, Math.ceil(list.length / per));
+    const nb = f?.blocked.length || 0;
+    els.push({ id: 'opensearch', rect: [pad, 33, W - pad * 2 - (nb ? 70 : 0), 18], invisible: true });
+    if (nb) els.push({ id: 'blocked', label: `Blocked ${nb}`, color: GREY, rect: [W - pad - 64, 33, 64, 18] });
+    this.page = Math.min(this.page, pages - 1);
+    list.slice(this.page * per, this.page * per + per).forEach((fr, i) => {
+      const y = 56 + i * rh;
+      els.push({ id: 'fr:' + fr.id, fid: fr.id, name: fr.name, rect: [pad - 4, y, W - pad * 2 - 50, rh - 2], invisible: true });
+      els.push({ id: 'join:' + fr.id, fid: fr.id, label: 'Join', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 48, y + 3.5, 48, 15], disabled: !f.canJoin(fr) });
+    });
+    if (pages > 1) this.pager(els, W, H, pad, pages);
+  }
+
+  searchField(ctx, x, w, q, active) {
+    const y = 33, h = 18, hot = !active && this.hover === 'opensearch';
+    ctx.fillStyle = hot ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0.35)'; roundRect(ctx, x, y, w, h, 6); ctx.fill();
+    ctx.strokeStyle = active || hot ? 'rgba(255,255,255,0.4)' : 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; roundRect(ctx, x, y, w, h, 6); ctx.stroke();
+    drawIcon(ctx, 'search', x + 10, y + h / 2, 8, LIGHT);
+    const blink = active && Math.floor(performance.now() / 500) % 2 ? '|' : '';
+    this.text(q ? q + blink : active ? 'Type a name' + blink : 'Search players to add as friends', x + 19, y + h / 2, { size: 4.6, weight: 600, color: q ? PALETTE.white : LIGHT, maxWidth: w - 26 });
+  }
+
+  drawFriends(ctx, W, H, pad) {
+    const f = this.friends, list = f?.friends || [], per = 6, rh = 24, nb = f?.blocked.length || 0;
+    this.searchField(ctx, pad, W - pad * 2 - (nb ? 70 : 0), '', false);
+    if (!list.length) {
+      this.text(f?.loaded ? 'No friends yet.' : 'Loading…', W / 2, 110, { size: 5.4, weight: 700, align: 'center', color: LIGHT });
+      if (f?.loaded) this.text('Search for players above to add them.', W / 2, 124, { size: 4.4, weight: 500, align: 'center', color: LIGHT });
+      return;
+    }
+    list.slice(this.page * per, this.page * per + per).forEach((fr, i) => {
+      const y = 56 + i * rh, [st, sc] = friendStatus(fr);
+      this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'fr:' + fr.id ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
+      this.dot(ctx, pad + 5, y + 11, fr.color, 3.4);
+      if (fr.online) this.dot(ctx, pad + 8, y + 14, GREEN, 1.6);
+      this.text(fr.name, pad + 14, y + 7, { size: 5.2, weight: 700, maxWidth: W - pad * 2 - 80 });
+      this.text(fr.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 14, y + 16, { size: 3.9, weight: 600, color: sc, maxWidth: W - pad * 2 - 80 });
+    });
+  }
+
+  layoutSocialView(els, W, H, pad) {
+    const v = this.view, f = this.friends, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, by = H - pad - 22;
+    if (v.type === 'friend') {
+      const fr = f?.friend(v.id);
+      [
+        { id: 'fjoin', label: 'Join', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), disabled: !f?.canJoin(fr) },
+        { id: 'funfriend', label: 'Unfriend', icon: 'minus', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: !fr },
+        { id: 'fblock', label: 'Block', icon: 'skull', color: RED },
+      ].forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), 92, third, 24] }));
+      this.layoutMaps(els, W, pad, 130, v.id);
+    } else if (v.type === 'search') {
+      const s = f?.search, res = s && s.q === v.q ? s.results : [], per = 3, pages = Math.max(1, Math.ceil(res.length / per));
+      this.vpage = Math.min(this.vpage || 0, pages - 1);
+      res.slice(this.vpage * per, this.vpage * per + per).forEach((it, i) => {
+        const y = 55 + i * 17 + 1.5, rel = it.rel;
+        const b = rel === 'friend' ? { label: 'Friends', disabled: true } : rel === 'sent' || f.sent.has(it.id) ? { label: 'Sent', disabled: true } : rel === 'incoming' ? { label: 'Accept', icon: 'check' } : { label: 'Add', icon: 'plus' };
+        els.push({ id: 'add:' + it.id, item: it, color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 56, y, 56, 14], ...b });
+      });
+      if (pages > 1) {
+        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 33, 24, 18], disabled: this.vpage <= 0 });
+        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 33, 24, 18], disabled: this.vpage >= pages - 1 });
+      }
+      this.keyboard(els, 108, 15, 'skey:', 'sdel');
+      els.push({ id: 'vback', label: 'Done', icon: 'back', color: GREY, rect: [pad, by, half, 22] });
+      return;
+    } else if (v.type === 'blocked') {
+      const list = f?.blocked || [], per = 7, pages = Math.max(1, Math.ceil(list.length / per));
+      this.vpage = Math.min(this.vpage || 0, pages - 1);
+      list.slice(this.vpage * per, this.vpage * per + per).forEach((b, i) => {
+        els.push({ id: 'unblock:' + b.id, pid: b.id, name: b.name, label: 'Unblock', color: GREY, rect: [W - pad - 56, 48 + i * 20 + 2, 56, 15] });
+      });
+      if (pages > 1) {
+        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 31, 24, 14], disabled: this.vpage <= 0 });
+        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 31, 24, 14], disabled: this.vpage >= pages - 1 });
+      }
+    }
+    els.push({ id: 'vback', label: 'Back', icon: 'back', color: GREY, rect: [pad, by, half, 22] });
+  }
+
+  drawSocialView(ctx, W, H, pad) {
+    const v = this.view, f = this.friends;
+    if (v.type === 'friend') {
+      const fr = f?.friend(v.id), [st, sc] = fr ? friendStatus(fr) : ['Not your friend anymore', LIGHT];
+      this.dot(ctx, pad + 18, 62, fr?.color || v.color, 16);
+      ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 62, 16, 0, Math.PI * 2); ctx.stroke();
+      this.text(fr?.name || v.name, pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad - 60 });
+      this.dot(ctx, pad + 47, 70, sc, 2.6);
+      this.text(fr?.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 53, 70, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
+      if (fr?.since) this.text(`Friends since ${new Date(fr.since).toLocaleDateString()}`, W - pad, 70, { size: 4, weight: 500, align: 'right', color: LIGHT });
+      this.drawMaps(ctx, W, pad, 130, v.id, false);
+    } else if (v.type === 'search') {
+      const s = f?.search, mine = s && s.q === v.q, res = mine ? s.results : [];
+      this.searchField(ctx, pad, W - pad * 2 - (res.length > 3 ? 58 : 0), v.q, true);
+      if (!res.length) {
+        const msg = !v.q.trim() ? 'Type a name to find players' : !mine || s.busy ? 'Searching…' : s.error ? `Search failed: ${s.error}` : 'Nobody found with that name';
+        this.text(msg, W / 2, 80, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
+      }
+      res.slice(this.vpage * 3, this.vpage * 3 + 3).forEach((it, i) => {
+        const y = 55 + i * 17;
+        this.rowBg(ctx, W, pad, y, 16, i, 'rgba(255,255,255,0.035)');
+        this.dot(ctx, pad + 5, y + 8, it.color, 3);
+        this.text(it.name, pad + 14, y + 8, { size: 5, weight: 700, maxWidth: W - pad * 2 - 80 });
+      });
+    } else if (v.type === 'blocked') {
+      const list = f?.blocked || [];
+      this.caption('Blocked players', pad, 38);
+      if (!list.length) this.text('Nobody is blocked.', W / 2, 110, { size: 5, weight: 600, align: 'center', color: LIGHT });
+      list.slice(this.vpage * 7, this.vpage * 7 + 7).forEach((b, i) => {
+        const y = 48 + i * 20;
+        this.rowBg(ctx, W, pad, y, 19, i, 'rgba(217,67,75,0.18)');
+        this.dot(ctx, pad + 5, y + 9.5, b.color, 3);
+        this.text(b.name, pad + 14, y + 9.5, { size: 5, weight: 700, maxWidth: W - pad * 2 - 80, color: '#ffd3d6' });
+      });
+    }
+  }
+
+  // the friend tabs' presses (true = handled)
+  pressSocial(e) {
+    const id = e.id, v = this.view, f = this.friends;
+    if (!f) return false;
+    if (id === 'set:offline') this.setting({ p_appear_offline: !f.me.appear_offline });
+    else if (id === 'set:joinable') this.setting({ p_joinable: f.me.joinable === false });
+    else if (id.startsWith('acc:') || id.startsWith('dec:')) {
+      const yes = id.startsWith('acc:');
+      this.run(() => f.respond(e.pid, yes), yes ? `You and ${e.name} are friends now` : 'Request declined');
+    } else if (id === 'opensearch') { this.go({ type: 'search', q: f.search.q || '' }); if (f.search.q) f.find(f.search.q); return true; }
+    else if (id === 'blocked') { this.go({ type: 'blocked' }); return true; }
+    else if (id.startsWith('fr:')) { this.go({ type: 'friend', id: e.fid, name: e.name, color: f.friend(e.fid)?.color }); return true; }
+    else if (id.startsWith('join:')) { this.joinFriend(e.fid); return true; }
+    else if (id === 'fjoin') { this.joinFriend(v.id); return true; }
+    else if (id === 'funfriend') {
+      this.go({ type: 'confirm', title: `Unfriend ${v.name}?`, text: 'You can send them a friend request again later.', yes: 'Unfriend', icon: 'minus',
+        act: () => this.run(() => f.unfriend(v.id), `Unfriended ${v.name}`) });
+      return true;
+    } else if (id === 'fblock') {
+      this.go({ type: 'confirm', title: `Block ${v.name}?`, text: 'They stop being your friend, can\'t find or add you, and you won\'t hear them.', yes: 'Block', icon: 'skull',
+        act: () => this.run(() => f.block(v.id, true), `Blocked ${v.name}`) });
+      return true;
+    } else if (id.startsWith('add:')) {
+      const it = e.item;
+      this.run(() => f.request(it.id).then((r) => { it.rel = r === 'friends' ? 'friend' : 'sent'; return r; }), (r) => (r === 'friends' ? `You and ${it.name} are friends now` : `Friend request sent to ${it.name}`));
+    } else if (id.startsWith('skey:')) { this.typeSearch(e.key); return true; }
+    else if (id === 'sdel') { this.typeSearch(null); return true; }
+    else if (id.startsWith('unblock:')) this.run(() => f.block(e.pid, false), `Unblocked ${e.name}`);
+    else if (id.startsWith('pmap:')) { this.owner?.playMap(e.map.id, e.map.title); return true; }
+    else if (id === 'mprev' || id === 'mnext') { this.mp ||= {}; this.mp[e.who] = Math.max(0, (this.mp[e.who] || 0) + (id === 'mnext' ? 1 : -1)); }
+    else return false;
+    this.layout();
+    return true;
+  }
+
   // ------------------------------------------------------------------ presses
   onPress(e) {
     const o = this.owner, mod = this.mod, id = e.id, v = this.view;
     if (id === 'close') { o?.closeMenu(); return; }
     if (id.startsWith('tab:')) { this.setTab(id.slice(4)); return; }
+    if (this.pressSocial(e)) return;
     if (id.startsWith('sub:')) { this.sub = id.slice(4); this.page = 0; if (this.sub !== 'tools') mod?.loadOverview(); }
     else if (id === 'prev') this.page = Math.max(0, this.page - 1);
     else if (id === 'next') this.page = Math.min((this._pages || 1) - 1, this.page + 1);
@@ -2110,6 +2671,9 @@ export class SpeedrunMap extends Component {
     this.mod = getMod(this.engine);
     this.mod.mapId = this.mapId;
     this.mod.onAction = (a) => this.adminAction(a);
+    this.friends = getFriends(this.engine);
+    this.friends.place = 'map'; this.friends.soon();
+    if (this.player) this.popup = new FriendPopup(this.player);
     this.joinAt = window.canopyJoin || null;
     window.canopyJoin = null;
     if (this.joinServers) {
@@ -2269,6 +2833,7 @@ export class SpeedrunMap extends Component {
     if (!this.inited) { const p = findComp(this.scene, 'GorillaPlayer'); if (p && !p._started) return; this.init(); }
     this.t += dt;
     this.mod?.tick(dt);
+    this.popup?.update(this.friends);
     if (!this.ready) { this.hud?.set({ text: 'Loading map…', color: LIGHT }); return; }
     if (this.mod?.ban && !this.leaving) this.showBan(); else if (this.banPanel) this.hideBan();
     if (this.menuPressed()) this.toggleMenu();
@@ -2367,6 +2932,10 @@ export class SpeedrunMap extends Component {
     this.travel(o.map, o.title, o.lobby, null);
   }
 
+  // a friend: their server (or next to them, when they're on yours)
+  joinFriend(f) { this.goTo({ id: f.id, name: f.name, online: f.where }); }
+  playMap(id, title) { if (id !== this.mapId) this.travel(id, title, null, null); }
+
   // load another map (or this one again) and join a given server on it
   travel(mapId, title, code, pos) {
     if (this.leaving) return;
@@ -2433,7 +3002,8 @@ export class SpeedrunMap extends Component {
   }
 
   hideBan() {
-    const e = this.banPanel?.entity;
+    if (!this.banPanel) return;
+    const e = this.banPanel.entity;
     this.banPanel = null;
     if (e?.scene) this.scene.destroy(e);
     if (this.engine.network.connected && !this.engine.network.lobby && this.joinServers) this.joinServer();
@@ -2454,6 +3024,7 @@ export class SpeedrunMap extends Component {
   onDetach() {
     this.closeMenu();
     this.hideBan();
+    this.popup?.dispose();
     if (this.mod?.onAction) this.mod.onAction = null;
     if (this.mod) this.mod.mapId = null;
     if (this.player) this.player.flyMode = false;
@@ -2920,6 +3491,7 @@ export class MapMaker extends Component {
     const p = this.player;
     this.normalScale = p.playerScale;
     p.flyMode = true;
+    getFriends(this.engine).place = 'maker';
     p.uiCapture = true;             // desktop: mouse buttons are the laser, not the hands
     p.firstPerson = true;
     p.thirdPerson = false;
