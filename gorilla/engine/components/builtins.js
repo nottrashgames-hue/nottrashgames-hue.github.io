@@ -467,6 +467,15 @@ export class MeshCollider extends ColliderBase {
     this.object.updateWorldMatrix(true, false);
     if (sig !== this._sig) { this._sig = sig; this.collect(src); this._matrix.elements[15] = NaN; }
     if (!this._matrix.equals(this.object.matrixWorld)) {
+      // only moved (a moving platform): slide the triangles instead of rebuilding them
+      const a = this._matrix.elements, b = this.object.matrixWorld.elements;
+      if (this.shape?.count && Number.isFinite(a[15]) && [0, 1, 2, 4, 5, 6, 8, 9, 10].every((i) => a[i] === b[i])) {
+        const dx = b[12] - a[12], dy = b[13] - a[13], dz = b[14] - a[14];
+        this._matrix.copy(this.object.matrixWorld);
+        this.shape.translate(dx, dy, dz);
+        this.boundsCenter.copy(this.shape.min).add(this.shape.max).multiplyScalar(0.5);
+        return;
+      }
       this._matrix.copy(this.object.matrixWorld);
       const w = new Float32Array(this.localTris.length), v = new THREE.Vector3();
       for (let i = 0; i < w.length; i += 3) { v.fromArray(this.localTris, i).applyMatrix4(this._matrix); w[i] = v.x; w[i + 1] = v.y; w[i + 2] = v.z; }

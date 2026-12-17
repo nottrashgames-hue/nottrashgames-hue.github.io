@@ -103,6 +103,31 @@ const MATERIALS = {
   respawn: { label: 'Respawn', icon: 'skull', tint: '#ff6b6b' },
 };
 
+// Moving blocks: a block (or a group) can slide to a second point and back, forever. The speed you set
+// is its top speed: it speeds up and slows down at each end and waits there a moment. Everyone sees
+// it in the same place, because where it is comes from the clock, not from when you joined.
+const MOVE_MIN = 0.5, MOVE_MAX = 12, MOVE_RAMP = 0.6, MOVE_WAIT = 0.5, MOVE_DEFAULT = 3;
+const MOVE_PRESETS = [['Slow', 1.5], ['Medium', 3], ['Fast', 6], ['Crazy', 10]];
+const clampSpeed = (v) => Math.min(MOVE_MAX, Math.max(MOVE_MIN, Math.round((Number(v) || MOVE_DEFAULT) * 2) / 2));
+const worldClock = () => Date.now() / 1000;
+function pathShape(D, V) {
+  const a = V / MOVE_RAMP, t1 = Math.min(MOVE_RAMP, Math.sqrt(D / a)), vp = a * t1, tc = Math.max(0, D - a * t1 * t1) / vp;
+  return { a, t1, vp, tc, T: 2 * t1 + tc };
+}
+// how far along the path (0..D) and how fast along it (+ = towards the end point) at time t (seconds)
+function pathAt(D, V, t) {
+  if (!(D > 1e-6)) return { s: 0, v: 0 };
+  const { a, t1, vp, tc, T } = pathShape(D, V), P = 2 * (T + MOVE_WAIT);
+  let u = ((t % P) + P) % P, back = false;
+  if (u >= T + MOVE_WAIT) { u -= T + MOVE_WAIT; back = true; }
+  let d, v;
+  if (u >= T) { d = D; v = 0; }
+  else if (u < t1) { d = 0.5 * a * u * u; v = a * u; }
+  else if (u < t1 + tc) { d = 0.5 * a * t1 * t1 + vp * (u - t1); v = vp; }
+  else { const r = T - u; d = D - 0.5 * a * r * r; v = a * r; }
+  return back ? { s: D - d, v: -v } : { s: d, v };
+}
+
 // Orbs: a run only counts (time saved, test passed) if you touch every one of them. They show only
 // while your clock runs, vanish once touched, and show through walls as a dither pattern.
 const ORB_R = 0.3, ORB_COLOR = '#c7a6ff';
@@ -251,7 +276,8 @@ class MapWorld {
   }
 
   clear() {
-    for (const it of this.items) this.scene.destroy(it.entity);
+    for (const it of this.items) { this.dropFx(it); this.scene.destroy(it.entity); }
+    this.running = false;
     this.items = [];
     this.markers = { spawn: null, start: null, end: null, board: null };
   }
@@ -278,6 +304,8 @@ class MapWorld {
     const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh], g: Number.isInteger(d.g) ? d.g : null };
     this.items.push(it);
     this.setMaterial(it, d.m);
+    const mv = Array.isArray(d.mv) && d.mv.length === 3 && d.mv.every(Number.isFinite) ? new THREE.Vector3().fromArray(d.mv) : null;
+    this.setMotion(it, mv, d.sp);
     return it;
   }
 
@@ -313,7 +341,113 @@ class MapWorld {
     it.c = c;
     it.renderer.color = c;
     it.renderer.apply();
+    if (it.fx) this.tintFx(it);
   }
+
+  // A moving block: mv is where its second point is (from where it sits), sp its top speed in m/s.
+  // null = it stays put.
+  setMotion(it, mv, sp = it.sp) {
+    if (it.kind !== 'shape') return;
+    it.mv = mv && mv.lengthSq() > 1e-4 ? mv.clone() : null;
+    it.sp = clampSpeed(sp);
+    if (!it.mv && it.home) { it.entity.object.position.copy(it.home); it.home = null; }
+    if (!it.mv && it.entity.moveVel) { it.entity.moveVel.set(0, 0, 0); it.entity.moveDelta.set(0, 0, 0); }
+    if (this.editing) { if (it.mv) this.makeFx(it); else this.dropFx(it); }
+  }
+
+  get maxSpeed() { return this.items.reduce((v, it) => (it.mv ? Math.max(v, it.sp) : v), 0); }
+
+  // Move the moving blocks to where they are now. Called once a frame after everything else, so the
+  // physics picks up the new places at the start of the next frame. Each one's entity gets
+  // moveDelta (how far it moved this frame) and moveVel (its speed): the player rides on those.
+  move(now = worldClock()) {
+    this.running = true;
+    for (const it of this.items) {
+      if (!it.mv) continue;
+      const e = it.entity, o = e.object, first = !it.home;
+      if (first) it.home = o.position.clone();
+      const D = it.mv.length(), { s, v } = pathAt(D, it.sp, now);
+      const target = it.home.clone().addScaledVector(it.mv, s / D);
+      e.moveDelta ||= new THREE.Vector3(); e.moveVel ||= new THREE.Vector3();
+      if (first) e.moveDelta.set(0, 0, 0); else e.moveDelta.subVectors(target, o.position);
+      e.moveVel.copy(it.mv).multiplyScalar(v / D);
+      o.position.copy(target);
+    }
+  }
+
+  // back to where they were built (the map maker, after a test run)
+  stopMoving() {
+    if (!this.running) return;
+    this.running = false;
+    for (const it of this.items) {
+      if (it.home) { it.entity.object.position.copy(it.home); it.home = null; }
+      if (it.entity.moveVel) { it.entity.moveVel.set(0, 0, 0); it.entity.moveDelta.set(0, 0, 0); }
+    }
+  }
+
+  // Editing: its path as a dashed line with arrows, a see-through copy at the end point (grab it to
+  // move the end point) and a faint copy riding along it at its real speed.
+  makeFx(it) {
+    if (it.fx) return;
+    const geo = it.renderer.mesh.geometry, group = new THREE.Group();
+    const endMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.38, depthWrite: false, toneMapped: false });
+    const end = new THREE.Mesh(geo, endMat);
+    end.renderOrder = 6;
+    const edgeGeo = new THREE.EdgesGeometry(geo, 30);
+    const edges = new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, toneMapped: false }));
+    end.add(edges);
+    const riderMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.2, depthWrite: false, toneMapped: false });
+    const rider = new THREE.Mesh(geo, riderMat);
+    rider.add(new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, toneMapped: false })));
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]);
+    const line = new THREE.Line(lineGeo, new THREE.LineDashedMaterial({ color: 0xffffff, dashSize: 0.22, gapSize: 0.14, transparent: true, opacity: 0.9, toneMapped: false, depthTest: false }));
+    line.renderOrder = 7; line.frustumCulled = false;
+    const arrowGeo = new THREE.ConeGeometry(0.07, 0.18, 12);
+    const arrowMat = new THREE.MeshBasicMaterial({ color: 0xffd24a, toneMapped: false, depthTest: false, transparent: true });
+    const arrows = [0, 1, 2].map(() => { const a = new THREE.Mesh(arrowGeo, arrowMat); a.renderOrder = 8; return a; });
+    group.add(line, end, rider, ...arrows);
+    this.root.object.add(group);
+    const pickItem = { kind: 'pathGhost', owner: it, pick: [end] };
+    it.fx = { group, end, rider, line, arrows, endMat, riderMat, pickItem, dispose: [endMat, riderMat, edgeGeo, lineGeo, line.material, arrowGeo, arrowMat, edges.material, rider.children[0].material] };
+    this.tintFx(it);
+  }
+
+  tintFx(it) {
+    const c = new THREE.Color(it.c).lerp(new THREE.Color('#ffffff'), 0.35);
+    it.fx.endMat.color.copy(c); it.fx.riderMat.color.copy(c);
+  }
+
+  dropFx(it) {
+    if (!it.fx) return;
+    it.fx.group.removeFromParent();
+    for (const x of it.fx.dispose) x.dispose();
+    it.fx = null;
+  }
+
+  updateFx(t) {
+    const q = new THREE.Quaternion();
+    for (const it of this.items) {
+      const f = it.fx;
+      if (!f) continue;
+      f.group.visible = !this.running;
+      if (this.running) continue;
+      const o = it.entity.object, D = it.mv.length(), dir = it.mv.clone().divideScalar(D);
+      for (const m of [f.end, f.rider]) { m.quaternion.copy(o.quaternion); m.scale.copy(o.scale); }
+      f.end.position.copy(o.position).add(it.mv);
+      f.rider.position.copy(o.position).addScaledVector(dir, pathAt(D, it.sp, t).s);
+      const pos = f.line.geometry.attributes.position;
+      pos.setXYZ(0, o.position.x, o.position.y, o.position.z); pos.setXYZ(1, f.end.position.x, f.end.position.y, f.end.position.z);
+      pos.needsUpdate = true; f.line.computeLineDistances();
+      q.setFromUnitVectors(UP, dir);
+      const k = THREE.MathUtils.clamp(D / 4, 0.5, 1.6);
+      f.arrows.forEach((a, i) => {
+        a.position.copy(o.position).addScaledVector(it.mv, (i + 1) / 4);
+        a.quaternion.copy(q); a.scale.setScalar(k);
+        a.material.opacity = 0.65 + 0.35 * Math.sin(t * 5 - i * 1.2);
+      });
+    }
+  }
+
 
   setMarker(kind, d) {
     let it = this.markers[kind];
@@ -398,6 +532,7 @@ class MapWorld {
   }
 
   remove(it) {
+    this.dropFx(it);
     this.items = this.items.filter((x) => x !== it);
     if (it.kind in this.markers) this.markers[it.kind] = null;
     this.scene.destroy(it.entity);
@@ -408,7 +543,7 @@ class MapWorld {
     const yawOf = (o) => r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y);
     for (const it of this.items) {
       const o = it.entity.object;
-      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: o.position.toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}) });
+      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
       else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
       else if (it.kind === 'orb') (out.orbs ||= []).push({ p: o.position.toArray().map(r3), ...(it.g != null ? { g: it.g } : {}) });
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
@@ -420,11 +555,18 @@ class MapWorld {
   get bottom() {
     let y = Infinity;
     const box = new THREE.Box3();
-    for (const it of this.items) { if (it.kind === 'board' || it.kind === 'orb') continue; box.setFromObject(it.entity.object); if (box.min.y < y) y = box.min.y; }
+    for (const it of this.items) {
+      if (it.kind === 'board' || it.kind === 'orb') continue;
+      box.setFromObject(it.entity.object);
+      let low = box.min.y;
+      if (it.mv) low += (it.home ? it.home.y - it.entity.object.position.y : 0) + Math.min(0, it.mv.y);   // the lower end of its path
+      if (low < y) y = low;
+    }
     return Number.isFinite(y) ? y : 0;
   }
 
   animate(t) {
+    if (this.editing) this.updateFx(worldClock());
     for (const it of this.items) if (it.kind === 'orb') {
       it.vis.position.y = Math.sin(t * 2 + it.phase) * 0.06;
       it.gem.rotation.y = it.ghost.rotation.y = t * 1.6 + it.phase;
@@ -1314,7 +1456,7 @@ class Moderation {
     const a = w.pts[0], dt = (now - a.t) / 1000;
     if (dt < 1 || dt > 3) { if (dt > 3) w.pts = [w.pts[w.pts.length - 1]]; return; }
     const d = Math.hypot(x - a.x, y - a.y, z - a.z), launch = 6.5 * 3 * 1.5, g = 9.8 * 1.5;
-    const lim = 1.3 * Math.sqrt(launch * launch + 2 * g * Math.max(0, w.hmax - Math.min(a.y, y))) * dt + 2;
+    const lim = 1.3 * (Math.sqrt(launch * launch + 2 * g * Math.max(0, w.hmax - Math.min(a.y, y))) + (this.platSpeed || 0)) * dt + 2;
     if (d > lim) { w.strikes.push(now); w.pts = [w.pts[w.pts.length - 1]]; w.speed = Math.round(d / dt); }
     w.strikes = w.strikes.filter((t) => now - t < 20000);
     const info = this.peers.get(peer);
@@ -1928,6 +2070,7 @@ export class SpeedrunMap extends Component {
       if (!this.world) return;   // left meanwhile
       this.title = m.title; this.author = m.author; this.banned = !!m.banned;
       this.world.load(m.scene);
+      this.mod.platSpeed = Math.min(MOVE_MAX, this.world.maxSpeed);
       if (this.world.markers.spawn) this.world.markers.spawn.entity.active = false;
       this.ready = true;
       this.clock = new RunClock(this.world, this.player, (ms, pb, trace) => this.finished(ms, pb, trace));
@@ -2085,6 +2228,8 @@ export class SpeedrunMap extends Component {
       if (this._drawT > 1) { this._drawT = 0; this.board.draw(); }   // server line, player counts
     }
   }
+
+  lateUpdate() { if (this.ready && this.world) this.world.move(); }
 
   // ------------------------------------------------------------------ moderation
   get netComp() { return (this._netComp ||= findComp(this.scene, 'GorillaNetwork')); }
@@ -2262,7 +2407,7 @@ export class SpeedrunMap extends Component {
 // ================================================================= the map maker's menu
 // Two tabs: Build (add, place, tool, colour, edit) and Map (name, markers, test run, publish).
 // The maker menu's shape: a sheet with page tabs down its left side and tool tabs along its top.
-const TABBED = new Set(['build', 'map', 'special']);
+const TABBED = new Set(['build', 'map', 'special', 'motion']);
 const SHEET = { x: 46, y: 28, w: 270, h: 233 };   // the menu's canvas is 320 x 265
 const HINT_Y = SHEET.y + SHEET.h - 12;
 const IN = { x0: 56, x1: 306 };   // the sheet's content area (left, right)
@@ -2292,6 +2437,7 @@ class MakerMenu extends TouchPanel {
     super.update(dt);
     const blink = this.page === 'publish' ? Math.floor(performance.now() / 500) % 2 : 0;
     if (blink !== this._blink) { this._blink = blink; this.draw(); }
+    if (this.page === 'motion' && this.maker?.moveShapes.some((x) => x.mv)) { this._trackT = (this._trackT || 0) + dt; if (this._trackT > 0.1) { this._trackT = 0; this.draw(); } }
     if (this.savedAt && performance.now() - this.savedAt > 1500) { this.savedAt = 0; this.layout(); this.draw(); }
   }
 
@@ -2305,7 +2451,7 @@ class MakerMenu extends TouchPanel {
     const { x0, x1 } = IN, iw = x1 - x0;
     if (TABBED.has(this.page)) {
       // page tabs down the left side
-      [['build', 'Build', 'hammer'], ['map', 'Map', 'map'], ['special', 'Special', 'star']].forEach(([id, label, icon], i) =>
+      [['build', 'Build', 'hammer'], ['map', 'Map', 'map'], ['special', 'Special', 'star'], ['motion', 'Motion', 'path']].forEach(([id, label, icon], i) =>
         els.push({ id: 'tab:' + id, label, icon, tab: 'left', rect: [4, 40 + i * 52, 46, 48] }));
       // the tools along the top, on every page
       [['move', 'Move', 'move'], ['rotate', 'Rotate', 'rotate'], ['scale', 'Scale', 'scale']].forEach(([id, label, icon], i) =>
@@ -2359,6 +2505,21 @@ class MakerMenu extends TouchPanel {
       const orbs = m.world.orbs.length;
       els.push({ id: 'mark:orb', marker: 'orb', rect: [x0, 169, iw - 70, 40] });
       els.push({ id: 'clearorbs', label: 'Clear', icon: 'trash', color: GREY, disabled: !orbs, rect: [x1 - 64, 169, 64, 40] });
+    } else if (this.page === 'motion') {
+      const sh = m.moveShapes, moving = sh.filter((x) => x.mv), end = m.selected?.kind === 'pathEnd';
+      if (sh.length) {
+        row(47, 30, [
+          { id: 'motion:toggle', label: moving.length ? 'Stop moving' : 'Make it move', icon: moving.length ? 'stop' : 'path', color: moving.length ? GREY : mix(GREEN, PALETTE.slate, 0.25) },
+          { id: 'motion:pick', label: end ? 'Select the block' : 'Select end point', icon: end ? 'cube' : 'finish', color: GREY, disabled: !moving.length },
+        ], x0, x1, 6);
+      }
+      if (moving.length) {
+        els.push({ id: 'speed:-', icon: 'minus', color: GREY, rect: [x0, 104, 30, 28] });
+        els.push({ id: 'speed', drag: true, slider: true, rect: [x0 + 35, 104, iw - 70, 28] });
+        els.push({ id: 'speed:+', icon: 'plus', color: GREY, rect: [x1 - 30, 104, 30, 28] });
+        row(138, 22, MOVE_PRESETS.map(([label, v]) => ({ id: 'speedset:' + v, label, color: GREY, preset: v })), x0, x1, 4);
+        els.push({ id: 'motion:flip', label: 'Swap ends', icon: 'refresh', color: GREY, rect: [x0, 198, 110, 22] });
+      }
     } else if (this.page === 'test') {
       row(112, 26, [{ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY }, { id: 'stoptest', label: 'Back to editing', icon: 'back', color: GREY }]);
       els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
@@ -2423,6 +2584,25 @@ class MakerMenu extends TouchPanel {
       const orbs = m.world.orbs.length;
       this.text(orbs ? 'A run only counts if every orb is touched' : 'Optional: runs must touch every orb you add', (x0 + x1) / 2, 222, { size: 4, weight: 500, align: 'center', color: orbs ? ORB_COLOR : LIGHT, maxWidth: x1 - x0 });
       hint('They appear in front of you. Orbs: one more each tap.');
+    } else if (this.page === 'motion') {
+      this.caption('Moving blocks', x0, 40);
+      const sh = m.moveShapes, moving = sh.filter((x) => x.mv);
+      if (!sh.length) {
+        ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
+        roundRect(ctx, x0 + 0.5, 47.5, x1 - x0 - 1, 60, 7); ctx.stroke(); ctx.restore();
+        drawIcon(ctx, 'path', (x0 + x1) / 2, 66, 16, '#ffffff');
+        this.text('Select a block or a group to make it move', (x0 + x1) / 2, 92, { size: 4.4, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 - 12 });
+      } else if (!moving.length) {
+        this.text('It slides to a second point and back, forever.', (x0 + x1) / 2, 100, { size: 4.4, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 });
+        this.text('Players riding it move with it, and keep its speed when they jump off.', (x0 + x1) / 2, 112, { size: 4, weight: 500, align: 'center', color: LIGHT, maxWidth: x1 - x0 });
+      } else {
+        this.caption('Top speed', x0, 98);
+        this.caption('Path', x0, 172);
+        const x = moving[0], D = x.mv.length(), P = 2 * (pathShape(D, x.sp).T + MOVE_WAIT);
+        this.text(`${D.toFixed(1)} m long  ·  there and back every ${P.toFixed(1)} s`, x1, 172, { size: 4, weight: 500, align: 'right', color: LIGHT });
+        this.drawTrack(ctx, x0, 179, x1 - x0, 11, D, x.sp);
+      }
+      hint(moving.length ? 'Drag the see-through copy to set where it goes' : 'Riding it keeps its speed, so jump the way it goes to fly further');
     } else if (this.page === 'test') {
       this.text('Test run', W / 2, 74, { size: 8, weight: 700, align: 'center' });
       this.text(m.tested ? `Beaten in ${formatTime(m.draft.testMs)}. You can publish it.` : m.world.orbs.length ? 'Touch the green orb, every purple orb, then the finish.' : 'Touch the green orb, then reach the finish.', W / 2, 90, { size: 4.6, weight: 500, align: 'center', color: m.tested ? '#5fe0a0' : LIGHT, maxWidth: W - 30 });
@@ -2453,6 +2633,8 @@ class MakerMenu extends TouchPanel {
         continue;
       }
       if (e.spectrum || e.greys) { this.drawSpectrum(e, m); continue; }
+      if (e.slider) { this.drawSlider(e, m); continue; }
+      if (e.preset) { const on = m.moveSpeed === e.preset; this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.18) : GREY }); continue; }
       if (e.swatch) { this.drawSwatch(e, m); continue; }
       if (e.tile) { this.drawTile(e, m); continue; }
       if (e.marker) { this.drawMarker(e, m); continue; }
@@ -2556,6 +2738,38 @@ class MakerMenu extends TouchPanel {
       ctx.lineWidth = 1.3; ctx.strokeStyle = '#ffffff'; ctx.stroke();
       ctx.beginPath(); ctx.arc(px, py, 4.6, 0, Math.PI * 2); ctx.lineWidth = 0.7; ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.stroke();
     }
+  }
+
+  // the speed: a bar you drag, from MOVE_MIN to MOVE_MAX
+  drawSlider(e, m) {
+    const [x, y, w, h] = e.rect, { ctx } = this, v = m.moveSpeed || MOVE_DEFAULT;
+    const k = (v - MOVE_MIN) / (MOVE_MAX - MOVE_MIN);
+    this.box(x, y, w, h, { fill: this.background, inset: true, radius: 7 });
+    ctx.save();
+    roundRect(ctx, x + 2, y + 2, w - 4, h - 4, 5.5); ctx.clip();
+    const g = ctx.createLinearGradient(x, 0, x + w, 0);
+    g.addColorStop(0, '#2fb873'); g.addColorStop(0.45, '#f0c04a'); g.addColorStop(1, '#ff5d5d');
+    ctx.globalAlpha = 0.85; ctx.fillStyle = g; ctx.fillRect(x + 2, y + 2, (w - 4) * k, h - 4);
+    ctx.restore();
+    const kx = x + 2 + (w - 4) * k;
+    ctx.fillStyle = '#ffffff'; roundRect(ctx, kx - 1.6, y + 3, 3.2, h - 6, 1.6); ctx.fill();
+    this.text(`${v.toFixed(1)} m/s`, x + w / 2, y + h / 2 + 0.5, { size: 6, weight: 700, align: 'center' });
+  }
+
+  // a little picture of the path: where it is now, moving at its real speed
+  drawTrack(ctx, x, y, w, h, D, V) {
+    const cy = y + h / 2, a = x + 6, b = x + w - 6;
+    ctx.save();
+    ctx.setLineDash([3, 2]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(a, cy); ctx.lineTo(b, cy); ctx.stroke(); ctx.setLineDash([]);
+    for (const px of [a, b]) { ctx.beginPath(); ctx.arc(px, cy, 2.4, 0, Math.PI * 2); ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.fill(); }
+    const { s, v } = pathAt(D, V, worldClock()), px = a + (b - a) * (s / D);
+    ctx.fillStyle = '#f0c04a'; roundRect(ctx, px - 6, cy - 4, 12, 8, 2); ctx.fill();
+    if (Math.abs(v) > 0.05) {
+      const dx = Math.sign(v) * 9;
+      ctx.beginPath(); ctx.moveTo(px + dx, cy); ctx.lineTo(px + dx * 0.55, cy - 3); ctx.lineTo(px + dx * 0.55, cy + 3); ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
   }
 
   // sliders and the colour picker: the maker does the work
@@ -2861,6 +3075,8 @@ export class MapMaker extends Component {
     if (input.getKeyDown('Delete') || input.getKeyDown('Backspace')) this.deleteSelected();
   }
 
+  lateUpdate() { if (!this.world) return; if (this.mode === 'test') this.world.move(); else this.world.stopMoving(); }
+
   // ------------------------------------------------------------------ flying
   flyDesktop(dt, input) {
     const p = this.player;
@@ -2958,6 +3174,11 @@ export class MapMaker extends Component {
 
   // colour picked on the spectrum / greys (dragged: start = first touch)
   menuDrag(e, x, y, start) {
+    if (e.slider) {
+      const [rx, , rw] = e.rect;
+      this.setSpeed(MOVE_MIN + THREE.MathUtils.clamp((x - rx) / rw, 0, 1) * (MOVE_MAX - MOVE_MIN), start);
+      return;
+    }
     if (!e.spectrum && !e.greys) return;
     const [rx, ry, rw, rh] = e.rect;
     const u = THREE.MathUtils.clamp((x - rx) / rw, 0, 1), v = THREE.MathUtils.clamp((y - ry) / rh, 0, 1);
@@ -3000,6 +3221,12 @@ export class MapMaker extends Component {
     else if (id === 'unboard') { const b = this.world.markers.board; if (b) { if (this.selected === b) this.select(null); this.pushUndo(); this.world.remove(b); this.saveDraft(); this.info('Leaderboard removed', LIGHT); } }
     else if (id === 'copy') this.duplicate();
     else if (id === 'group') this.toggleGroup();
+    else if (id === 'motion:toggle') this.toggleMotion();
+    else if (id === 'motion:pick') this.pickPathEnd();
+    else if (id === 'motion:flip') this.flipMotion();
+    else if (id === 'speed:-') this.setSpeed((this.moveSpeed || MOVE_DEFAULT) - 0.5, true);
+    else if (id === 'speed:+') this.setSpeed((this.moveSpeed || MOVE_DEFAULT) + 0.5, true);
+    else if (id.startsWith('speedset:')) this.setSpeed(e.preset, true);
     else if (id === 'delete') this.deleteSelected();
     else if (id === 'test') this.startTest();
     else if (id === 'stoptest') this.stopTest();
@@ -3098,13 +3325,14 @@ export class MapMaker extends Component {
     this.pushUndo();
     const o = it.entity.object;
     const off = new THREE.Vector3(0, Math.max(GRID, o.scale.y), 0);
-    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c, m: it.m });
+    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c, m: it.m, mv: it.mv?.toArray(), sp: it.sp });
     this.select(copy);
     this.saveDraft();
   }
 
   deleteSelected() {
     if (!this.selected) return;
+    if (this.selected.kind === 'pathEnd') { this.toggleMotion(false); return; }   // deleting the end point: it stops moving
     this.pushUndo();
     const it = this.selected;
     this.select(null);
@@ -3117,7 +3345,86 @@ export class MapMaker extends Component {
   // sits relative to that pivot. Blocks and orbs that share a group number select as one.
   get selShapes() {
     const it = this.selected;
-    return !it ? [] : it.kind === 'multi' ? it.members.filter((x) => x.kind === 'shape') : it.kind === 'shape' ? [it] : [];
+    return !it ? [] : it.kind === 'multi' ? it.members.filter((x) => x.kind === 'shape') : it.kind === 'shape' ? [it] : it.kind === 'pathEnd' ? it.owners : [];
+  }
+
+  // ------------------------------------------------------------------ moving blocks
+  // What the Motion tab works on: the selected blocks (a group moves together, so they share one path).
+  get moveShapes() { return this.selShapes; }
+  get moveSpeed() { return this.moveShapes.find((x) => x.mv)?.sp || null; }
+
+  toggleMotion(on = !this.moveShapes.some((x) => x.mv)) {
+    const shapes = this.moveShapes;
+    if (!shapes.length) return;
+    this.pushUndo();
+    if (on) {
+      // to start with: 3 m (or a bit more than its size) the way you're looking, along the nearest flat axis
+      const box = new THREE.Box3();
+      this.world.root.object.updateMatrixWorld(true);
+      for (const x of shapes) box.expandByObject(x.entity.object);
+      const size = box.getSize(new THREE.Vector3()), f = this.lookDir();
+      const ax = Math.abs(f.x) > Math.abs(f.z) ? 'x' : 'z', mv = new THREE.Vector3();
+      mv[ax] = (Math.sign(f[ax]) || 1) * Math.max(3, Math.ceil((size[ax] + 1) / GRID) * GRID);
+      for (const x of shapes) this.world.setMotion(x, mv, this.moveSpeed || MOVE_DEFAULT);
+      this.select(this.makeEnd(shapes[0]));
+      this.info('MOVING BLOCK  ·  drag the see-through copy to where it goes', '#ffd24a', 2600);
+    } else {
+      const sel = this.selected;
+      for (const x of shapes) this.world.setMotion(x, null);
+      if (sel?.kind === 'pathEnd') this.select(shapes.length > 1 ? this.makeMulti(shapes, shapes[0].g != null && shapes.every((x) => x.g === shapes[0].g) ? shapes[0].g : null) : shapes[0]);
+      this.info('IT STAYS PUT NOW', LIGHT, 1400);
+    }
+    this.saveDraft();
+  }
+
+  setSpeed(v, start = true) {
+    const shapes = this.moveShapes.filter((x) => x.mv);
+    if (!shapes.length) return;
+    const sp = clampSpeed(v);
+    if (shapes.every((x) => x.sp === sp)) return;
+    if (start) this.pushUndo();
+    for (const x of shapes) x.sp = sp;
+    clearTimeout(this._speedSave);
+    this._speedSave = setTimeout(() => this.saveDraft(), 300);
+    if (this.menu) { this.menu.layout(); this.menu.draw(); }
+  }
+
+  // the block goes to its end point, and its start point is where the end was
+  flipMotion() {
+    const shapes = this.moveShapes.filter((x) => x.mv);
+    if (!shapes.length) return;
+    this.pushUndo();
+    for (const x of shapes) { x.entity.object.position.add(x.mv); this.world.setMotion(x, x.mv.clone().negate()); }
+    if (this.selected?.kind === 'pathEnd') this.select(this.makeEnd(shapes[0]));
+    else if (this.selected?.kind === 'multi') this.select(this.makeMulti(this.selected.members, this.selected.g));
+    this.saveDraft();
+  }
+
+  pickPathEnd() {
+    const s = this.selected;
+    if (s?.kind === 'pathEnd') { const sh = s.owners; this.select(sh.length > 1 ? this.makeMulti(sh, sh[0].g != null && sh.every((x) => x.g === sh[0].g) ? sh[0].g : null) : sh[0]); return; }
+    const first = this.moveShapes.find((x) => x.mv);
+    if (first) this.select(this.makeEnd(first));
+  }
+
+  // The end point, selected: one pivot for every block that moves together (they share the path).
+  makeEnd(owner) {
+    const s = this.selected;
+    if (s?.kind === 'pathEnd' && s.owners.includes(owner)) return s;
+    let owners = s?.kind === 'multi' && s.members.includes(owner) ? s.members : owner.g != null ? this.groupMembers(owner.g) : [owner];
+    owners = owners.filter((x) => x.kind === 'shape' && x.mv);
+    if (!owners.includes(owner)) owners = [owner];
+    const box = new THREE.Box3();
+    this.world.root.object.updateMatrixWorld(true);
+    for (const x of owners) box.expandByObject(x.entity.object);
+    const base = box.getCenter(new THREE.Vector3()), pivot = new THREE.Object3D();
+    pivot.position.copy(base).add(owner.mv);
+    return { kind: 'pathEnd', owners, base, entity: { object: pivot }, pick: [] };
+  }
+
+  applyEnd(it) {
+    const mv = it.entity.object.position.clone().sub(it.base);
+    for (const x of it.owners) this.world.setMotion(x, mv, x.sp);
   }
 
   groupMembers(g) { return this.world.items.filter((x) => x.g === g && (x.kind === 'shape' || x.kind === 'orb')); }
@@ -3148,6 +3455,7 @@ export class MapMaker extends Component {
 
   // what clicking an item selects: its group, or the multi-selection it's part of
   targetFor(item) {
+    if (item.kind === 'pathGhost') return this.makeEnd(item.owner);
     const s = this.selected;
     if (s?.kind === 'multi' && s.members.includes(item)) return s;
     if (item.g != null && (item.kind === 'shape' || item.kind === 'orb')) {
@@ -3192,7 +3500,7 @@ export class MapMaker extends Component {
     const g = it.g != null ? this.nextGroupId() : null;
     const copies = it.members.map((x) => {
       const o = x.entity.object, p = o.position.clone().add(off).toArray();
-      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, m: x.m, g });
+      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, m: x.m, g, mv: x.mv?.toArray(), sp: x.sp });
     });
     this.select(this.makeMulti(copies, g));
     this.saveDraft();
@@ -3200,8 +3508,9 @@ export class MapMaker extends Component {
 
   // outlines round everything in a multi-selection (and what a swipe has picked up so far)
   updateHighlights() {
-    const list = this.mode !== 'edit' ? [] : this.sweep ? this.sweep.items : this.selected?.kind === 'multi' ? this.selected.members : [];
-    const color = this.sweep ? 0xb59cff : 0xa7f070;
+    const sel = this.selected;
+    const list = this.mode !== 'edit' ? [] : this.sweep ? this.sweep.items : sel?.kind === 'multi' ? sel.members : sel?.kind === 'pathEnd' ? sel.owners.map((x) => x.fx && { obj: x.fx.end }).filter(Boolean) : [];
+    const color = this.sweep ? 0xb59cff : sel?.kind === 'pathEnd' ? 0xffd24a : 0xa7f070;
     this.hl ||= [];
     while (this.hl.length < list.length) {
       const h = new THREE.Box3Helper(new THREE.Box3(), 0xffffff);
@@ -3213,7 +3522,7 @@ export class MapMaker extends Component {
     this.hl.forEach((h, i) => {
       const x = list[i];
       h.visible = !!x;
-      if (x) { h.box.setFromObject(x.kind === 'orb' ? x.pick[0] : x.entity.object); h.material.color.setHex(color); }
+      if (x) { h.box.setFromObject(x.obj || (x.kind === 'orb' ? x.pick[0] : x.entity.object)); h.material.color.setHex(color); }
     });
   }
 
@@ -3252,7 +3561,10 @@ export class MapMaker extends Component {
     }
     if (this.mode !== 'edit') return null;
     const picks = [];
-    for (const it of this.world.items) for (const m of it.pick) { m.userData.item = it; picks.push(m); }
+    for (const it of this.world.items) {
+      for (const m of it.pick) { m.userData.item = it; picks.push(m); }
+      if (it.fx) for (const m of it.fx.pickItem.pick) { m.userData.item = it.fx.pickItem; picks.push(m); }
+    }
     const hits = rc.intersectObjects(picks, false);
     if (hits.length) return { type: 'item', item: hits[0].object.userData.item, point: hits[0].point, distance: hits[0].distance };
     return null;
@@ -3361,7 +3673,7 @@ export class MapMaker extends Component {
       this.gizmoPicks.push(pick);
       this.handleMeshes.push(handle);
     };
-    const tool = it.kind === 'multi' ? this.tool : it.kind === 'orb' ? 'move' : it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
+    const tool = it.kind === 'pathEnd' ? 'move' : it.kind === 'multi' ? this.tool : it.kind === 'orb' ? 'move' : it.kind === 'spawn' || it.kind === 'board' ? (this.tool === 'scale' ? 'move' : this.tool) : it.kind !== 'shape' && this.tool === 'rotate' ? 'move' : this.tool;
     this.gizmoTool = tool;
     if (tool === 'move') {
       AXES.forEach((a, k) => {
@@ -3464,15 +3776,15 @@ export class MapMaker extends Component {
       if (Math.abs(sy) > 0.2) d.dist = Math.max(0.2 * this.rigScale, d.dist * (1 - sy * this.engine.deltaTime * 1.5));
       const point = ray.origin.clone().addScaledVector(ray.dir, d.dist);
       const pos = d.p0.clone().add(point.clone().sub(d.hit0));
-      if (this.snap && it.kind === 'multi') { const m = pos.sub(d.p0); pos.set(snapTo(m.x, GRID), snapTo(m.y, GRID), snapTo(m.z, GRID)).add(d.p0); }   // a group moves in whole grid steps
+      if (this.snap && (it.kind === 'multi' || it.kind === 'pathEnd')) { const m = pos.sub(d.p0); pos.set(snapTo(m.x, GRID), snapTo(m.y, GRID), snapTo(m.z, GRID)).add(d.p0); }   // a group moves in whole grid steps
       else if (this.snap) pos.set(snapTo(pos.x, GRID), snapTo(pos.y, GRID), snapTo(pos.z, GRID));
       o.position.copy(pos);
       d.lastPoint = point;
     } else if (h.kind === 'axis') {
       const t = lineParam(d.p0, d.axis, ray);
       if (t === null) return;
-      const pos = d.p0.clone().addScaledVector(d.axis, this.snap && it.kind === 'multi' ? snapTo(t - d.t0, GRID) : t - d.t0);
-      if (this.snap && it.kind !== 'multi') pos.setComponent(h.axis, snapTo(pos.getComponent(h.axis), GRID));
+      const pos = d.p0.clone().addScaledVector(d.axis, this.snap && (it.kind === 'multi' || it.kind === 'pathEnd') ? snapTo(t - d.t0, GRID) : t - d.t0);
+      if (this.snap && it.kind !== 'multi' && it.kind !== 'pathEnd') pos.setComponent(h.axis, snapTo(pos.getComponent(h.axis), GRID));
       o.position.copy(pos);
       d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
     } else if (h.kind === 'ring') {
@@ -3507,6 +3819,7 @@ export class MapMaker extends Component {
       d.lastPoint = d.p0.clone().addScaledVector(d.axis, t);
     }
     if (it.kind === 'multi') this.applyMulti(it);
+    if (it.kind === 'pathEnd') this.applyEnd(it);
     d.changed = true;
   }
 

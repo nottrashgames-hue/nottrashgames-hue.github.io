@@ -277,6 +277,7 @@ export default class GorillaPlayer extends Component {
     }
 
     if (this._placeVR) this.placeVRHead();
+    this.ride();
     this.rigidbodyStep(dt);
     this.locomotion(dt);
     this.placeCamera();
@@ -398,6 +399,7 @@ export default class GorillaPlayer extends Component {
     this.lastHeadPosition = this.headPosition();
     this.lastPosition.copy(this.object.position);
     this.velocity.set(0, 0, 0);
+    this._carrier = this._groundEnt = null; this._handEnt = [null, null];
     this.touchedSurfaces?.clear();
     for (const v of this.velocityHistory || []) v.set(0, 0, 0);
     this.denormalizedVelocityAverage?.set(0, 0, 0);
@@ -554,7 +556,30 @@ export default class GorillaPlayer extends Component {
   }
   get recentlyBounced() { return (this._bounceT || []).some((t) => performance.now() - t < 250); }
 
+  // Moving platforms (the map sets .moveDelta and .moveVel on a moving block's entity each frame).
+  // A hand holding on to one, or the body standing on one, is carried along with it, and your own
+  // speed is kept relative to it: so letting go or stepping off keeps its speed, and a jump off it
+  // adds its speed to yours (a jump the way it's going goes further, against it goes less far).
+  ride() {
+    const hands = this._handEnt || [null, null];
+    const held = [0, 1].filter((i) => this.wasTouching[i] && hands[i]?.moveVel);
+    for (const i of held) this.lastHand[i].add(hands[i].moveDelta);
+    const ground = this._groundEnt?.moveVel ? this._groundEnt : null;
+    const carrier = held.length ? hands[held[0]] : ground;
+    if (carrier !== this._carrier) {
+      if (this._carrier?.moveVel) this.velocity.add(this._carrier.moveVel);   // off it: its speed is now yours
+      if (carrier) this.velocity.sub(carrier.moveVel);                       // on it: your speed is relative to it
+      this._carrier = carrier;
+    }
+    if (!carrier) return;
+    const d = carrier.moveDelta;
+    this.object.position.add(d);
+    this.lastHeadPosition.add(d);
+    this.lastPosition.add(d);   // so the throw you measure is your own push, on top of its speed
+  }
+
   rigidbodyStep(dt) {
+    this._groundEnt = null;
     (this.touchedSurfaces ||= new Set()).clear();
     this._icy = false;
     // Gravity grows with the rig, so jumps and falls feel the same for your body at any Player Scale.
@@ -593,7 +618,7 @@ export default class GorillaPlayer extends Component {
           if (surface) this.touchedSurfaces.add(surface);
           if (surface === 'bouncy' && vn < -1 * this.rigScale) this.bounce(2, hit.normal, -vn);
           else if (vn < 0) this.velocity.addScaledVector(hit.normal, -vn);
-          if (hit.normal.y > 0.6) { this.grounded = true; if (surface === 'slippery') this._icy = true; }
+          if (hit.normal.y > 0.6) { this.grounded = true; this._groundEnt = hit.entity; if (surface === 'slippery') this._icy = true; }
           pushed = true;
         }
       }
@@ -616,6 +641,7 @@ export default class GorillaPlayer extends Component {
     const springy = [false, false];   // ... and that surface is bouncy
     this._bounced = false;
     this.touchedSurfaces ||= new Set();
+    const handEnt = (this._handEnt = [null, null]);   // what each hand holds (moving platforms carry it)
     for (let i = 0; i < 2; i++) {
       if (ghost[i]) continue;
       const current = this.currentHandPosition(i);
@@ -623,6 +649,7 @@ export default class GorillaPlayer extends Component {
       const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, true);
       if (final) {
         const hit = this._castHit, surface = this.surfaceOf(hit), n = hit?.normal;
+        handEnt[i] = hit?.entity || null;
         if (surface) this.touchedSurfaces.add(surface);
         if (this.wasTouching[i]) firstIteration[i].copy(this.lastHand[i]).sub(current);
         else firstIteration[i].copy(final).sub(current);
@@ -671,6 +698,7 @@ export default class GorillaPlayer extends Component {
       const final = this.iterativeCollisionSphereCast(this.lastHand[i], this.minimumRaycastDistance, travel, this.defaultPrecision, !both);
       if (final) {
         this.lastHand[i].copy(final); colliding[i] = true;
+        handEnt[i] = this._castHit?.entity || handEnt[i];
         const surface = this.surfaceOf(this._castHit);
         if (surface) this.touchedSurfaces.add(surface);
         if (surface !== 'slippery') grip[i] = true;

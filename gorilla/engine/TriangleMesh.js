@@ -52,6 +52,15 @@ export class TriangleMesh {
     return node;
   }
 
+  // Slide every triangle by (x, y, z), keeping the hierarchy (a moving platform: much cheaper than a rebuild).
+  translate(x, y, z) {
+    const t = this.tris, d = [x, y, z];
+    for (let i = 0; i < t.length; i += 3) { t[i] += x; t[i + 1] += y; t[i + 2] += z; }
+    const walk = (n) => { if (!n) return; for (let a = 0; a < 3; a++) { n.min[a] += d[a]; n.max[a] += d[a]; } walk(n.left); walk(n.right); };
+    walk(this.root);
+    this.min.add({ x, y, z }); this.max.add({ x, y, z });
+  }
+
   // Nearest triangle to p.
   closest(p, maxDistance = Infinity) {
     const best = { distance: maxDistance, point: new THREE.Vector3(), tri: -1 };
