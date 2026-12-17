@@ -1,0 +1,7 @@
+Start and finish sounds, by Kenney (www.kenney.nl), CC0 1.0 (public domain):
+https://creativecommons.org/publicdomain/zero/1.0/
+
+run-ready.ogg   = glass_001.ogg        from "Interface Sounds" (kenney.nl/assets/interface-sounds)
+run-go.ogg      = maximize_006.ogg     from "Interface Sounds"
+run-finish.ogg  = jingles_STEEL10.ogg  from "Music Jingles" (kenney.nl/assets/music-jingles)
+run-missed.ogg  = jingles_STEEL07.ogg  from "Music Jingles"

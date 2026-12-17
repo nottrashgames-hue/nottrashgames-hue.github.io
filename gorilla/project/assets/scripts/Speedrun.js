@@ -26,6 +26,7 @@ import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
 import { TouchPanel, PALETTE, tone, mix, roundRect, drawIcon } from '/gorilla/engine/components/TouchPanel.js';
 import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
+import { assetUrl } from '/gorilla/engine/Assets.js';
 
 const SCENES = {
   menu: 'assets/scenes/Main.scene.json',
@@ -92,6 +93,32 @@ function beep(freq = 660, time = 0.12, vol = 0.15, type = 'square') {
     o.type = type; o.frequency.value = freq;
     g.gain.setValueAtTime(vol, ac.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + time);
     o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + time + 0.02);
+  } catch { /* no audio */ }
+}
+// The start and finish sounds (Kenney, CC0: see assets/audio/run-sounds-credits.txt). Loaded once; until
+// they're ready (or if they can't load) the old beeps play instead.
+const RUN_SOUNDS = { ready: ['assets/audio/run-ready.ogg', 0.5], go: ['assets/audio/run-go.ogg', 0.55], finish: ['assets/audio/run-finish.ogg', 0.7], missed: ['assets/audio/run-missed.ogg', 0.6] };
+const runBuffers = {};
+let runSoundsLoading = false;
+function loadRunSounds() {
+  if (runSoundsLoading) return;
+  runSoundsLoading = true;
+  try {
+    const ac = (window.canopyAudio ||= THREE.AudioContext.getContext());
+    for (const [k, [url]] of Object.entries(RUN_SOUNDS)) {
+      fetch(assetUrl(url)).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(r.status))).then((b) => ac.decodeAudioData(b)).then((buf) => { runBuffers[k] = buf; }).catch(() => {});
+    }
+  } catch { /* no audio */ }
+}
+function runSound(name, fallback) {
+  const buf = runBuffers[name];
+  if (!buf) { fallback(); return; }
+  try {
+    const ac = (window.canopyAudio ||= THREE.AudioContext.getContext());
+    if (ac.state === 'suspended') ac.resume();
+    const src = ac.createBufferSource(), g = ac.createGain();
+    src.buffer = buf; g.gain.value = RUN_SOUNDS[name][1];
+    src.connect(g).connect(ac.destination); src.start();
   } catch { /* no audio */ }
 }
 function buzz(player, strength = 0.6, ms = 60) {
@@ -611,6 +638,7 @@ class MapWorld {
 // Touch START (head or a hand) to start the clock (touching it again restarts it), touch FINISH to stop.
 class RunClock {
   constructor(world, player, onFinish) {
+    loadRunSounds();
     this.world = world; this.player = player; this.onFinish = onFinish;
     this.running = false; this.t0 = 0; this.last = null; this.best = null;
     this.message = null;      // { text, color, until }
@@ -654,7 +682,7 @@ class RunClock {
     if (!p?.lastHand) return;
     const inStart = this.touching('start');
     if (inStart) {
-      if (!this.inStart) { beep(520, 0.1); buzz(p, 0.4, 40); }
+      if (!this.inStart) { runSound('ready', () => beep(520, 0.1)); buzz(p, 0.4, 40); }
       this.running = true;
       this.t0 = performance.now();
       this.trace = [this.sample(0)]; this.hits = []; this.every = 100; this.nextSample = 100;
@@ -662,7 +690,7 @@ class RunClock {
       this.claimed.clear();
       this.showOrbs();
     } else if (this.inStart && this.running) {
-      beep(880, 0.15);
+      runSound('go', () => beep(880, 0.15));
     }
     this.inStart = inStart;
     if (this.running) {
@@ -682,14 +710,14 @@ class RunClock {
       this.running = false;
       this.showOrbs();
       if (missed > 0) {   // didn't get every orb: the run doesn't count
-        beep(220, 0.2, 0.12, 'triangle');
+        runSound('missed', () => beep(220, 0.2, 0.12, 'triangle'));
         this.message = { text: `Missed ${missed} ${missed === 1 ? 'orb' : 'orbs'}  ·  time not saved`, color: ORANGE, until: performance.now() + 5000 };
         return;
       }
       this.last = ms;
       const pb = this.best === null || ms < this.best;
       if (pb) this.best = ms;
-      beep(660, 0.12); setTimeout(() => beep(990, 0.25), 120);
+      runSound('finish', () => { beep(660, 0.12); setTimeout(() => beep(990, 0.25), 120); });
       buzz(p, 1, 150);
       this.message = { text: `Finished in ${formatTime(ms)}${pb ? '  ·  new best' : ''}`, color: YELLOW, until: performance.now() + 5000 };
       const end = this.sample(ms), tr = this.trace;
