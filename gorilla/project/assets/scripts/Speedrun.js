@@ -831,8 +831,95 @@ function spawnPanel(scene, Cls, name, props, pos, lookAt) {
   return comp;
 }
 
+// ================================================================= a picture of a map
+// The whole map from above and behind its spawn, drawn once into a canvas (the map's page in the Play
+// menu). Call it from an update: it uses the game's renderer between frames.
+async function mapPicture(engine, data, w, h) {
+  const num = (a, n, d) => (Array.isArray(a) && a.length === n && a.every(Number.isFinite) ? a : d);
+  const scene = new THREE.Scene(), trash = [], keep = (x) => { trash.push(x); return x; };
+  const geos = {
+    cube: () => new THREE.BoxGeometry(1, 1, 1), sphere: () => new THREE.SphereGeometry(0.5, 24, 12), cylinder: () => new THREE.CylinderGeometry(0.5, 0.5, 1, 24), cone: () => new THREE.ConeGeometry(0.5, 1, 24),
+    pyramid: () => { const g = new THREE.ConeGeometry(Math.SQRT1_2, 1, 4, 1).rotateY(Math.PI / 4).toNonIndexed(); g.computeVertexNormals(); return g; },
+  };
+  // blocks of the same kind and see-throughness are drawn together
+  const groups = new Map(), pts = [];
+  for (const d of data?.shapes || []) {
+    const t = SHAPES.includes(d.t) ? d.t : 'cube', o = Number.isFinite(d.o) ? d.o : 1;
+    if (o <= 0) continue;
+    const m = new THREE.Matrix4().compose(new THREE.Vector3(...num(d.p, 3, [0, 0, 0])), new THREE.Quaternion(...num(d.q, 4, [0, 0, 0, 1])).normalize(), new THREE.Vector3(...num(d.s, 3, [1, 1, 1])));
+    const key = t + o;
+    if (!groups.has(key)) groups.set(key, { t, o, list: [] });
+    groups.get(key).list.push([m, d.c || COLORS[0]]);
+    for (let i = 0; i < 8; i++) pts.push(new THREE.Vector3(i & 1 ? 0.5 : -0.5, i & 2 ? 0.5 : -0.5, i & 4 ? 0.5 : -0.5).applyMatrix4(m));
+  }
+  const made = {}, geo = (t) => (made[t] ||= keep(geos[t]()));
+  for (const { t, o, list } of groups.values()) {
+    const im = keep(new THREE.InstancedMesh(geo(t), keep(new THREE.MeshStandardMaterial({ roughness: 0.9, transparent: o < 1, opacity: o, depthWrite: o === 1 })), list.length));
+    list.forEach(([m, c], i) => { im.setMatrixAt(i, m); im.setColorAt(i, new THREE.Color(c)); });
+    im.castShadow = o > 0.6; im.receiveShadow = true; im.frustumCulled = false;
+    scene.add(im);
+  }
+  const ball = (p, r, color) => {
+    const m = new THREE.Mesh(geo('sphere'), keep(new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.5, transparent: true, opacity: 0.75 })));
+    m.position.fromArray(num(p, 3, [0, 0, 0])); m.scale.setScalar(r * 2); scene.add(m);
+    for (const s of [-r, r]) pts.push(m.position.clone().addScalar(s));
+  };
+  if (data?.start) ball(data.start.p, data.start.r || 0.6, START_COLOR);
+  if (data?.end) ball(data.end.p, data.end.r || 0.6, FINISH_COLOR);
+  for (const o of Array.isArray(data?.orbs) ? data.orbs : []) ball(o.p, ORB_R, ORB_COLOR);
+  if (!pts.length) pts.push(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+  // the view: as close as it can be with everything in it
+  const cam = new THREE.PerspectiveCamera(32, w / h, 0.1, 1000), yaw = (Number(data?.spawn?.yaw) || 0) + 0.6;
+  const dir = new THREE.Vector3(Math.sin(yaw), 0.62, Math.cos(yaw)).normalize();
+  const right = new THREE.Vector3().crossVectors(UP, dir).normalize(), up = new THREE.Vector3().crossVectors(dir, right);
+  const ty = Math.tan(THREE.MathUtils.degToRad(16)), tx = ty * w / h;
+  const at = new THREE.Box3().setFromPoints(pts).getCenter(new THREE.Vector3()), v = new THREE.Vector3();
+  let dist = 1;
+  for (let k = 0; k < 4; k++) {
+    dist = 0.5;
+    for (const q of pts) { v.subVectors(q, at); dist = Math.max(dist, v.dot(dir) + Math.abs(v.dot(right)) / tx, v.dot(dir) + Math.abs(v.dot(up)) / ty); }
+    // move it to the middle of the picture
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const q of pts) { v.subVectors(q, at); const z = dist - v.dot(dir) + 1e-3, x = v.dot(right) / z, y = v.dot(up) / z; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    at.addScaledVector(right, (x0 + x1) / 2 * dist * 0.7).addScaledVector(up, (y0 + y1) / 2 * dist * 0.7);
+  }
+  const r3d = pts.reduce((a, q) => Math.max(a, q.distanceTo(at)), 1);
+  dist *= 1.12;
+  cam.position.copy(at).addScaledVector(dir, dist); cam.up.copy(UP); cam.lookAt(at);
+  cam.near = Math.max(0.05, dist - r3d * 1.2); cam.far = dist + r3d * 1.5; cam.updateProjectionMatrix(); cam.updateMatrixWorld(true);
+  // the light of the Map scene, and its sky
+  scene.add(new THREE.HemisphereLight('#d4e8ff', '#5d6b45', 1.3));
+  const sun = new THREE.DirectionalLight('#fff4e0', 2.6);
+  sun.position.copy(at).addScaledVector(right, -r3d * 0.9).addScaledVector(UP, r3d * 1.6).addScaledVector(dir, r3d * 0.5); sun.target.position.copy(at);
+  sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024); sun.shadow.normalBias = r3d * 0.004;
+  Object.assign(sun.shadow.camera, { left: -r3d, right: r3d, top: r3d, bottom: -r3d, near: 0.01, far: r3d * 4 }); sun.shadow.camera.updateProjectionMatrix();
+  scene.add(sun, sun.target);
+  const sky = document.createElement('canvas'); sky.width = 4; sky.height = 128;
+  const sg = sky.getContext('2d'), grad = sg.createLinearGradient(0, 0, 0, 128);
+  grad.addColorStop(0, '#2f6fe0'); grad.addColorStop(1, '#b3dcff'); sg.fillStyle = grad; sg.fillRect(0, 0, 4, 128);
+  const bg = keep(new THREE.CanvasTexture(sky)); bg.colorSpace = THREE.SRGBColorSpace; scene.background = bg;
+
+  const r = engine.renderer, rt = keep(new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 })), out = keep(new THREE.WebGLRenderTarget(w, h)), pass = keep(new OutputPass());
+  const prev = r.getRenderTarget(), xrWas = r.xr.enabled, auto = r.shadowMap.autoUpdate, need = r.shadowMap.needsUpdate;
+  try {
+    try {
+      r.xr.enabled = false; r.shadowMap.autoUpdate = true;
+      r.setRenderTarget(rt); r.clear(); r.render(scene, cam);
+      pass.render(r, out, rt);
+    } finally { r.xr.enabled = xrWas; r.shadowMap.autoUpdate = auto; r.shadowMap.needsUpdate = need; r.setRenderTarget(prev); }
+    const px = new Uint8Array(w * h * 4);
+    await r.readRenderTargetPixelsAsync(out, 0, 0, w, h, px);
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d'), img = g.createImageData(w, h), row = w * 4;
+    for (let y = 0; y < h; y++) img.data.set(px.subarray((h - 1 - y) * row, (h - y) * row), y * row);   // GPU rows run bottom-up
+    g.putImageData(img, 0, 0);
+    return c;
+  } finally { for (const x of trash) x.dispose(); sun.dispose(); }
+}
+
 // ================================================================= Map Browser
-// PLAY: every published map. CREATE: your maps, saved on this device and published, with New map.
+// PLAY: every published map; pressing one opens its page (a picture of it, your best time, who made
+// it, Play and Report). CREATE: your maps, saved on this device and published, with New map.
 export class MapBrowser extends TouchPanel {
   static category = 'Speedrun';
   static allowMultiple = false;
@@ -845,6 +932,7 @@ export class MapBrowser extends TouchPanel {
 
   onAttach() {
     this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.scroll = 0; this.scrollTarget = 0;
+    this.page = null;   // the map whose page is open
     this.status = ''; this.loading = false; this.confirm = null; this.busy = false; this.counts = {};
     super.onAttach();
     this.open = !this.openFromMenu;
@@ -864,7 +952,7 @@ export class MapBrowser extends TouchPanel {
     // desktop: the mouse wheel scrolls the list you're looking at
     this._onWheel = (e) => {
       const p = this.findPlayer();
-      if (!this.open || this.confirm || (p && p._uiAim !== this)) return;
+      if (!this.open || this.confirm || this.page || (p && p._uiAim !== this)) return;
       this.scrollTo(this.scrollTarget + e.deltaY * (e.deltaMode === 1 ? 12 : 0.25));
     };
     window.addEventListener('wheel', this._onWheel, { passive: true });
@@ -882,7 +970,7 @@ export class MapBrowser extends TouchPanel {
     this.open = true;
     this.view = view;
     this.scroll = this.scrollTarget = 0;
-    this.confirm = null;
+    this.confirm = null; this.page = null;
     this.mesh.visible = true;
     this.handLock = [true, true];     // the hand that pressed the menu button doesn't also press a map
     this._poked = [true, true];
@@ -907,7 +995,8 @@ export class MapBrowser extends TouchPanel {
     const sec = dt > 1 ? dt / 1000 : dt || 1 / 60;
     // VR: either thumbstick scrolls while you stand at the browser
     const p = this.findPlayer();
-    if (p?.vr && !this.confirm) {
+    if (this.page) this.updatePage();
+    if (p?.vr && !this.confirm && !this.page) {
       const head = this.toLocal(p.headPosition());
       if (head.z > 0 && head.z < 3 && Math.abs(head.x) < this.width) {
         for (const i of [0, 1]) {
@@ -977,7 +1066,7 @@ export class MapBrowser extends TouchPanel {
     ];
   }
 
-  onDetach() { this.ship?.dispose(); for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
+  onDetach() { this.page = null; this.ship?.dispose(); for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
 
   async fetch() {
     this.saved = LocalMaps.all();
@@ -1023,8 +1112,94 @@ export class MapBrowser extends TouchPanel {
   }
 
 
+  // ---------------------------------------------------------------- one map's page
+  openPage(map) {
+    const pg = (this.page = { map, info: null, error: '', pic: null, drawing: false, stage: null, first: 0, reported: false, sending: false, note: '' });
+    this.engine.cloud.rpc('map_page', { p_map: map.id, p_player: this.engine.profile.id })
+      .then((info) => { if (info) pg.info = info; else pg.error = "This map isn't online anymore"; })
+      .catch((err) => { pg.error = `Couldn't load it: ${err.message}`; })
+      .finally(() => this.refreshPage(pg));
+  }
+  // redraw, if that page is still the open one
+  refreshPage(pg) { if (this.page === pg) { this.layout(); this.draw(); } }
+
+  updatePage() {
+    const pg = this.page, v = this.engine.friends?.version;
+    if (pg.info && !pg.drawing) {
+      pg.drawing = true;
+      const [, , w, h] = this.pictureBox;
+      mapPicture(this.engine, pg.info.scene, w * 3, h * 3).then((c) => { pg.pic = c; })
+        .catch((err) => { console.warn('Map picture:', err.message); pg.error = "Couldn't draw this map"; })
+        .finally(() => this.refreshPage(pg));
+    }
+    if (v !== this._fv) { this._fv = v; this.draw(); }   // a profile picture arrived
+  }
+
+  get pictureBox() { return [12, 40, 180, 134]; }
+  get makers() { const { info, map } = this.page; return info?.makers || [{ name: map.author || 'someone', color: map.author_color, role: 'owner' }]; }
+
+  layoutPage(els, W, H, pad) {
+    const pg = this.page, by = H - pad - 32;
+    els.push({ id: 'pgback', icon: 'back', color: GREY, rect: [pad, 10, 30, 22] });
+    if (pg.stage === 'report') {
+      const half = (W - pad * 2 - 8) / 2;
+      MAP_REASONS.forEach((r, i) => els.push({ id: 'reason:' + i, reason: r, label: r, color: mix(RED, PALETTE.slate, 0.45), rect: [pad + (i % 2) * (half + 8), 62 + Math.floor(i / 2) * 54, half, 46], disabled: pg.sending }));
+      return;
+    }
+    const n = this.makers.length;
+    if (n > 4) {
+      els.push({ id: 'mkprev', icon: 'back', color: GREY, rect: [W - pad - 46, 77, 21, 14], disabled: pg.first <= 0 });
+      els.push({ id: 'mknext', icon: 'next', color: GREY, rect: [W - pad - 21, 77, 21, 14], disabled: pg.first + 4 >= n });
+    }
+    els.push({ id: 'play', label: 'Play', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.15), rect: [pad, by, 180, 32] });
+    els.push({ id: 'pgreport', label: pg.reported ? 'Reported' : 'Report', icon: pg.reported ? 'check' : 'flag', color: GREY, rect: [pad + 188, by, W - pad * 2 - 188, 32], disabled: pg.reported });
+  }
+
+  drawPage(ctx, W, H) {
+    const pad = 12, pg = this.page, { map, info } = pg;
+    this.text(pg.stage === 'report' ? `Report ${map.title || 'this map'}` : map.title || 'Untitled', pad + 38, 21.5, { size: 8.5, weight: 700, maxWidth: W - pad * 2 - 40 });
+    if (pg.stage === 'report') {
+      this.text(pg.sending ? 'Sending…' : pg.note || 'Why? Pick one. An admin will check it.', pad, 48, { size: 4.8, weight: 500, color: pg.note ? '#ff8a8f' : LIGHT, maxWidth: W - pad * 2 });
+    } else {
+      // the map
+      const [bx, by, bw, bh] = this.pictureBox;
+      ctx.fillStyle = '#0b0c0f'; roundRect(ctx, bx, by, bw, bh, 8); ctx.fill();
+      if (pg.pic) { ctx.save(); roundRect(ctx, bx, by, bw, bh, 8); ctx.clip(); ctx.drawImage(pg.pic, bx, by, bw, bh); ctx.restore(); }
+      else this.text(pg.error || 'Loading the map…', bx + bw / 2, by + bh / 2, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: bw - 16 });
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 1.4; roundRect(ctx, bx, by, bw, bh, 8); ctx.stroke();
+      // your best time
+      const x = bx + bw + 8, w = W - pad - x, best = info?.best_ms;
+      this.caption('Your best', x, 45);
+      const tw = this.text(best ? formatTime(best) : info ? 'No time yet' : pg.error ? '--' : '…', x, 59, { size: best ? 9 : 6, weight: 700, color: best ? PALETTE.white : LIGHT, maxWidth: w - 26 });
+      if (best) this.text(`#${info.rank}`, x + tw + 6, 60, { size: 5.4, weight: 700, color: info.rank === 1 ? YELLOW : LIGHT });
+      // who made it
+      const list = this.makers;
+      this.caption('Made by', x, 84);
+      list.slice(pg.first, pg.first + 4).forEach((m, i) => {
+        const y = 94 + i * 20;
+        ctx.fillStyle = 'rgba(255,255,255,0.045)'; roundRect(ctx, x, y, w, 18.5, 5); ctx.fill();
+        drawFace(this, x + 10, y + 9.2, 6.6, m.color, m.id, m.pic);
+        const two = list.length > 1;
+        this.text(m.name || 'Player', x + 21, y + (two ? 6.4 : 9.4), { size: 4.8, weight: 700, maxWidth: w - 25 });
+        if (two) this.text(m.role === 'owner' ? 'Owner' : 'Crew', x + 21, y + 13.6, { size: 3.4, weight: 600, color: m.role === 'owner' ? YELLOW : LIGHT });
+      });
+    }
+    for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
+  }
+
+  async reportMap(reason) {
+    const pg = this.page;
+    pg.sending = true; pg.note = ''; this.refreshPage(pg);
+    try {
+      await getFriends(this.engine).rpc('report_map', { p_map: pg.map.id, p_reason: reason });
+      pg.reported = true; pg.stage = null;
+    } catch (err) { pg.note = `Couldn't send it: ${err.message}`; }
+    pg.sending = false; this.refreshPage(pg);
+  }
+
   layout() {
     const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
+    if (this.page) { this.layoutPage(els, W, H, pad); this.elements = els; return; }
     if (this.confirm) {
       const dw = 236, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2, bw = (dw - 36) / 2;
       els.push({ id: 'cancel', label: 'Cancel', color: GREY, rect: [dx + 12, dy + dh - 32, bw, 22] });
@@ -1069,6 +1244,7 @@ export class MapBrowser extends TouchPanel {
   }
 
   drawContent(ctx, W, H) {
+    if (this.page) { this.drawPage(ctx, W, H); return; }
     const pad = 12;
     const title = this.view === 'mine' ? 'My maps' : 'Maps';
     const tw = this.text(title, pad, 21, { size: 9, weight: 700 });
@@ -1263,7 +1439,13 @@ export class MapBrowser extends TouchPanel {
     else if (id.startsWith('sdel:')) this.confirm = { kind: e.local.publishedId ? 'online' : e.local.crewOnly ? 'crew' : 'local', id: e.local.publishedId || e.local.id, localId: e.local.remote ? null : e.local.id, crewId: e.local.crew?.role === 'owner' ? e.local.crew.id : e.local.crewId || null, title: e.local.title };
     else if (id === 'cancel') this.confirm = null;
     else if (id === 'reallydelete') this.deleteMap();
-    else if (e.map && id.startsWith('map:')) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
+    else if (e.map && id.startsWith('map:')) this.openPage(e.map);
+    // a map's page
+    else if (id === 'pgback') { if (this.page.stage) { this.page.stage = null; this.page.note = ''; } else this.page = null; }
+    else if (id === 'play') { const m = this.page.map; pickMap({ id: m.id, title: m.title, author: m.author }); this.go(SCENES.play); }
+    else if (id === 'pgreport') this.page.stage = 'report';
+    else if (id.startsWith('reason:')) this.reportMap(e.reason);
+    else if (id === 'mkprev' || id === 'mknext') this.page.first = Math.max(0, this.page.first + (id === 'mknext' ? 4 : -4));
     this.layout();
   }
 
@@ -1789,6 +1971,12 @@ class Avatars {
   changed() { this.engine.friends?.changed(); }
 }
 function getAvatars(engine) { return (engine.avatars ||= new Avatars(engine)); }
+// a player's profile picture in a circle on a panel, or their colour while they have none
+function drawFace(panel, x, y, r, color, id, v) {
+  const { ctx } = panel, img = getAvatars(panel.engine).get(id, v);
+  if (img) { ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.clip(); ctx.drawImage(img, x - r, y - r, r * 2, r * 2); ctx.restore(); return; }
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = color || '#ffffff'; ctx.fill();
+}
 
 // A camera for your profile picture: it floats in front of you looking back at you. VR: grab it with
 // a grip to move it (it keeps looking at you) and pull the trigger while holding it to take the photo.
@@ -2214,7 +2402,7 @@ class FriendPopup {
 class ShipHost {
   constructor(browser) {
     this.engine = browser.engine; this.scene = browser.scene;
-    this.isShip = true; this.menu = null; this.mod = null; this.lastTab = 'profile';
+    this.isShip = true; this.menu = null; this.mod = null;
     this.friends = getFriends(this.engine);
     this.friends.place = 'ship'; this.friends.soon();
   }
@@ -2227,11 +2415,8 @@ class ShipHost {
     this.popup.update(this.friends);
   }
   menuPressed() { return SpeedrunMap.prototype.menuPressed.call(this); }
-  toggleMenu() {
-    SpeedrunMap.prototype.toggleMenu.call(this);
-    if (this.menu) { this.menu.setTab(this.lastTab); }
-  }
-  closeMenu() { if (this.menu) this.lastTab = this.menu.tab; SpeedrunMap.prototype.closeMenu.call(this); }
+  toggleMenu() { SpeedrunMap.prototype.toggleMenu.call(this); }
+  closeMenu() { SpeedrunMap.prototype.closeMenu.call(this); }
   placeMenu(panel = this.menu) { SpeedrunMap.prototype.placeMenu.call(this, panel); }
   // a friend's server: load their map and join it
   joinFriend(f) {
@@ -2298,9 +2483,10 @@ class BanPanel extends TouchPanel {
 }
 
 // ================================================================= the in-map menu (menu button)
-// Tabs along the top: Map (top 5, Respawn, Leave, Report map), Players (everyone on this server:
-// mute them for yourself, report them) and, for admins, Admin (reports, map reports, bans,
-// leaderboard times, tools).
+// Opens on a home page of big buttons, one for each page: Map (top 5, Respawn, Leave, Report map),
+// Players (everyone on this server: add, mute, report), Profile, Notifications, Friends and, for
+// staff, Admin (which has its own buttons for reports, bans, times and tools). Every page has its
+// name at the top and a back button in the top left corner.
 class MapMenu extends TouchPanel {
   static props = {
     width: { type: 'number', default: 0.52 },
@@ -2310,7 +2496,7 @@ class MapMenu extends TouchPanel {
 
   onAttach() {
     this.owner = null;
-    this.tab = 'map'; this.sub = 'reports'; this.view = null; this.page = 0; this.toast = null; this.shift = true;
+    this.screen = 'home'; this.sub = null; this.view = null; this.page = 0; this.toast = null; this.shift = true;
     super.onAttach();
     // drawn over the world; your hands still show in front of it
     const m = this.material;
@@ -2342,14 +2528,24 @@ class MapMenu extends TouchPanel {
   get typing() { return this.view?.type === 'sanction' || this.view?.type === 'search'; }
   say(text, color = GREEN) { this.toast = { text, color, until: performance.now() + 2800 }; this.layout(); this.draw(); }
   go(view) { this.view = view; this.vpage = 0; this.layout(); this.draw(); }
-  setTab(t) {
-    this.tab = t; this.view = null; this.page = 0;
+  openPage(screen) {
+    this.screen = screen; this.sub = null; this.view = null; this.page = 0;
     this.stopPhoto();
-    if (t === 'admin') this.mod?.loadOverview();
-    if (t === 'players') this.mod?.refreshPeers();
-    if (t === 'notes') this.friends?.markRead();
-    if (t === 'profile' || t === 'notes' || t === 'friends') this.friends?.poll();
+    if (screen === 'admin') this.mod?.loadOverview();
+    if (screen === 'players') this.mod?.refreshPeers();
+    if (screen === 'notes') this.friends?.markRead();
+    if (screen === 'profile' || screen === 'notes' || screen === 'friends') this.friends?.poll();
     this.layout(); this.draw();
+  }
+  // the back button: one step back, ending at the home page
+  goBack() {
+    const v = this.view;
+    if (v) {
+      if (v.type === 'photo') this.stopPhoto();
+      this.view = v.cancel || v.back || null; this.vpage = 0;
+      this.layout(); this.draw();
+    } else if (this.sub) { this.sub = null; this.page = 0; this.layout(); this.draw(); }
+    else this.openPage('home');
   }
   async run(fn, done) {
     if (this.busy) return;
@@ -2363,14 +2559,14 @@ class MapMenu extends TouchPanel {
     super.update(dt);
     const o = this.owner, now = performance.now();
     let key = `${this.mod?.version}|${this.net.readyPeers.length}|${this.toast && this.toast.until > now}`;
-    if (this.tab === 'map' && o?.clock?.running) key += '|' + Math.floor(o.clock.elapsed / 100);
-    if (this.tab === 'admin' || this.view?.type === 'player') key += '|' + Math.floor(now / 1000);
+    if (this.screen === 'map' && o?.clock?.running) key += '|' + Math.floor(o.clock.elapsed / 100);
+    if (this.screen === 'admin' || this.view?.type === 'player') key += '|' + Math.floor(now / 1000);
     key += '|' + (this.friends?.version ?? '');
     if (this.view?.type === 'search') key += '|' + Math.floor(now / 500);
     if (this.photo) { this.photo.update(dt); if (this.view?.type !== 'photo') this.stopPhoto(); else key += '|' + this.photo.frame; }
-    if (this.tab === 'notes' && !this.view && this.friends?.unread) this.friends.markRead();
+    if (this.screen === 'notes' && !this.view && this.friends?.unread) this.friends.markRead();
     if (key !== this._key) { this._key = key; this.layout(); this.draw(); }
-    if (this.tab === 'admin' && now - (this.mod?.overviewAt || 0) > 10000) this.mod?.loadOverview();
+    if (this.screen === 'admin' && now - (this.mod?.overviewAt || 0) > 10000) this.mod?.loadOverview();
   }
 
   // ------------------------------------------------------------------ who's here
@@ -2386,51 +2582,70 @@ class MapMenu extends TouchPanel {
   sanctionOf(playerId, kind) { return this.mod?.overview?.sanctions?.find((s) => s.player_id === playerId && s.kind === kind) || null; }
 
   // ------------------------------------------------------------------ layout
+  // (a press can close the menu, and a reply can arrive after it closed: nothing to draw then)
+  draw() { if (this.engine) super.draw(); }
   layout() {
+    if (!this.engine) return;
     const W = this.canvas.width, H = this.canvas.height, pad = 12, els = [];
-    const tabs = this.tabList(), gap = 4, room = W - pad * 2 - 22 - 6 - gap * (tabs.length - 1), ts = 5.4 / PixelFont.CAP;
-    const want = tabs.map(([, label, icon]) => Math.max(icon ? 74 : 0, PixelFont.measure(label, ts, 600) + 16 + (icon ? 13 : 0)));
-    const k = Math.min(1, room / want.reduce((a, b) => a + b, 0));
-    let tx = pad;
-    tabs.forEach(([id, label, icon], i) => { const w = want[i] * k; els.push({ id: 'tab:' + id, label, icon, color: GREY, selected: this.tab === id, rect: [tx, 9, w, 18] }); tx += w + gap; });
-    els.push({ id: 'close', icon: 'close', color: GREY, rect: [W - pad - 22, 9, 22, 18] });
+    if (this.view || this.screen !== 'home') els.push({ id: 'back', icon: 'back', color: GREY, rect: [pad, 9, 30, 22] });
+    els.push({ id: 'close', icon: 'close', color: GREY, rect: [W - pad - 26, 9, 26, 22] });
     if (this.view) this.layoutView(els, W, H, pad);
-    else if (this.tab === 'map') this.layoutMap(els, W, H, pad);
-    else if (this.tab === 'players') this.layoutPlayers(els, W, H, pad);
-    else if (this.tab === 'profile') this.layoutProfile(els, W, H, pad);
-    else if (this.tab === 'notes') this.layoutNotes(els, W, H, pad);
-    else if (this.tab === 'friends') this.layoutFriends(els, W, H, pad);
+    else if (this.screen === 'home') this.layoutCards(els, W, H, pad, this.homePages());
+    else if (this.screen === 'map') this.layoutMap(els, W, H, pad);
+    else if (this.screen === 'players') this.layoutPlayers(els, W, H, pad);
+    else if (this.screen === 'profile') this.layoutProfile(els, W, H, pad);
+    else if (this.screen === 'notes') this.layoutNotes(els, W, H, pad);
+    else if (this.screen === 'friends') this.layoutFriends(els, W, H, pad);
     else this.layoutAdmin(els, W, H, pad);
-    if (this.busy) for (const e of els) if (!e.id.startsWith('tab:') && e.id !== 'close') e.disabled = true;
+    if (this.busy) for (const e of els) if (e.id !== 'close' && !(e.id === 'back' && !this.view)) e.disabled = true;
     this.elements = els;
   }
 
+  // the big buttons on the home page
+  homePages() {
+    const social = [['page:profile', 'Profile', 'person'], ['page:notes', 'Notifications', 'bell'], ['page:friends', 'Friends', 'friends']];
+    if (this.owner?.isShip) return social;
+    const pages = [['page:map', 'Map', 'map'], ['page:players', `Players ${this.net.readyPeers.length + 1}`, 'game']];
+    if (this.mod?.admin) pages.push(['page:admin', 'Admin', 'gear']);
+    return [...pages, ...social];
+  }
+
+  // big buttons that fill the page: 3 = one under the other, 5 = 2 then 3, 6 = 3 then 3
+  layoutCards(els, W, H, pad, items) {
+    const rows = items.length <= 3 ? items.map((it) => [it]) : [items.slice(0, items.length - 3), items.slice(-3)];
+    const gap = 8, top = 40, h = (H - pad - top - gap * (rows.length - 1)) / rows.length;
+    rows.forEach((row, r) => {
+      const w = (W - pad * 2 - gap * (row.length - 1)) / row.length;
+      row.forEach(([id, label, icon], i) => els.push({ id, label, icon, card: true, color: GREY, rect: [pad + i * (w + gap), top + r * (h + gap), w, h] }));
+    });
+  }
+
   layoutMap(els, W, H, pad) {
-    const fy = H - pad - 22, half = (W - pad * 2 - 8) / 2;
-    if (this.owner?.mapId) els.push({ id: 'reportmap', label: 'Report map', icon: 'flag', color: GREY, rect: [W - pad - 78, 34, 78, 16] });
-    els.push({ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, fy, half, 22] });
-    els.push({ id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + half + 8, fy, half, 22] });
+    const bh = 28, fy = H - pad - bh, half = (W - pad * 2 - 8) / 2;
+    if (this.owner?.mapId) els.push({ id: 'reportmap', label: 'Report map', icon: 'flag', color: GREY, rect: [W - pad - 80, 38, 80, 18] });
+    els.push({ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, fy, half, bh] });
+    els.push({ id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + half + 8, fy, half, bh] });
   }
 
   layoutPlayers(els, W, H, pad) {
-    const all = this.players(), per = 7, pages = Math.max(1, Math.ceil(all.length / per));
+    const all = this.players(), per = 6, pages = Math.max(1, Math.ceil(all.length / per));
     this._rowLeft = null;
     this.page = Math.min(this.page, pages - 1);
     const admin = !!this.mod?.admin;
     all.slice(this.page * per, this.page * per + per).forEach((p, i) => {
       if (p.self) return;
-      const y = 38 + i * 22 + 2;
+      const y = 38 + i * 28 + 3;
       let x = W - pad;
-      if (admin) { x -= 46; els.push({ id: 'padmin:' + p.peer, peer: p.peer, label: 'Admin', icon: 'gear', color: mix(BLUE, PALETTE.slate, 0.3), rect: [x, y, 46, 17] }); x -= 4; }
-      x -= 50; els.push({ id: 'preport:' + p.peer, peer: p.peer, label: 'Report', icon: 'flag', color: GREY, rect: [x, y, 50, 17] }); x -= 4;
+      if (admin) { x -= 46; els.push({ id: 'padmin:' + p.peer, peer: p.peer, label: 'Admin', icon: 'gear', color: mix(BLUE, PALETTE.slate, 0.3), rect: [x, y, 46, 20] }); x -= 4; }
+      x -= 50; els.push({ id: 'preport:' + p.peer, peer: p.peer, label: 'Report', icon: 'flag', color: GREY, rect: [x, y, 50, 20] }); x -= 4;
       const muted = this.mod?.isMuted(p.peer);
-      x -= 54; els.push({ id: 'pmute:' + p.peer, peer: p.peer, label: muted ? 'Unmute' : 'Mute', icon: 'mic', color: muted ? mix(RED, PALETTE.slate, 0.3) : GREY, rect: [x, y, 54, 17] }); x -= 4;
+      x -= 54; els.push({ id: 'pmute:' + p.peer, peer: p.peer, label: muted ? 'Unmute' : 'Mute', icon: 'mic', color: muted ? mix(RED, PALETTE.slate, 0.3) : GREY, rect: [x, y, 54, 20] }); x -= 4;
       // friends: add them (or accept their request) right from here
       const fid = p.info?.id, fr = this.friends;
       if (fid && fr && !fr.isBlocked(fid)) {
         const st = fr.friend(fid) ? 'friends' : fr.sent.has(fid) ? 'sent' : fr.requests.some((q) => q.id === fid) ? 'accept' : 'add';
         const look = { friends: ['Friends', 'check', mix(GREEN, PALETTE.slate, 0.55)], sent: ['Sent', 'check', GREY], accept: ['Accept', 'plus', mix(GREEN, PALETTE.slate, 0.25)], add: ['Add', 'plus', mix(BLUE, PALETTE.slate, 0.3)] }[st];
-        x -= 44; els.push({ id: 'pfriend:' + p.peer, peer: p.peer, fid, label: look[0], icon: look[1], color: look[2], rect: [x, y, 44, 17], disabled: st === 'friends' || st === 'sent' });
+        x -= 44; els.push({ id: 'pfriend:' + p.peer, peer: p.peer, fid, label: look[0], icon: look[1], color: look[2], rect: [x, y, 44, 20], disabled: st === 'friends' || st === 'sent' });
       }
       this._rowLeft = Math.min(this._rowLeft ?? W, x);
     });
@@ -2450,32 +2665,33 @@ class MapMenu extends TouchPanel {
 
   layoutAdmin(els, W, H, pad) {
     const L = this.adminLists();
-    const subs = [['reports', `Reports ${L.reports.length}`], ['maps', `Maps ${L.maps.length}`], ['bans', `Bans ${L.bans.length}`], ['times', 'Times'], ['tools', 'Tools']];
-    const sw = (W - pad * 2 - 4 * 4) / 5;
-    subs.forEach(([id, label], i) => els.push({ id: 'sub:' + id, label, color: GREY, selected: this.sub === id, rect: [pad + i * (sw + 4), 32, sw, 16] }));
-    const top = 54;
+    if (!this.sub) {
+      this.layoutCards(els, W, H, pad, [['sub:reports', `Player reports ${L.reports.length}`, 'flag'], ['sub:maps', `Map reports ${L.maps.length}`, 'map'], ['sub:bans', `Bans ${L.bans.length}`, 'skull'], ['sub:times', 'Times', 'clock'], ['sub:tools', 'Tools', 'hammer']]);
+      return;
+    }
+    const top = 40;
     if (this.sub === 'tools') {
       const o = this.owner, half = (W - pad * 2 - 6) / 2;
-      els.push({ id: 'fly', label: 'Fly', icon: 'move', color: GREY, selected: o?.adminFly === 'fly', rect: [pad, top + 4, half, 24] });
-      els.push({ id: 'noclip', label: 'Noclip fly', icon: 'move', color: GREY, selected: o?.adminFly === 'noclip', rect: [pad + half + 6, top + 4, half, 24] });
-      els.push({ id: 'closeserver', label: 'Close this server', icon: 'stop', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 34, half, 24], disabled: !this.net.lobby });
-      els.push({ id: 'refresh', label: 'Refresh', icon: 'refresh', color: GREY, rect: [pad + half + 6, top + 34, half, 24] });
+      els.push({ id: 'fly', label: 'Fly', icon: 'move', color: GREY, selected: o?.adminFly === 'fly', rect: [pad, top, half, 34] });
+      els.push({ id: 'noclip', label: 'Noclip fly', icon: 'move', color: GREY, selected: o?.adminFly === 'noclip', rect: [pad + half + 6, top, half, 34] });
+      els.push({ id: 'closeserver', label: 'Close this server', icon: 'stop', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 42, half, 34], disabled: !this.net.lobby });
+      els.push({ id: 'refresh', label: 'Refresh', icon: 'refresh', color: GREY, rect: [pad + half + 6, top + 42, half, 34] });
       if (o?.mapId) {
         const locked = !this.mod?.canTouch(o.authorId);
-        els.push({ id: 'banthismap', label: o.banned ? 'Unban this map' : 'Ban this map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 64, half, 24], disabled: locked });
-        els.push({ id: 'delthismap', label: 'Delete this map', icon: 'trash', color: RED, rect: [pad + half + 6, top + 64, half, 24], disabled: locked });
+        els.push({ id: 'banthismap', label: o.banned ? 'Unban this map' : 'Ban this map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), rect: [pad, top + 84, half, 34], disabled: locked });
+        els.push({ id: 'delthismap', label: 'Delete this map', icon: 'trash', color: RED, rect: [pad + half + 6, top + 84, half, 34], disabled: locked });
       }
       return;
     }
-    const list = L[this.sub], per = this.sub === 'times' ? 7 : 6, rh = this.sub === 'times' ? 19 : 22;
+    const list = L[this.sub], per = this.sub === 'times' ? 7 : 6, rh = this.sub === 'times' ? 23 : 27;
     const pages = Math.max(1, Math.ceil(list.length / per));
     this.page = Math.min(this.page, pages - 1);
     list.slice(this.page * per, this.page * per + per).forEach((item, i) => {
       const n = this.page * per + i, y = top + i * rh;
       if (this.sub === 'reports') els.push({ id: 'rep:' + n, n, rect: [pad - 4, y, W - pad * 2 + 8, rh - 2], invisible: true });
       else if (this.sub === 'maps') els.push({ id: 'mapr:' + n, n, rect: [pad - 4, y, W - pad * 2 + 8, rh - 2], invisible: true });
-      else if (this.sub === 'bans') els.push({ id: 'lift:' + n, n, label: item.s ? (item.s.kind === 'ban' ? 'Unban' : 'Unmute') : 'Unban', color: GREY, rect: [W - pad - 50, y + 3, 50, 15], disabled: !this.mod?.canTouch(item.s ? item.s.player_id : item.m?.author_id) });
-      else if (this.sub === 'times') els.push({ id: 'deltime:' + n, n, label: 'Delete', icon: 'trash', color: mix(RED, PALETTE.slate, 0.3), rect: [W - pad - 52, y + 1.5, 52, 15], disabled: !this.mod?.canTouch(item.player_id) });
+      else if (this.sub === 'bans') els.push({ id: 'lift:' + n, n, label: item.s ? (item.s.kind === 'ban' ? 'Unban' : 'Unmute') : 'Unban', color: GREY, rect: [W - pad - 50, y + 3.5, 50, 18], disabled: !this.mod?.canTouch(item.s ? item.s.player_id : item.m?.author_id) });
+      else if (this.sub === 'times') els.push({ id: 'deltime:' + n, n, label: 'Delete', icon: 'trash', color: mix(RED, PALETTE.slate, 0.3), rect: [W - pad - 52, y + 2, 52, 17], disabled: !this.mod?.canTouch(item.player_id) });
     });
     if (pages > 1) this.pager(els, W, H, pad, pages);
   }
@@ -2483,33 +2699,30 @@ class MapMenu extends TouchPanel {
   layoutView(els, W, H, pad) {
     if (['friend', 'search', 'blocked'].includes(this.view.type)) { this.layoutSocialView(els, W, H, pad); return; }
     if (this.view.type === 'photo') { this.layoutPhoto(els, W, H, pad); return; }
-    const v = this.view, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, by = H - pad - 22;
-    const back = (label = 'Back') => els.push({ id: 'vback', label, icon: 'back', color: GREY, rect: [pad, by, half, 22] });
+    const v = this.view, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, full = W - pad * 2, by = H - pad - 28;
     if (v.type === 'report' || v.type === 'mapreport') {
       (v.type === 'report' ? REPORT_REASONS : MAP_REASONS).forEach((r, i) => {
-        els.push({ id: 'reason:' + i, reason: r, label: r, color: mix(RED, PALETTE.slate, 0.45), rect: [pad + (i % 2) * (half + 8), 70 + Math.floor(i / 2) * 32, half, 26] });
+        els.push({ id: 'reason:' + i, reason: r, label: r, color: mix(RED, PALETTE.slate, 0.45), rect: [pad + (i % 2) * (half + 8), 58 + Math.floor(i / 2) * 54, half, 46] });
       });
-      back('Cancel');
     } else if (v.type === 'player') {
       const t = v.target, here = !!(t.peer && this.net.peers.get(t.peer)), known = !!t.id;
       const ban = this.sanctionOf(t.id, 'ban'), mute = this.sanctionOf(t.id, 'mute'), locked = !this.mod?.canTouch(t.id);
-      const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 24] }));
-      row(70, [
+      const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 34] }));
+      row(54, [
         { id: 'kick', label: 'Kick', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), disabled: !known || locked },
         { id: 'tpme', label: 'TP to me', icon: 'pin', color: GREY, disabled: !known || !this.net.lobby || locked },
         { id: 'tpthem', label: 'TP to them', icon: 'person', color: GREY, disabled: !here && !t.online },
       ]);
-      row(100, [
+      row(96, [
         mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute, disabled: locked } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: !known || locked },
         ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban, disabled: locked } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: !known || locked },
         { id: 'deltimes', label: 'Delete times', icon: 'trash', color: GREY, disabled: !known || locked || !this.owner?.rows?.some((r) => r.player_id === t.id) },
       ]);
-      row(146, [{ id: 'delpic', label: 'Remove picture', icon: 'trash', color: GREY, disabled: !known || locked }]);
-      back();
+      row(138, [{ id: 'delpic', label: 'Remove picture', icon: 'trash', color: GREY, disabled: !known || locked }]);
     } else if (v.type === 'sanction') {
       const lw = (W - pad * 2 - 5 * 4) / 6;
-      LENGTHS.forEach(([label, min], i) => els.push({ id: 'len:' + i, min, label, color: GREY, selected: v.minutes === min && v.picked, rect: [pad + i * (lw + 4), 44, lw, 18] }));
-      const top = 92, kh = 17, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
+      LENGTHS.forEach(([label, min], i) => els.push({ id: 'len:' + i, min, label, color: GREY, selected: v.minutes === min && v.picked, rect: [pad + i * (lw + 4), 46, lw, 19] }));
+      const top = 94, kh = 17, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
       KEYS.forEach((keys, r) => {
         const off = (10 - keys.length) * (kw + kgap) / 2 - (r === 3 ? (kw + kgap) * 0.75 : 0);
         [...keys].forEach((ch, c) => {
@@ -2521,59 +2734,59 @@ class MapMenu extends TouchPanel {
       const y = top + 4 * (kh + kgap);
       els.push({ id: 'shift', label: this.shift ? 'ABC' : 'abc', color: GREY, rect: [pad, y, kw * 2 + kgap, kh] });
       els.push({ id: 'key: ', key: ' ', label: 'space', color: GREY, rect: [pad + (kw + kgap) * 2, y, kw * 8 + kgap * 7, kh] });
-      back('Cancel');
-      els.push({ id: 'dosanction', label: v.kind === 'ban' ? 'Ban' : 'Mute', icon: v.kind === 'ban' ? 'skull' : 'mic', color: RED, rect: [pad + half + 8, by, half, 22], disabled: !v.picked });
+      els.push({ id: 'dosanction', label: v.kind === 'ban' ? 'Ban' : 'Mute', icon: v.kind === 'ban' ? 'skull' : 'mic', color: RED, rect: [pad, by, full, 28], disabled: !v.picked });
     } else if (v.type === 'repdetail' || v.type === 'mapdetail') {
       const g = v.group, list = g.reports || [], per = 5, pages = Math.max(1, Math.ceil(list.length / per));
       this.vpage = Math.min(this.vpage || 0, pages - 1);
       if (v.type === 'repdetail') list.slice(this.vpage * per, this.vpage * per + per).forEach((r, i) => {
-        if (r.online) els.push({ id: 'joinrep:' + (this.vpage * per + i), r, label: 'Join', icon: 'person', color: mix(GREEN, PALETTE.slate, 0.3), rect: [W - pad - 40, 66 + i * 17 + 1, 40, 14] });
+        if (r.online) els.push({ id: 'joinrep:' + (this.vpage * per + i), r, label: 'Join', icon: 'person', color: mix(GREEN, PALETTE.slate, 0.3), rect: [W - pad - 40, 55 + i * 20 + 1.5, 40, 15] });
       });
       if (pages > 1) {
-        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 50, 24, 13], disabled: this.vpage <= 0 });
-        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 50, 24, 13], disabled: this.vpage >= pages - 1 });
+        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 36, 24, 15], disabled: this.vpage <= 0 });
+        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 36, 24, 15], disabled: this.vpage >= pages - 1 });
       }
-      const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 22] }));
+      const row = (y, items) => items.forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), y, third, 28] }));
       const locked = !this.mod?.canTouch(v.type === 'repdetail' ? g.id : g.author_id);
       if (v.type === 'repdetail') {
         const ban = this.sanctionOf(g.id, 'ban'), mute = this.sanctionOf(g.id, 'mute');
-        row(H - pad - 22 - 28, [
+        row(by - 34, [
           { id: 'jointhem', label: 'Join them', icon: 'person', color: mix(GREEN, PALETTE.slate, 0.3), disabled: !g.online },
           mute ? { id: 'unmute', label: 'Unmute', icon: 'mic', color: GREY, sanction: mute, disabled: locked } : { id: 'mute', label: 'Mute…', icon: 'mic', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: locked },
           ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban, disabled: locked } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: locked },
         ]);
       } else {
-        row(H - pad - 22 - 28, [
+        row(by - 34, [
           { id: 'gomap', label: 'Go to map', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.3), disabled: g.id === this.owner?.mapId },
           { id: g.banned ? 'unbanmap' : 'banmap', label: g.banned ? 'Unban map' : 'Ban map', icon: 'flag', color: mix(RED, PALETTE.slate, 0.25), disabled: locked },
           { id: 'delmap', label: 'Delete map', icon: 'trash', color: RED, disabled: locked },
         ]);
       }
-      back();
-      els.push({ id: 'dismiss', label: 'Dismiss reports', icon: 'check', color: GREY, rect: [pad + half + 8, by, half, 22], disabled: locked });
+      els.push({ id: 'dismiss', label: 'Dismiss reports', icon: 'check', color: GREY, rect: [pad, by, full, 28], disabled: locked });
     } else if (v.type === 'confirm') {
-      back('Cancel');
-      els.push({ id: 'yes', label: v.yes || 'Yes', icon: v.icon, color: RED, rect: [pad + half + 8, by, half, 22] });
+      els.push({ id: 'cancel', label: 'Cancel', color: GREY, rect: [pad, by, half, 28] });
+      els.push({ id: 'yes', label: v.yes || 'Yes', icon: v.icon, color: RED, rect: [pad + half + 8, by, half, 28] });
     }
   }
 
   // ------------------------------------------------------------------ drawing
   drawContent(ctx, W, H) {
     const pad = 12;
+    const title = this.pageTitle();
+    if (title) this.text(title, this.elements.some((e) => e.id === 'back') ? pad + 38 : pad + 2, 20.5, { size: 8, weight: 700, maxWidth: W - pad * 2 - 38 - 34 });
     if (this.view) this.drawView(ctx, W, H, pad);
-    else if (this.tab === 'map') this.drawMap(ctx, W, H, pad);
-    else if (this.tab === 'players') this.drawPlayers(ctx, W, H, pad);
-    else if (this.tab === 'profile') this.drawProfile(ctx, W, H, pad);
-    else if (this.tab === 'notes') this.drawNotes(ctx, W, H, pad);
-    else if (this.tab === 'friends') this.drawFriends(ctx, W, H, pad);
-    else this.drawAdmin(ctx, W, H, pad);
-    for (const e of this.elements) if (!e.invisible) this.drawButton(e, { disabled: e.disabled, selected: e.selected });
-    // how many notifications you haven't seen, on the Notifications tab
-    const unread = this.friends?.unread || 0, nt = this.elements.find((e) => e.id === 'tab:notes');
+    else if (this.screen === 'map') this.drawMap(ctx, W, H, pad);
+    else if (this.screen === 'players') this.drawPlayers(ctx, W, H, pad);
+    else if (this.screen === 'profile') this.drawProfile(ctx, W, H, pad);
+    else if (this.screen === 'notes') this.drawNotes(ctx, W, H, pad);
+    else if (this.screen === 'friends') this.drawFriends(ctx, W, H, pad);
+    else if (this.screen === 'admin') this.drawAdmin(ctx, W, H, pad);
+    for (const e of this.elements) if (e.card) this.drawCard(e); else if (!e.invisible) this.drawButton(e, { disabled: e.disabled, selected: e.selected });
+    // how many notifications you haven't seen, on the Notifications button
+    const unread = this.friends?.unread || 0, nt = this.elements.find((e) => e.id === 'page:notes');
     if (unread && nt) {
-      const [x, y, w] = nt.rect, label = unread > 9 ? '9+' : String(unread), bx = x + w - 2, by = y + 1;
-      this.dot(ctx, bx, by, RED, 5);
-      this.text(label, bx, by + 0.3, { size: 3.6, weight: 700, align: 'center' });
+      const [x, y, w] = nt.rect, label = unread > 9 ? '9+' : String(unread), bx = x + w - 13, by = y + 13;
+      this.dot(ctx, bx, by, RED, 8);
+      this.text(label, bx, by + 0.4, { size: 5.6, weight: 700, align: 'center' });
     }
     if (this._pages > 1 && this.elements.some((e) => e.id === 'prev')) this.text(`${this.page + 1} / ${this._pages}`, W / 2, H - pad - 8, { size: 4.4, weight: 600, align: 'center', color: LIGHT });
     const t = this.toast;
@@ -2585,26 +2798,55 @@ class MapMenu extends TouchPanel {
     }
   }
 
+  // the name at the top of the page you're on
+  pageTitle() {
+    const v = this.view;
+    if (v) {
+      switch (v.type) {
+        case 'report': return `Report ${v.name}`;
+        case 'mapreport': return `Report ${this.owner?.title || 'this map'}`;
+        case 'player': return v.target.name;
+        case 'sanction': return `${v.kind === 'ban' ? 'Ban' : 'Mute'} ${v.target.name}`;
+        case 'repdetail': return `${v.group.name}  ·  ${v.group.count} ${v.group.count === 1 ? 'report' : 'reports'}`;
+        case 'mapdetail': return v.group.title;
+        case 'friend': return 'Friend';
+        case 'search': return 'Find players';
+        case 'blocked': return 'Blocked players';
+        case 'photo': return v.stage === 'review' ? 'Keep it?' : 'Profile picture';
+        default: return '';
+      }
+    }
+    if (this.sub) return { reports: 'Player reports', maps: 'Map reports', bans: 'Bans', times: 'Times', tools: 'Tools' }[this.sub];
+    return { home: 'Menu', map: this.owner?.title || 'Map', players: `Players ${this.net.readyPeers.length + 1}`, profile: 'Profile', notes: 'Notifications', friends: 'Friends', admin: 'Admin' }[this.screen];
+  }
+
+  // a big button: the icon over the name, or beside it when the button is wide
+  drawCard(e) {
+    const [x, y, w, h] = e.rect, { ctx } = this;
+    const hot = !e.disabled && this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
+    this.box(x, y, w, h, { fill: hot && !flash ? tone(e.color, 0.1) : e.color, pressed: flash, edge: hot ? PALETTE.white : PALETTE.ink, radius: 9 });
+    const cy = y + h / 2 + (flash ? 1.5 : 0), a = e.disabled ? 0.4 : 1, color = e.disabled ? LIGHT : PALETTE.white;
+    if (w > h * 2.5) {
+      drawIcon(ctx, e.icon, x + 38, cy, 30, color, a);
+      this.text(e.label, x + 68, cy, { size: 10, weight: 700, color, maxWidth: w - 100 });
+    } else {
+      drawIcon(ctx, e.icon, x + w / 2, cy - 11, 32, color, a);
+      this.text(e.label, x + w / 2, cy + 20, { size: 7, weight: 700, color, align: 'center', maxWidth: w - 10 });
+    }
+  }
+
   rowBg(ctx, W, pad, y, h, i, fill) {
     ctx.fillStyle = fill || (i % 2 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0)');
     roundRect(ctx, pad - 4, y, W - pad * 2 + 8, h, 4); ctx.fill();
   }
   dot(ctx, x, y, color, r = 2.4) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = color || '#ffffff'; ctx.fill(); }
-  // a player's profile picture in a circle, or their colour while they have none
-  face(ctx, x, y, r, color, id, v) {
-    const img = this.engine ? getAvatars(this.engine).get(id, v) : null;   // (no engine: the menu just closed)
-    if (!img) { this.dot(ctx, x, y, color, r); return; }
-    ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.clip();
-    ctx.drawImage(img, x - r, y - r, r * 2, r * 2);
-    ctx.restore();
-  }
+  face(ctx, x, y, r, color, id, v) { drawFace(this, x, y, r, color, id, v); }
 
   drawMap(ctx, W, H, pad) {
     const o = this.owner;
-    this.text(o?.title || 'Map', pad, 42, { size: 7.5, weight: 700, maxWidth: W - 110 });
     const L = this.net.lobby;
-    this.text(L ? `Server ${L.code}  ·  ${L.count}/${L.max} players` : o?.author ? `by ${o.author}` : '', pad, 55, { size: 4.2, weight: 500, color: LIGHT, maxWidth: W - 110 });
-    const rows = o?.rows || [], me = this.engine.profile.id, top = 66, rh = 15;
+    this.text(L ? `Server ${L.code}  ·  ${L.count}/${L.max} players` : o?.author ? `by ${o.author}` : '', pad, 47, { size: 4.8, weight: 500, color: LIGHT, maxWidth: W - 110 });
+    const rows = o?.rows || [], me = this.engine.profile.id, top = 66, rh = 18;
     this.caption('Top 5', pad, top);
     if (!rows.length) this.text(o?.boardStatus || 'No runs yet. Touch the green orb to start the clock.', W / 2, top + 40, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
     const medal = ['#f0c04a', '#c9d1dc', '#d39062'];
@@ -2616,7 +2858,7 @@ class MapMenu extends TouchPanel {
       this.text(r.name || 'Player', pad + 26, cy, { size: 5, weight: 600, maxWidth: W - 110 });
       this.text(formatTime(r.time_ms), W - pad, cy, { size: 5, weight: 600, align: 'right' });
     });
-    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - 12 - 22 - 12;
+    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - 12 - 28 - 14;
     const left = o?.adminFly ? 'Flying (runs are off)' : c?.running ? `This run  ${formatTime(c.elapsed)}` : 'Not running';
     this.text(left, pad, y, { size: 4.6, weight: 600, color: c?.running ? PALETTE.white : LIGHT });
     const best = mine ? `Your best  ${formatTime(mine.time_ms)}  ·  #${mine.rank}` : c?.best ? `Your best  ${formatTime(c.best)}` : '';
@@ -2624,11 +2866,11 @@ class MapMenu extends TouchPanel {
   }
 
   drawPlayers(ctx, W, H, pad) {
-    const all = this.players(), per = 7;
+    const all = this.players(), per = 6;
     if (all.length === 1) this.text(this.net.lobby ? 'Nobody else is on this server yet.' : 'Not on a server.', W / 2, 120, { size: 4.8, weight: 600, align: 'center', color: LIGHT });
     all.slice(this.page * per, this.page * per + per).forEach((p, i) => {
-      const y = 38 + i * 22, cy = y + 10.5;
-      this.rowBg(ctx, W, pad, y, 21, i, p.self ? 'rgba(240,192,74,0.10)' : null);
+      const y = 38 + i * 28, cy = y + 13;
+      this.rowBg(ctx, W, pad, y, 26, i, p.self ? 'rgba(240,192,74,0.10)' : null);
       this.dot(ctx, pad + 4, cy, p.color, 3);
       let x = pad + 12;
       const end = p.self ? W - pad : (this._rowLeft ?? W - pad) - 4;
@@ -2644,45 +2886,46 @@ class MapMenu extends TouchPanel {
   }
 
   drawAdmin(ctx, W, H, pad) {
-    const mod = this.mod, L = this.adminLists(), top = 54, now = performance.now();
+    const mod = this.mod, L = this.adminLists(), top = 40, now = performance.now();
+    if (!this.sub) return;   // just the buttons
     if (!mod?.overview && this.sub !== 'tools' && this.sub !== 'times') { this.text(mod?.overviewError || 'Loading…', W / 2, 120, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
     if (this.sub === 'tools') {
-      this.text('Fly: WASD, Space up, C down (VR: left stick, right stick up/down).', W / 2, top + 106, { size: 3.9, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 24 });
-      this.text('Runs are off while you fly. Noclip goes through walls.', W / 2, top + 116, { size: 3.9, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 24 });
+      this.text('Fly: WASD, Space up, C down (VR: left stick, right stick up/down).', W / 2, top + 136, { size: 3.9, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 24 });
+      this.text('Runs are off while you fly. Noclip goes through walls.', W / 2, top + 148, { size: 3.9, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 24 });
       return;
     }
-    const list = L[this.sub], per = this.sub === 'times' ? 7 : 6, rh = this.sub === 'times' ? 19 : 22;
+    const list = L[this.sub], per = this.sub === 'times' ? 7 : 6, rh = this.sub === 'times' ? 23 : 27;
     if (!list.length) { this.text({ reports: 'No player reports.', maps: 'No map reports.', bans: 'Nobody is banned or muted.', times: 'No times on this map.' }[this.sub], W / 2, 120, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
     list.slice(this.page * per, this.page * per + per).forEach((it, i) => {
       const y = top + i * rh, n = this.page * per + i;
       if (this.sub === 'reports') {
         this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'rep:' + n ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
-        this.dot(ctx, pad + 4, y + 7, it.color, 2.6);
-        const w = this.text(it.name, pad + 11, y + 7, { size: 5.2, weight: 700, maxWidth: 120 });
-        this.text(`${it.count} ${it.count === 1 ? 'report' : 'reports'}`, pad + 16 + w, y + 7, { size: 4.2, weight: 700, color: it.count > 1 ? ORANGE : LIGHT });
+        this.dot(ctx, pad + 4, y + 8.5, it.color, 2.6);
+        const w = this.text(it.name, pad + 11, y + 8.5, { size: 5.2, weight: 700, maxWidth: 120 });
+        this.text(`${it.count} ${it.count === 1 ? 'report' : 'reports'}`, pad + 16 + w, y + 8.5, { size: 4.2, weight: 700, color: it.count > 1 ? ORANGE : LIGHT });
         const reasons = [...new Set(it.reports.map((r) => r.reason))].join(', ');
-        this.text(reasons, pad + 11, y + 15.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 100 });
-        this.text(it.online ? 'Online' : 'Offline', W - pad, y + 7, { size: 4, weight: 700, align: 'right', color: it.online ? GREEN : LIGHT });
-        this.text(ago(it.last), W - pad, y + 15.5, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
-        if (it.ban || it.mute) this.text(it.ban ? 'BANNED' : 'MUTED', W - pad - 40, y + 7, { size: 3.8, weight: 700, align: 'right', color: it.ban ? BAN_RED : ORANGE });
+        this.text(reasons, pad + 11, y + 18.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 100 });
+        this.text(it.online ? 'Online' : 'Offline', W - pad, y + 8.5, { size: 4, weight: 700, align: 'right', color: it.online ? GREEN : LIGHT });
+        this.text(ago(it.last), W - pad, y + 18.5, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
+        if (it.ban || it.mute) this.text(it.ban ? 'BANNED' : 'MUTED', W - pad - 40, y + 8.5, { size: 3.8, weight: 700, align: 'right', color: it.ban ? BAN_RED : ORANGE });
       } else if (this.sub === 'maps') {
         this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'mapr:' + n ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
-        const w = this.text(it.title, pad + 2, y + 7, { size: 5.2, weight: 700, maxWidth: 130 });
-        this.text(`${it.count} ${it.count === 1 ? 'report' : 'reports'}`, pad + 8 + w, y + 7, { size: 4.2, weight: 700, color: it.count > 1 ? ORANGE : LIGHT });
-        this.text(`by ${it.author}  ·  ${[...new Set(it.reports.map((r) => r.reason))].join(', ')}`, pad + 2, y + 15.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 60 });
-        if (it.banned) this.text('BANNED', W - pad, y + 7, { size: 4, weight: 700, align: 'right', color: BAN_RED });
-        this.text(ago(it.last), W - pad, y + 15.5, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
+        const w = this.text(it.title, pad + 2, y + 8.5, { size: 5.2, weight: 700, maxWidth: 130 });
+        this.text(`${it.count} ${it.count === 1 ? 'report' : 'reports'}`, pad + 8 + w, y + 8.5, { size: 4.2, weight: 700, color: it.count > 1 ? ORANGE : LIGHT });
+        this.text(`by ${it.author}  ·  ${[...new Set(it.reports.map((r) => r.reason))].join(', ')}`, pad + 2, y + 18.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 60 });
+        if (it.banned) this.text('BANNED', W - pad, y + 8.5, { size: 4, weight: 700, align: 'right', color: BAN_RED });
+        this.text(ago(it.last), W - pad, y + 18.5, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
       } else if (this.sub === 'bans') {
         this.rowBg(ctx, W, pad, y, rh - 2, i, 'rgba(217,67,75,0.22)');
         if (it.s) {
           const s = it.s, left = s.left === null ? null : Math.max(0, s.left - (now - mod.overviewAt) / 1000);
-          const w = this.text(s.name, pad + 2, y + 7, { size: 5.2, weight: 700, maxWidth: 110, color: '#ffd3d6' });
-          this.text(s.kind === 'ban' ? 'BANNED' : 'MUTED', pad + 8 + w, y + 7, { size: 4, weight: 700, color: BAN_RED });
-          this.text(s.reason ? s.reason : 'No reason', pad + 2, y + 15.5, { size: 3.8, weight: 500, color: '#e7a3a8', maxWidth: W - pad * 2 - 120 });
-          this.text(fmtLeft(left), W - pad - 56, y + 11, { size: 4.6, weight: 700, align: 'right', color: BAN_RED });
+          const w = this.text(s.name, pad + 2, y + 8.5, { size: 5.2, weight: 700, maxWidth: 110, color: '#ffd3d6' });
+          this.text(s.kind === 'ban' ? 'BANNED' : 'MUTED', pad + 8 + w, y + 8.5, { size: 4, weight: 700, color: BAN_RED });
+          this.text(s.reason ? s.reason : 'No reason', pad + 2, y + 18.5, { size: 3.8, weight: 500, color: '#e7a3a8', maxWidth: W - pad * 2 - 120 });
+          this.text(fmtLeft(left), W - pad - 56, y + 12.5, { size: 4.6, weight: 700, align: 'right', color: BAN_RED });
         } else {
-          this.text(it.m.title, pad + 2, y + 7, { size: 5.2, weight: 700, maxWidth: 160, color: '#ffd3d6' });
-          this.text('MAP BANNED', pad + 2, y + 15.5, { size: 3.8, weight: 700, color: BAN_RED });
+          this.text(it.m.title, pad + 2, y + 8.5, { size: 5.2, weight: 700, maxWidth: 160, color: '#ffd3d6' });
+          this.text('MAP BANNED', pad + 2, y + 18.5, { size: 3.8, weight: 700, color: BAN_RED });
         }
       } else if (this.sub === 'times') {
         this.rowBg(ctx, W, pad, y, rh - 1.5, i);
@@ -2700,44 +2943,40 @@ class MapMenu extends TouchPanel {
     if (this.view.type === 'photo') { this.drawPhoto(ctx, W, H, pad); return; }
     const v = this.view;
     if (v.type === 'report' || v.type === 'mapreport') {
-      this.text(v.type === 'report' ? `Report ${v.name}` : `Report ${this.owner?.title || 'this map'}`, pad, 42, { size: 7, weight: 700, maxWidth: W - 30 });
-      this.text('Why? Pick one. An admin will check it.', pad, 56, { size: 4.4, weight: 500, color: LIGHT });
+      this.text('Why? Pick one. An admin will check it.', pad, 46, { size: 4.8, weight: 500, color: LIGHT });
     } else if (v.type === 'player') {
       const t = v.target, info = t.peer ? this.mod?.peers.get(t.peer) : null;
-      this.text(t.name, pad, 42, { size: 7.5, weight: 700, maxWidth: W - 30 });
       const ban = this.sanctionOf(t.id, 'ban'), mute = this.sanctionOf(t.id, 'mute'), now = performance.now();
       const left = (s) => fmtLeft(s.left === null ? null : Math.max(0, s.left - (now - this.mod.overviewAt) / 1000));
       const status = !t.id ? 'Not verified yet: wait a few seconds' : ban ? `Banned  ·  ${left(ban)}` : mute ? `Muted  ·  ${left(mute)}` : info?.muted ? 'Muted' : t.peer ? 'On this server' : where(t.online);
-      this.text(status, pad, 56, { size: 4.4, weight: 600, color: ban ? BAN_RED : mute || info?.muted ? ORANGE : LIGHT });
-      if (t.id && !this.mod?.canTouch(t.id)) this.text('Staff: only the owner can use these on them', pad, 136, { size: 4.4, weight: 600, color: YELLOW });
+      this.text(status, pad, 44, { size: 4.8, weight: 600, color: ban ? BAN_RED : mute || info?.muted ? ORANGE : LIGHT });
+      if (t.id && !this.mod?.canTouch(t.id)) this.text('Staff: only the owner can use these on them', pad, 184, { size: 4.4, weight: 600, color: YELLOW });
     } else if (v.type === 'sanction') {
-      this.text(`${v.kind === 'ban' ? 'Ban' : 'Mute'} ${v.target.name}`, pad, 34, { size: 6.5, weight: 700, maxWidth: W - 60 });
-      ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, pad, 68, W - pad * 2, 18, 5); ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; roundRect(ctx, pad, 68, W - pad * 2, 18, 5); ctx.stroke();
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, pad, 70, W - pad * 2, 19, 5); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; roundRect(ctx, pad, 70, W - pad * 2, 19, 5); ctx.stroke();
       const blink = Math.floor(performance.now() / 500) % 2 ? '' : '|';
-      this.text(v.reason ? v.reason + blink : 'Type a reason (optional)', pad + 6, 77, { size: 4.8, weight: 600, color: v.reason ? PALETTE.white : LIGHT, maxWidth: W - pad * 2 - 12 });
-      if (!v.picked) this.text('Pick how long', W - pad, 34, { size: 4.2, weight: 600, align: 'right', color: ORANGE });
+      this.text(v.reason ? v.reason + blink : 'Type a reason (optional)', pad + 6, 79.5, { size: 4.8, weight: 600, color: v.reason ? PALETTE.white : LIGHT, maxWidth: W - pad * 2 - 12 });
+      this.text(v.picked ? 'How long' : 'Pick how long', pad, 39.5, { size: 4.4, weight: 600, color: v.picked ? LIGHT : ORANGE });
     } else if (v.type === 'repdetail') {
       const g = v.group;
-      this.text(`${g.name}  ·  ${g.count} ${g.count === 1 ? 'report' : 'reports'}`, pad, 40, { size: 6.5, weight: 700, maxWidth: W - 30 });
-      this.text(where(g.online), pad, 52, { size: 4.2, weight: 600, color: g.online ? GREEN : LIGHT, maxWidth: W - 80 });
+      this.text(where(g.online), pad, 44, { size: 4.2, weight: 600, color: g.online ? GREEN : LIGHT, maxWidth: W - 80 });
       this.reportRows(ctx, W, pad, g.reports, true);
     } else if (v.type === 'mapdetail') {
       const g = v.group;
-      this.text(g.title, pad, 40, { size: 6.5, weight: 700, maxWidth: W - 90 });
-      this.text(`by ${g.author}${g.banned ? '  ·  BANNED' : ''}`, pad, 52, { size: 4.2, weight: 600, color: g.banned ? BAN_RED : LIGHT });
+      this.text(`by ${g.author}${g.banned ? '  ·  BANNED' : ''}`, pad, 44, { size: 4.2, weight: 600, color: g.banned ? BAN_RED : LIGHT });
       this.reportRows(ctx, W, pad, g.reports, false);
     } else if (v.type === 'confirm') {
-      this.text(v.title, W / 2, 70, { size: 7, weight: 700, align: 'center', maxWidth: W - 30 });
-      if (v.text) this.text(v.text, W / 2, 88, { size: 4.6, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 30 });
+      this.text(v.title, W / 2, 96, { size: 8, weight: 700, align: 'center', maxWidth: W - 30 });
+      // a sentence on each line
+      (v.text || '').split(/(?<=\.) /).forEach((line, i) => this.text(line, W / 2, 116 + i * 12, { size: 4.8, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 30 }));
     }
   }
 
   reportRows(ctx, W, pad, list, people) {
     const per = 5;
     list.slice((this.vpage || 0) * per, (this.vpage || 0) * per + per).forEach((r, i) => {
-      const y = 66 + i * 17, cy = y + 8;
-      this.rowBg(ctx, W, pad, y, 15.5, i, 'rgba(255,255,255,0.035)');
+      const y = 55 + i * 20, cy = y + 9;
+      this.rowBg(ctx, W, pad, y, 18, i, 'rgba(255,255,255,0.035)');
       const w = this.text(r.name, pad + 2, cy, { size: 4.6, weight: 700, maxWidth: 90, color: r.reporter === null && people ? BAN_RED : PALETTE.white });
       const w2 = this.text(r.reason, pad + 8 + w, cy, { size: 4.4, weight: 600, color: ORANGE });
       if (r.detail) this.text(r.detail, pad + 13 + w + w2, cy, { size: 3.7, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - (people ? 96 : 40) - w - w2 });
@@ -2747,13 +2986,6 @@ class MapMenu extends TouchPanel {
 
   // ------------------------------------------------------------------ profile, notifications, friends
   get friends() { return this.owner?.friends || null; }
-
-  tabList() {
-    if (this.owner?.isShip) return [['profile', 'Profile', 'person'], ['notes', 'Notifications', 'bell'], ['friends', 'Friends', 'friends']];
-    const tabs = [['map', 'Map'], ['players', `Players ${this.net.readyPeers.length + 1}`]];
-    if (this.mod?.admin) tabs.push(['admin', 'Admin']);
-    return [...tabs, ['profile', 'Profile'], ['notes', 'Notifications'], ['friends', 'Friends']];
-  }
 
   // the on-screen keyboard (ban reasons, player search)
   keyboard(els, top, kh, prefix, del) {
@@ -2799,11 +3031,11 @@ class MapMenu extends TouchPanel {
 
   layoutProfile(els, W, H, pad) {
     const f = this.friends, me = f?.me || {};
-    const toggle = (id, on, y) => els.push({ id, label: on ? 'On' : 'Off', color: on ? mix(GREEN, PALETTE.slate, 0.25) : GREY, selected: on, rect: [W - 12 - 58, y + 4, 58, 18], disabled: !f?.loaded });
-    toggle('set:offline', !!me.appear_offline, 86);
-    toggle('set:joinable', me.joinable !== false, 114);
-    els.push({ id: 'photo', label: 'Change picture', icon: 'camera', color: mix(BLUE, PALETTE.slate, 0.3), rect: [W - pad - 84, 40, 84, 17] });
-    this.layoutMaps(els, W, pad, 148, this.engine.profile.id);
+    const toggle = (id, on, y) => els.push({ id, label: on ? 'On' : 'Off', color: on ? mix(GREEN, PALETTE.slate, 0.25) : GREY, selected: on, rect: [W - 12 - 58, y + 4, 58, 19], disabled: !f?.loaded });
+    toggle('set:offline', !!me.appear_offline, 82);
+    toggle('set:joinable', me.joinable !== false, 112);
+    els.push({ id: 'photo', label: 'Change picture', icon: 'camera', color: mix(BLUE, PALETTE.slate, 0.3), rect: [W - pad - 88, 39, 88, 19] });
+    this.layoutMaps(els, W, pad, 151, this.engine.profile.id);
   }
 
   // a player's maps: 3 at a time, Play on each
@@ -2812,11 +3044,11 @@ class MapMenu extends TouchPanel {
     this.mp ||= {};
     const pg = (this.mp[who] = Math.min(this.mp[who] || 0, pages - 1));
     list.slice(pg * per, pg * per + per).forEach((m, i) => {
-      els.push({ id: 'pmap:' + m.id, map: m, label: m.id === this.owner?.mapId ? 'Here' : 'Play', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 50, y0 + 8 + i * 17 + 1.5, 50, 14], disabled: m.id === this.owner?.mapId });
+      els.push({ id: 'pmap:' + m.id, map: m, label: m.id === this.owner?.mapId ? 'Here' : 'Play', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 50, y0 + 8 + i * 22 + 2, 50, 16], disabled: m.id === this.owner?.mapId });
     });
     if (pages > 1) {
-      els.push({ id: 'mprev', who, icon: 'back', color: GREY, rect: [W - pad - 52, y0 - 6, 24, 12], disabled: pg <= 0 });
-      els.push({ id: 'mnext', who, icon: 'next', color: GREY, rect: [W - pad - 24, y0 - 6, 24, 12], disabled: pg >= pages - 1 });
+      els.push({ id: 'mprev', who, icon: 'back', color: GREY, rect: [W - pad - 52, y0 - 8, 24, 14], disabled: pg <= 0 });
+      els.push({ id: 'mnext', who, icon: 'next', color: GREY, rect: [W - pad - 24, y0 - 8, 24, 14], disabled: pg >= pages - 1 });
     }
   }
 
@@ -2829,80 +3061,80 @@ class MapMenu extends TouchPanel {
       return;
     }
     list.slice(pg * per, pg * per + per).forEach((mp, i) => {
-      const y = y0 + 8 + i * 17;
-      this.rowBg(ctx, W, pad, y, 16, i, 'rgba(255,255,255,0.035)');
-      const tw = this.text(mp.title, pad + 2, y + 8, { size: 5, weight: 700, maxWidth: W - pad * 2 - 150 });
+      const y = y0 + 8 + i * 22;
+      this.rowBg(ctx, W, pad, y, 20, i, 'rgba(255,255,255,0.035)');
+      const tw = this.text(mp.title, pad + 2, y + 10, { size: 5, weight: 700, maxWidth: W - pad * 2 - 150 });
       const runners = Number(mp.runners) || 0;
-      this.text(`${runners} ${runners === 1 ? 'player' : 'players'}${mp.best_ms ? '  ·  best ' + formatTime(mp.best_ms) : ''}`, pad + 8 + tw, y + 8, { size: 3.9, weight: 600, color: LIGHT, maxWidth: W - pad * 2 - 64 - tw });
+      this.text(`${runners} ${runners === 1 ? 'player' : 'players'}${mp.best_ms ? '  ·  best ' + formatTime(mp.best_ms) : ''}`, pad + 8 + tw, y + 10, { size: 3.9, weight: 600, color: LIGHT, maxWidth: W - pad * 2 - 64 - tw });
     });
   }
 
   drawProfile(ctx, W, H, pad) {
     const f = this.friends, prof = this.engine.profile, me = f?.me || {};
-    this.face(ctx, pad + 18, 62, 16, prof.color, prof.id, me.pic);
-    ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 62, 16, 0, Math.PI * 2); ctx.stroke();
-    this.text(prof.name || 'Player', pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad * 2 - 44 - 92 });
+    this.face(ctx, pad + 18, 58, 17, prof.color, prof.id, me.pic);
+    ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 58, 17, 0, Math.PI * 2); ctx.stroke();
+    this.text(prof.name || 'Player', pad + 44, 51, { size: 8, weight: 700, maxWidth: W - pad * 2 - 44 - 96 });
     const [st, sc] = !f?.loaded ? [f?.error ? `Can't reach the server: ${f.error}` : 'Connecting…', LIGHT] : me.appear_offline ? ['Showing as offline', LIGHT] : ['Online', GREEN];
-    this.dot(ctx, pad + 47, 70, sc, 2.6);
-    this.text(st, pad + 53, 70, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
+    this.dot(ctx, pad + 47, 67, sc, 2.6);
+    this.text(st, pad + 53, 67, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
     const row = (y, label, hint) => {
-      this.rowBg(ctx, W, pad, y, 26, 1, 'rgba(255,255,255,0.045)');
+      this.rowBg(ctx, W, pad, y, 27, 1, 'rgba(255,255,255,0.045)');
       this.text(label, pad + 2, y + 8.5, { size: 5.2, weight: 700 });
       this.text(hint, pad + 2, y + 18.5, { size: 3.8, weight: 500, color: LIGHT, maxWidth: W - pad * 2 - 70 });
     };
-    row(86, 'Show me as offline', 'Your friends see you as offline');
-    row(114, 'Joinable by friends', 'Your friends can join your server');
+    row(82, 'Show me as offline', 'Your friends see you as offline');
+    row(112, 'Joinable by friends', 'Your friends can join your server');
     const n = f?.friends.length || 0;
-    this.text(`${n} ${n === 1 ? 'friend' : 'friends'}`, W - pad, 70, { size: 4.4, weight: 600, align: 'right', color: LIGHT });
-    this.drawMaps(ctx, W, pad, 148, prof.id, true);
+    this.text(`${n} ${n === 1 ? 'friend' : 'friends'}`, W - pad, 67, { size: 4.4, weight: 600, align: 'right', color: LIGHT });
+    this.drawMaps(ctx, W, pad, 151, prof.id, true);
   }
 
   layoutNotes(els, W, H, pad) {
-    const items = this.friends?.items || [], per = 6, rh = 26, pages = Math.max(1, Math.ceil(items.length / per));
+    const items = this.friends?.items || [], per = 5, rh = 33, pages = Math.max(1, Math.ceil(items.length / per));
     this.page = Math.min(this.page, pages - 1);
     items.slice(this.page * per, this.page * per + per).forEach((it, i) => {
-      const y = 36 + i * rh + 4;
+      const y = 38 + i * rh + 5;
       if (it.type === 'invite') {
-        els.push({ id: 'cacc:' + it.map, map: it.map, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 17] });
-        els.push({ id: 'cdec:' + it.map, map: it.map, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 17] });
+        els.push({ id: 'cacc:' + it.map, map: it.map, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 21] });
+        els.push({ id: 'cdec:' + it.map, map: it.map, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 21] });
         return;
       }
       if (it.type !== 'request') return;
-      els.push({ id: 'acc:' + it.id, pid: it.id, name: it.name, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 17] });
-      els.push({ id: 'dec:' + it.id, pid: it.id, name: it.name, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 17] });
+      els.push({ id: 'acc:' + it.id, pid: it.id, name: it.name, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 21] });
+      els.push({ id: 'dec:' + it.id, pid: it.id, name: it.name, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 21] });
     });
     if (pages > 1) this.pager(els, W, H, pad, pages);
   }
 
   drawNotes(ctx, W, H, pad) {
-    const f = this.friends, items = f?.items || [], per = 6, rh = 26;
+    const f = this.friends, items = f?.items || [], per = 5, rh = 33;
     if (!items.length) { this.text(f?.loaded ? 'No notifications yet.' : 'Loading…', W / 2, 110, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
     items.slice(this.page * per, this.page * per + per).forEach((it, i) => {
-      const y = 36 + i * rh, inv = it.type === 'invite', req = it.type === 'request' || inv;
+      const y = 38 + i * rh, inv = it.type === 'invite', req = it.type === 'request' || inv;
       this.rowBg(ctx, W, pad, y, rh - 2, i, inv ? 'rgba(65,140,240,0.12)' : req ? 'rgba(240,192,74,0.10)' : 'rgba(255,255,255,0.035)');
-      this.face(ctx, pad + 5, y + 12, 4.6, it.color, it.id, f.friend(it.id)?.pic);
-      this.text(it.name, pad + 14, y + 8, { size: 5.2, weight: 700, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
-      this.text(inv ? `invited you to build ${it.title?.trim() || 'a map'}` : req ? 'sent you a friend request' : 'accepted your friend request', pad + 14, y + 17.5, { size: 3.9, weight: 600, color: inv ? '#a9cdff' : req ? YELLOW : GREEN, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
-      if (!req) this.text(ago(it.at), W - pad, y + 12, { size: 3.9, weight: 500, align: 'right', color: LIGHT });
+      this.face(ctx, pad + 8, y + 15.5, 8, it.color, it.id, f.friend(it.id)?.pic);
+      this.text(it.name, pad + 22, y + 10.5, { size: 5.4, weight: 700, maxWidth: req ? W - pad * 2 - 138 : W - pad * 2 - 68 });
+      this.text(inv ? `invited you to build ${it.title?.trim() || 'a map'}` : req ? 'sent you a friend request' : 'accepted your friend request', pad + 22, y + 21.5, { size: 4.1, weight: 600, color: inv ? '#a9cdff' : req ? YELLOW : GREEN, maxWidth: req ? W - pad * 2 - 138 : W - pad * 2 - 68 });
+      if (!req) this.text(ago(it.at), W - pad, y + 15.5, { size: 3.9, weight: 500, align: 'right', color: LIGHT });
     });
   }
 
   layoutFriends(els, W, H, pad) {
-    const f = this.friends, list = f?.friends || [], per = 6, rh = 24, pages = Math.max(1, Math.ceil(list.length / per));
+    const f = this.friends, list = f?.friends || [], per = 5, rh = 28, pages = Math.max(1, Math.ceil(list.length / per));
     const nb = f?.blocked.length || 0;
-    els.push({ id: 'opensearch', rect: [pad, 33, W - pad * 2 - (nb ? 70 : 0), 18], invisible: true });
-    if (nb) els.push({ id: 'blocked', label: `Blocked ${nb}`, color: GREY, rect: [W - pad - 64, 33, 64, 18] });
+    els.push({ id: 'opensearch', rect: [pad, 38, W - pad * 2 - (nb ? 70 : 0), 20], invisible: true });
+    if (nb) els.push({ id: 'blocked', label: `Blocked ${nb}`, color: GREY, rect: [W - pad - 64, 38, 64, 20] });
     this.page = Math.min(this.page, pages - 1);
     list.slice(this.page * per, this.page * per + per).forEach((fr, i) => {
-      const y = 56 + i * rh;
+      const y = 65 + i * rh;
       els.push({ id: 'fr:' + fr.id, fid: fr.id, name: fr.name, rect: [pad - 4, y, W - pad * 2 - 50, rh - 2], invisible: true });
-      els.push({ id: 'join:' + fr.id, fid: fr.id, label: 'Join', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 48, y + 3.5, 48, 15], disabled: !f.canJoin(fr) });
+      els.push({ id: 'join:' + fr.id, fid: fr.id, label: 'Join', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 48, y + 4, 48, 18], disabled: !f.canJoin(fr) });
     });
     if (pages > 1) this.pager(els, W, H, pad, pages);
   }
 
   searchField(ctx, x, w, q, active) {
-    const y = 33, h = 18, hot = !active && this.hover === 'opensearch';
+    const y = 38, h = 20, hot = !active && this.hover === 'opensearch';
     ctx.fillStyle = hot ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0.35)'; roundRect(ctx, x, y, w, h, 6); ctx.fill();
     ctx.strokeStyle = active || hot ? 'rgba(255,255,255,0.4)' : 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; roundRect(ctx, x, y, w, h, 6); ctx.stroke();
     drawIcon(ctx, 'search', x + 10, y + h / 2, 8, LIGHT);
@@ -2911,7 +3143,7 @@ class MapMenu extends TouchPanel {
   }
 
   drawFriends(ctx, W, H, pad) {
-    const f = this.friends, list = f?.friends || [], per = 6, rh = 24, nb = f?.blocked.length || 0;
+    const f = this.friends, list = f?.friends || [], per = 5, rh = 28, nb = f?.blocked.length || 0;
     this.searchField(ctx, pad, W - pad * 2 - (nb ? 70 : 0), '', false);
     if (!list.length) {
       this.text(f?.loaded ? 'No friends yet.' : 'Loading…', W / 2, 110, { size: 5.4, weight: 700, align: 'center', color: LIGHT });
@@ -2919,87 +3151,83 @@ class MapMenu extends TouchPanel {
       return;
     }
     list.slice(this.page * per, this.page * per + per).forEach((fr, i) => {
-      const y = 56 + i * rh, [st, sc] = friendStatus(fr);
+      const y = 65 + i * rh, [st, sc] = friendStatus(fr);
       this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'fr:' + fr.id ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
-      this.face(ctx, pad + 5, y + 11, 4.6, fr.color, fr.id, fr.pic);
-      if (fr.online) this.dot(ctx, pad + 8, y + 14, GREEN, 1.6);
-      this.text(fr.name, pad + 14, y + 7, { size: 5.2, weight: 700, maxWidth: W - pad * 2 - 80 });
-      this.text(fr.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 14, y + 16, { size: 3.9, weight: 600, color: sc, maxWidth: W - pad * 2 - 80 });
+      this.face(ctx, pad + 7, y + 13, 7, fr.color, fr.id, fr.pic);
+      if (fr.online) this.dot(ctx, pad + 12, y + 18, GREEN, 2);
+      this.text(fr.name, pad + 20, y + 8.5, { size: 5.2, weight: 700, maxWidth: W - pad * 2 - 86 });
+      this.text(fr.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 20, y + 18.5, { size: 3.9, weight: 600, color: sc, maxWidth: W - pad * 2 - 86 });
     });
   }
 
   layoutSocialView(els, W, H, pad) {
-    const v = this.view, f = this.friends, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, by = H - pad - 22;
+    const v = this.view, f = this.friends, third = (W - pad * 2 - 12) / 3;
     if (v.type === 'friend') {
       const fr = f?.friend(v.id);
       [
         { id: 'fjoin', label: 'Join', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.25), disabled: !f?.canJoin(fr) },
         { id: 'funfriend', label: 'Unfriend', icon: 'minus', color: mix(ORANGE, PALETTE.slate, 0.3), disabled: !fr },
         { id: 'fblock', label: 'Block', icon: 'skull', color: RED },
-      ].forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), 92, third, 24] }));
-      this.layoutMaps(els, W, pad, 130, v.id);
+      ].forEach((it, i) => els.push({ ...it, rect: [pad + i * (third + 6), 84, third, 32] }));
+      this.layoutMaps(els, W, pad, 134, v.id);
     } else if (v.type === 'search') {
       const s = f?.search, res = s && s.q === v.q ? s.results : [], per = 3, pages = Math.max(1, Math.ceil(res.length / per));
       this.vpage = Math.min(this.vpage || 0, pages - 1);
       res.slice(this.vpage * per, this.vpage * per + per).forEach((it, i) => {
-        const y = 55 + i * 17 + 1.5, rel = it.rel;
+        const y = 62 + i * 21 + 2, rel = it.rel;
         const b = rel === 'friend' ? { label: 'Friends', disabled: true } : rel === 'sent' || f.sent.has(it.id) ? { label: 'Sent', disabled: true } : rel === 'incoming' ? { label: 'Accept', icon: 'check' } : { label: 'Add', icon: 'plus' };
-        els.push({ id: 'add:' + it.id, item: it, color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 56, y, 56, 14], ...b });
+        els.push({ id: 'add:' + it.id, item: it, color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 56, y, 56, 16], ...b });
       });
       if (pages > 1) {
-        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 33, 24, 18], disabled: this.vpage <= 0 });
-        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 33, 24, 18], disabled: this.vpage >= pages - 1 });
+        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 38, 24, 20], disabled: this.vpage <= 0 });
+        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 38, 24, 20], disabled: this.vpage >= pages - 1 });
       }
-      this.keyboard(els, 108, 15, 'skey:', 'sdel');
-      els.push({ id: 'vback', label: 'Done', icon: 'back', color: GREY, rect: [pad, by, half, 22] });
-      return;
+      this.keyboard(els, 128, 17, 'skey:', 'sdel');
     } else if (v.type === 'blocked') {
       const list = f?.blocked || [], per = 7, pages = Math.max(1, Math.ceil(list.length / per));
       this.vpage = Math.min(this.vpage || 0, pages - 1);
       list.slice(this.vpage * per, this.vpage * per + per).forEach((b, i) => {
-        els.push({ id: 'unblock:' + b.id, pid: b.id, name: b.name, label: 'Unblock', color: GREY, rect: [W - pad - 56, 48 + i * 20 + 2, 56, 15] });
+        els.push({ id: 'unblock:' + b.id, pid: b.id, name: b.name, label: 'Unblock', color: GREY, rect: [W - pad - 56, 38 + i * 24 + 2.5, 56, 17] });
       });
       if (pages > 1) {
-        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W - pad - 52, 31, 24, 14], disabled: this.vpage <= 0 });
-        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W - pad - 24, 31, 24, 14], disabled: this.vpage >= pages - 1 });
+        els.push({ id: 'vprev', icon: 'back', color: GREY, rect: [W / 2 - 50, H - pad - 16, 24, 16], disabled: this.vpage <= 0 });
+        els.push({ id: 'vnext', icon: 'next', color: GREY, rect: [W / 2 + 26, H - pad - 16, 24, 16], disabled: this.vpage >= pages - 1 });
       }
     }
-    els.push({ id: 'vback', label: 'Back', icon: 'back', color: GREY, rect: [pad, by, half, 22] });
   }
 
   drawSocialView(ctx, W, H, pad) {
     const v = this.view, f = this.friends;
     if (v.type === 'friend') {
       const fr = f?.friend(v.id), [st, sc] = fr ? friendStatus(fr) : ['Not your friend anymore', LIGHT];
-      this.face(ctx, pad + 18, 62, 16, fr?.color || v.color, v.id, fr?.pic);
-      ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 62, 16, 0, Math.PI * 2); ctx.stroke();
-      this.text(fr?.name || v.name, pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad - 60 });
-      this.dot(ctx, pad + 47, 70, sc, 2.6);
-      this.text(fr?.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 53, 70, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
-      if (fr?.since) this.text(`Friends since ${new Date(fr.since).toLocaleDateString()}`, W - pad, 70, { size: 4, weight: 500, align: 'right', color: LIGHT });
-      this.drawMaps(ctx, W, pad, 130, v.id, false);
+      this.face(ctx, pad + 18, 58, 17, fr?.color || v.color, v.id, fr?.pic);
+      ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 58, 17, 0, Math.PI * 2); ctx.stroke();
+      this.text(fr?.name || v.name, pad + 44, 51, { size: 8, weight: 700, maxWidth: W - pad - 60 });
+      this.dot(ctx, pad + 47, 67, sc, 2.6);
+      this.text(fr?.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 53, 67, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
+      if (fr?.since) this.text(`Friends since ${new Date(fr.since).toLocaleDateString()}`, W - pad, 67, { size: 4, weight: 500, align: 'right', color: LIGHT });
+      this.drawMaps(ctx, W, pad, 134, v.id, false);
     } else if (v.type === 'search') {
       const s = f?.search, mine = s && s.q === v.q, res = mine ? s.results : [];
       this.searchField(ctx, pad, W - pad * 2 - (res.length > 3 ? 58 : 0), v.q, true);
       if (!res.length) {
         const msg = !v.q.trim() ? 'Type a name to find players' : !mine || s.busy ? 'Searching…' : s.error ? `Search failed: ${s.error}` : 'Nobody found with that name';
-        this.text(msg, W / 2, 80, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
+        this.text(msg, W / 2, 92, { size: 5, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
       }
       res.slice(this.vpage * 3, this.vpage * 3 + 3).forEach((it, i) => {
-        const y = 55 + i * 17;
-        this.rowBg(ctx, W, pad, y, 16, i, 'rgba(255,255,255,0.035)');
-        this.face(ctx, pad + 5, y + 8, 4.2, it.color, it.id, it.pic);
-        this.text(it.name, pad + 14, y + 8, { size: 5, weight: 700, maxWidth: W - pad * 2 - 80 });
+        const y = 62 + i * 21;
+        this.rowBg(ctx, W, pad, y, 19.5, i, 'rgba(255,255,255,0.035)');
+        this.face(ctx, pad + 7, y + 10, 6, it.color, it.id, it.pic);
+        this.text(it.name, pad + 19, y + 10, { size: 5.2, weight: 700, maxWidth: W - pad * 2 - 80 });
       });
     } else if (v.type === 'blocked') {
       const list = f?.blocked || [];
-      this.caption('Blocked players', pad, 38);
       if (!list.length) this.text('Nobody is blocked.', W / 2, 110, { size: 5, weight: 600, align: 'center', color: LIGHT });
       list.slice(this.vpage * 7, this.vpage * 7 + 7).forEach((b, i) => {
-        const y = 48 + i * 20;
-        this.rowBg(ctx, W, pad, y, 19, i, 'rgba(217,67,75,0.18)');
-        this.dot(ctx, pad + 5, y + 9.5, b.color, 3);
-        this.text(b.name, pad + 14, y + 9.5, { size: 5, weight: 700, maxWidth: W - pad * 2 - 80, color: '#ffd3d6' });
+        const y = 38 + i * 24;
+        this.rowBg(ctx, W, pad, y, 22, i, 'rgba(217,67,75,0.18)');
+        this.dot(ctx, pad + 5, y + 11, b.color, 3);
+        this.text(b.name, pad + 14, y + 11, { size: 5, weight: 700, maxWidth: W - pad * 2 - 80, color: '#ffd3d6' });
       });
     }
   }
@@ -3014,31 +3242,29 @@ class MapMenu extends TouchPanel {
   }
 
   // ------------------------------------------------------------------ profile picture: the photo camera
-  get photoBox() { return [12, 34, 164, 164]; }
+  get photoBox() { return [14, 42, 180, 180]; }
   layoutPhoto(els, W, H, pad) {
-    const v = this.view, x = 186, w = W - pad - x;
+    const v = this.view, x = 206, w = W - pad - x;
     if (v.stage === 'review') {
-      els.push({ id: 'puse', label: v.busy ? 'Saving…' : 'Use this photo', icon: v.busy ? null : 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [x, 146, w, 26], disabled: v.busy });
-      els.push({ id: 'pretake', label: 'Retake', icon: 'refresh', color: GREY, rect: [x, 177, w, 21], disabled: v.busy });
+      els.push({ id: 'puse', label: v.busy ? 'Saving…' : 'Use this photo', icon: v.busy ? null : 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [x, 152, w, 36], disabled: v.busy });
+      els.push({ id: 'pretake', label: 'Retake', icon: 'refresh', color: GREY, rect: [x, 196, w, 28], disabled: v.busy });
     } else {
-      els.push({ id: 'pshoot', label: 'Take photo', icon: 'camera', color: mix(BLUE, PALETTE.slate, 0.25), rect: [x, 146, w, 26], disabled: !this.photo?.frame });
-      els.push({ id: 'pcancel', label: 'Cancel', icon: 'back', color: GREY, rect: [x, 177, w, 21] });
+      els.push({ id: 'pshoot', label: 'Take photo', icon: 'camera', color: mix(BLUE, PALETTE.slate, 0.25), rect: [x, 188, w, 36], disabled: !this.photo?.frame });
     }
   }
   drawPhoto(ctx, W, H, pad) {
-    const v = this.view, [bx, by, bw, bh] = this.photoBox, x = 186, w = W - pad - x;
+    const v = this.view, [bx, by, bw, bh] = this.photoBox, x = 206, w = W - pad - x;
     ctx.fillStyle = '#0b0c0f'; roundRect(ctx, bx - 2, by - 2, bw + 4, bh + 4, 6); ctx.fill();
     const pic = v.stage === 'review' ? v.canvas : this.photo?.frame ? this.photo.live : null;
     if (pic) { ctx.save(); roundRect(ctx, bx, by, bw, bh, 4); ctx.clip(); ctx.drawImage(pic, bx, by, bw, bh); ctx.restore(); }
     else this.text('Starting the camera…', bx + bw / 2, by + bh / 2, { size: 4.6, weight: 600, align: 'center', color: LIGHT });
-    this.text(v.stage === 'review' ? 'Keep it?' : 'Profile picture', x, 44, { size: 6.4, weight: 700, maxWidth: w });
     const vr = !!this.owner?.player?.vr;
     const lines = v.stage === 'review'
       ? ['Your friends see it on', 'your profile and in', 'their friends list.', '', '420 x 420']
       : vr ? ['The camera floats in', 'front of you, facing you.', 'Squeeze a grip on it to', 'move it, and pull the', 'trigger to take the photo.']
         : ['The camera floats in', 'front of you, facing you.', 'Turn and move to frame', 'your shot, then take it.'];
-    lines.forEach((t, i) => this.text(t, x, 60 + i * 10, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w }));
-    if (v.error) this.text(v.error, x, 134, { size: 4, weight: 600, color: '#ff8a8f', maxWidth: w });
+    lines.forEach((t, i) => this.text(t, x, 48 + i * 11, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w }));
+    if (v.error) this.text(v.error, x, 140, { size: 4, weight: 600, color: '#ff8a8f', maxWidth: w });
   }
   startPhoto() {
     const p = this.owner?.player;
@@ -3076,14 +3302,13 @@ class MapMenu extends TouchPanel {
     v.busy = false; this.layout(); this.draw();
   }
 
-  // the friend tabs' presses (true = handled)
+  // the friend pages' presses (true = handled)
   pressSocial(e) {
     const id = e.id, v = this.view, f = this.friends;
     if (!f) return false;
     if (id === 'photo') { this.startPhoto(); return true; }
     else if (id === 'pshoot') { this.shutter(); return true; }
     else if (id === 'pretake') { this.view = { type: 'photo', stage: 'aim' }; }
-    else if (id === 'pcancel') { this.stopPhoto(); this.view = null; }
     else if (id === 'puse') { this.usePhoto(); return true; }
     else if (id === 'set:offline') this.setting({ p_appear_offline: !f.me.appear_offline });
     else if (id === 'set:joinable') this.setting({ p_joinable: f.me.joinable === false });
@@ -3098,11 +3323,11 @@ class MapMenu extends TouchPanel {
     else if (id.startsWith('join:')) { this.joinFriend(e.fid); return true; }
     else if (id === 'fjoin') { this.joinFriend(v.id); return true; }
     else if (id === 'funfriend') {
-      this.go({ type: 'confirm', title: `Unfriend ${v.name}?`, text: 'You can send them a friend request again later.', yes: 'Unfriend', icon: 'minus',
+      this.go({ type: 'confirm', title: `Unfriend ${v.name}?`, text: 'You can send them a friend request again later.', yes: 'Unfriend', icon: 'minus', cancel: v,
         act: () => this.run(() => f.unfriend(v.id), `Unfriended ${v.name}`) });
       return true;
     } else if (id === 'fblock') {
-      this.go({ type: 'confirm', title: `Block ${v.name}?`, text: 'They stop being your friend, can\'t find or add you, and you won\'t hear them.', yes: 'Block', icon: 'skull',
+      this.go({ type: 'confirm', title: `Block ${v.name}?`, text: 'They stop being your friend, can\'t find or add you, and you won\'t hear them.', yes: 'Block', icon: 'skull', cancel: v,
         act: () => this.run(() => f.block(v.id, true), `Blocked ${v.name}`) });
       return true;
     } else if (id.startsWith('add:')) {
@@ -3122,19 +3347,19 @@ class MapMenu extends TouchPanel {
   onPress(e) {
     const o = this.owner, mod = this.mod, id = e.id, v = this.view;
     if (id === 'close') { o?.closeMenu(); return; }
-    if (id.startsWith('tab:')) { this.setTab(id.slice(4)); return; }
+    if (id === 'back' || id === 'cancel') { this.goBack(); return; }
+    if (id.startsWith('page:')) { this.openPage(id.slice(5)); return; }
     if (this.pressSocial(e)) return;
     if (id.startsWith('sub:')) { this.sub = id.slice(4); this.page = 0; if (this.sub !== 'tools') mod?.loadOverview(); }
     else if (id === 'prev') this.page = Math.max(0, this.page - 1);
     else if (id === 'next') this.page = Math.min((this._pages || 1) - 1, this.page + 1);
     else if (id === 'vprev') this.vpage = Math.max(0, (this.vpage || 0) - 1);
     else if (id === 'vnext') this.vpage = (this.vpage || 0) + 1;
-    else if (id === 'vback') { this.view = v?.back || null; }
-    // map tab
+    // map page
     else if (id === 'respawn') { o?.clock?.respawn(); o?.closeMenu(); return; }
     else if (id === 'leave') { o?.leave(); return; }
     else if (id === 'reportmap') this.go({ type: 'mapreport' });
-    // players tab
+    // players page
     else if (id.startsWith('pfriend:')) {
       const fr = this.friends, accept = fr.requests.some((q) => q.id === e.fid);
       this.run(() => (accept ? fr.respond(e.fid, true) : fr.request(e.fid)), (r) => (accept || r === 'friends' ? "You're friends now" : 'Friend request sent'));
