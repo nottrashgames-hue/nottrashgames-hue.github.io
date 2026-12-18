@@ -2483,9 +2483,9 @@ class BanPanel extends TouchPanel {
 }
 
 // ================================================================= the in-map menu (menu button)
-// Opens on a home page of big buttons, one for each page: Map (top 5, Respawn, Leave, Report map),
-// Players (everyone on this server: add, mute, report), Profile, Notifications, Friends and, for
-// staff, Admin (which has its own buttons for reports, bans, times and tools). Every page has its
+// Opens on a home page with Respawn and Leave map and a big button for each page: Leaderboard (top 5,
+// Report map), Players (everyone on this server: add, mute, report), Profile, Notifications, Friends
+// and, for staff, Admin (which has its own buttons for reports, bans, times and tools). Every page has its
 // name at the top and a back button in the top left corner.
 class MapMenu extends TouchPanel {
   static props = {
@@ -2590,7 +2590,15 @@ class MapMenu extends TouchPanel {
     if (this.view || this.screen !== 'home') els.push({ id: 'back', icon: 'back', color: GREY, rect: [pad, 9, 30, 22] });
     els.push({ id: 'close', icon: 'close', color: GREY, rect: [W - pad - 26, 9, 26, 22] });
     if (this.view) this.layoutView(els, W, H, pad);
-    else if (this.screen === 'home') this.layoutCards(els, W, H, pad, this.homePages());
+    else if (this.screen === 'home') {
+      const bh = this.owner?.isShip ? 0 : 28;
+      this.layoutCards(els, W, bh ? H - bh - 8 : H, pad, this.homePages());
+      if (bh) {
+        const y = H - pad - bh, half = (W - pad * 2 - 8) / 2;
+        els.push({ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, y, half, bh] });
+        els.push({ id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + half + 8, y, half, bh] });
+      }
+    }
     else if (this.screen === 'map') this.layoutMap(els, W, H, pad);
     else if (this.screen === 'players') this.layoutPlayers(els, W, H, pad);
     else if (this.screen === 'profile') this.layoutProfile(els, W, H, pad);
@@ -2605,7 +2613,7 @@ class MapMenu extends TouchPanel {
   homePages() {
     const social = [['page:profile', 'Profile', 'person'], ['page:notes', 'Notifications', 'bell'], ['page:friends', 'Friends', 'friends']];
     if (this.owner?.isShip) return social;
-    const pages = [['page:map', 'Map', 'map'], ['page:players', `Players ${this.net.readyPeers.length + 1}`, 'game']];
+    const pages = [['page:map', 'Leaderboard', 'trophy'], ['page:players', `Players ${this.net.readyPeers.length + 1}`, 'game']];
     if (this.mod?.admin) pages.push(['page:admin', 'Admin', 'gear']);
     return [...pages, ...social];
   }
@@ -2621,10 +2629,7 @@ class MapMenu extends TouchPanel {
   }
 
   layoutMap(els, W, H, pad) {
-    const bh = 28, fy = H - pad - bh, half = (W - pad * 2 - 8) / 2;
     if (this.owner?.mapId) els.push({ id: 'reportmap', label: 'Report map', icon: 'flag', color: GREY, rect: [W - pad - 80, 38, 80, 18] });
-    els.push({ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY, rect: [pad, fy, half, bh] });
-    els.push({ id: 'leave', label: 'Leave map', icon: 'back', color: mix(RED, PALETTE.slate, 0.35), rect: [pad + half + 8, fy, half, bh] });
   }
 
   layoutPlayers(els, W, H, pad) {
@@ -2817,7 +2822,7 @@ class MapMenu extends TouchPanel {
       }
     }
     if (this.sub) return { reports: 'Player reports', maps: 'Map reports', bans: 'Bans', times: 'Times', tools: 'Tools' }[this.sub];
-    return { home: 'Menu', map: this.owner?.title || 'Map', players: `Players ${this.net.readyPeers.length + 1}`, profile: 'Profile', notes: 'Notifications', friends: 'Friends', admin: 'Admin' }[this.screen];
+    return { home: 'Menu', map: 'Leaderboard', players: `Players ${this.net.readyPeers.length + 1}`, profile: 'Profile', notes: 'Notifications', friends: 'Friends', admin: 'Admin' }[this.screen];
   }
 
   // a big button: the icon over the name, or beside it when the button is wide
@@ -2846,7 +2851,7 @@ class MapMenu extends TouchPanel {
     const o = this.owner;
     const L = this.net.lobby;
     this.text(L ? `Server ${L.code}  ·  ${L.count}/${L.max} players` : o?.author ? `by ${o.author}` : '', pad, 47, { size: 4.8, weight: 500, color: LIGHT, maxWidth: W - 110 });
-    const rows = o?.rows || [], me = this.engine.profile.id, top = 66, rh = 18;
+    const rows = o?.rows || [], me = this.engine.profile.id, top = 66, rh = 24;
     this.caption('Top 5', pad, top);
     if (!rows.length) this.text(o?.boardStatus || 'No runs yet. Touch the green orb to start the clock.', W / 2, top + 40, { size: 4.6, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
     const medal = ['#f0c04a', '#c9d1dc', '#d39062'];
@@ -2858,7 +2863,7 @@ class MapMenu extends TouchPanel {
       this.text(r.name || 'Player', pad + 26, cy, { size: 5, weight: 600, maxWidth: W - 110 });
       this.text(formatTime(r.time_ms), W - pad, cy, { size: 5, weight: 600, align: 'right' });
     });
-    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - 12 - 28 - 14;
+    const c = o?.clock, mine = rows.find((r) => r.player_id === me), y = H - pad - 7;
     const left = o?.adminFly ? 'Flying (runs are off)' : c?.running ? `This run  ${formatTime(c.elapsed)}` : 'Not running';
     this.text(left, pad, y, { size: 4.6, weight: 600, color: c?.running ? PALETTE.white : LIGHT });
     const best = mine ? `Your best  ${formatTime(mine.time_ms)}  ·  #${mine.rank}` : c?.best ? `Your best  ${formatTime(c.best)}` : '';
@@ -3355,7 +3360,7 @@ class MapMenu extends TouchPanel {
     else if (id === 'next') this.page = Math.min((this._pages || 1) - 1, this.page + 1);
     else if (id === 'vprev') this.vpage = Math.max(0, (this.vpage || 0) - 1);
     else if (id === 'vnext') this.vpage = (this.vpage || 0) + 1;
-    // map page
+    // home page: Respawn, Leave. Leaderboard: Report map
     else if (id === 'respawn') { o?.clock?.respawn(); o?.closeMenu(); return; }
     else if (id === 'leave') { o?.leave(); return; }
     else if (id === 'reportmap') this.go({ type: 'mapreport' });
@@ -4104,7 +4109,8 @@ class MakerMenu extends TouchPanel {
         ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.04)' : 'rgba(255,255,255,0.02)'; roundRect(ctx, pad, y, W - pad * 2, 25, 5); ctx.fill();
         ctx.beginPath(); ctx.arc(pad + 12, y + 12.5, 6, 0, Math.PI * 2); ctx.fillStyle = f.color || '#ffffff'; ctx.fill();
         this.text(f.name, pad + 24, y + 8.5, { size: 5.4, weight: 700, maxWidth: W - pad * 2 - 110 });
-        this.text(st, pad + 24, y + 18, { size: 3.9, weight: 600, color: sc, maxWidth: W - pad * 2 - 110 });
+        const err = m.inviteError?.fid === f.id && m.inviteError.text;   // why the last invite didn't go out
+        this.text(err || st, pad + 24, y + 18, { size: err ? 4.6 : 3.9, weight: 600, color: err ? '#ff8a8f' : sc, maxWidth: W - pad * 2 - 110 });
       });
       if (list.length > per) this.text(`${(this.ipage || 0) + 1} / ${Math.ceil(list.length / per)}`, W / 2, H - 10 - 9, { size: 4.4, weight: 600, align: 'center', color: LIGHT });
     } else if (this.page === 'confirm-leave') {
@@ -4587,9 +4593,10 @@ export class MapMaker extends Component {
   }
 
   // the owner: share this map, so friends can be invited to it
-  async makeCrew() {
+  // fid: the friend it's for (the server checks they have room for another map before it makes the crew)
+  async makeCrew(fid) {
     this.saveNow();
-    const c = await getFriends(this.engine).rpc('crew_create', { p_title: this.title.trim(), p_scene: this.world.serialize(), p_published: this.draft.publishedId || null });
+    const c = await getFriends(this.engine).rpc('crew_create', { p_title: this.title.trim(), p_scene: this.world.serialize(), p_published: this.draft.publishedId || null, p_invite: fid });
     this.draft.crewId = c.id; this.saveNow();
     this.crew = new Crew(this, c);
     this.crew.onChange = () => this.menuRefresh();
@@ -4599,15 +4606,15 @@ export class MapMaker extends Component {
 
   async inviteFriend(fid) {
     if (this.inviting || this.crewEditor) return;
-    this.inviting = fid; this.menuRefresh();
+    this.inviting = fid; this.inviteError = null; this.menuRefresh();
     try {
-      if (!this.crew) await this.makeCrew();
+      if (!this.crew) await this.makeCrew(fid);
       const r = await getFriends(this.engine).rpc('crew_invite', { p_map: this.crew.id, p_target: fid });
       this.crew.invited.add(fid);
       const name = getFriends(this.engine).friend(fid)?.name || 'them';
       this.info(r === 'member' ? `${name} is already in your crew` : `Invited ${name}`, '#5fe0a0', 2500);
     } catch (err) {
-      this.info(`Couldn't invite: ${err.message}`, RED, 4000);
+      this.inviteError = { fid, text: /Maximum Maps/.test(err.message) ? err.message : `Couldn't invite: ${err.message}` };   // shown on their row
     }
     this.inviting = null; this.menuRefresh();
   }
@@ -4871,7 +4878,7 @@ export class MapMaker extends Component {
     else if (id.startsWith('speedset:')) this.setSpeed(e.preset, true);
     else if (id === 'delete') this.deleteSelected();
     else if (id === 'test') this.startTest();
-    else if (id === 'invitepage') { menu.page = 'invite'; menu.ipage = 0; getFriends(this.engine).poll(); }
+    else if (id === 'invitepage') { menu.page = 'invite'; this.inviteError = null; menu.ipage = 0; getFriends(this.engine).poll(); }
     else if (id.startsWith('invite:')) this.inviteFriend(e.fid);
     else if (id === 'iprev' || id === 'inext') menu.ipage = Math.max(0, (menu.ipage || 0) + (id === 'inext' ? 1 : -1));
     else if (id === 'leavecrew') menu.page = 'confirm-leave';
@@ -5548,6 +5555,7 @@ export class MapMaker extends Component {
       const args = { p_player: p.id, p_secret: p.secret, p_title: this.title.trim(), p_scene: scene };
       this.wasUpdate = !!this.editId;
       if (this.editId) args.p_map_id = this.editId;      // republish: the server clears its leaderboard
+      else if (this.crew?.owner) args.p_crew = this.crew.id;   // it already counts as one of your 20 maps
       const id = await this.engine.cloud.rpc('publish_map', args);
       this.publishedId = id;
       this.draft.publishedId = id;                       // from now on this saved map republishes
