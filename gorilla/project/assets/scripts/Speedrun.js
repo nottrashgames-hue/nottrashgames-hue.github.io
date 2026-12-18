@@ -23,6 +23,7 @@
 // To publish, a map needs a spawn point, a START orb and a FINISH orb, and you have to beat it in
 // test mode (the map can't change after the test). Maps are saved on Supabase (maps / runs tables).
 import * as THREE from 'three';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Component } from '/gorilla/engine/Component.js';
 import { TouchPanel, PALETTE, tone, mix, roundRect, drawIcon } from '/gorilla/engine/components/TouchPanel.js';
 import { PixelFont } from '/gorilla/engine/ui/PixelFont.js';
@@ -283,6 +284,9 @@ const LocalMaps = {
     return out;
   },
 };
+// an id for a block or orb, so friends building together can say which one changed
+function newU() { return Math.random().toString(36).slice(2, 10).padEnd(8, '0'); }
+
 function timeAgo(t) {
   const s = Math.max(0, (Date.now() - (t || 0)) / 1000);
   if (s < 60) return 'just now';
@@ -303,7 +307,17 @@ class MapWorld {
     this.markers = { spawn: null, start: null, end: null, board: null };
   }
 
+  // a fresh id unless this one is free
+  uid(u) {
+    this.uids ||= new Set();
+    let v = typeof u === 'string' && /^[a-z0-9]{1,12}$/.test(u) && !this.uids.has(u) ? u : newU();
+    while (this.uids.has(v)) v = newU();
+    this.uids.add(v);
+    return v;
+  }
+
   clear() {
+    this.uids = new Set();
     for (const it of this.items) { this.dropFx(it); this.scene.destroy(it.entity); }
     this.running = false;
     this.items = [];
@@ -329,7 +343,7 @@ class MapWorld {
     o.position.fromArray(d.p || [0, 0, 0]);
     o.quaternion.fromArray(d.q || [0, 0, 0, 1]).normalize();
     o.scale.fromArray(d.s || [1, 1, 1]);
-    const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh], g: Number.isInteger(d.g) ? d.g : null };
+    const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh], g: Number.isInteger(d.g) ? d.g : null, u: this.uid(d.u) };
     this.items.push(it);
     this.setMaterial(it, d.m);
     this.setOpacity(it, d.o);
@@ -352,7 +366,7 @@ class MapWorld {
     vis.add(glow, gem, halo, ghost);
     e.object.add(vis);
     e.object.position.fromArray(d?.p || [0, 0, 0]);
-    const it = { kind: 'orb', entity: e, vis, gem, ghost, pick: [halo], phase: Math.random() * 6.28, g: Number.isInteger(d?.g) ? d.g : null };
+    const it = { kind: 'orb', entity: e, vis, gem, ghost, pick: [halo], phase: Math.random() * 6.28, g: Number.isInteger(d?.g) ? d.g : null, u: this.uid(d?.u) };
     this.items.push(it);
     return it;
   }
@@ -577,7 +591,23 @@ class MapWorld {
     });
   }
 
+  // a friend changed this block: the same block, put the way they have it
+  updateShape(it, d) {
+    const o = it.entity.object;
+    if (it.home) { o.position.copy(it.home); it.home = null; }
+    o.position.fromArray(d.p || [0, 0, 0]);
+    o.quaternion.fromArray(d.q || [0, 0, 0, 1]).normalize();
+    o.scale.fromArray(d.s || [1, 1, 1]);
+    if ((d.c || COLORS[0]) !== it.c) this.setColor(it, d.c || COLORS[0]);
+    this.setMaterial(it, d.m);
+    this.setOpacity(it, d.o);
+    it.g = Number.isInteger(d.g) ? d.g : null;
+    const mv = Array.isArray(d.mv) && d.mv.length === 3 && d.mv.every(Number.isFinite) ? new THREE.Vector3().fromArray(d.mv) : null;
+    this.setMotion(it, mv, d.sp);
+  }
+
   remove(it) {
+    this.uids?.delete(it.u);
     this.dropFx(it);
     this.items = this.items.filter((x) => x !== it);
     if (it.kind in this.markers) this.markers[it.kind] = null;
@@ -589,9 +619,9 @@ class MapWorld {
     const yawOf = (o) => r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y);
     for (const it of this.items) {
       const o = it.entity.object;
-      if (it.kind === 'shape') out.shapes.push({ t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.o < 1 ? { o: it.o } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
+      if (it.kind === 'shape') out.shapes.push({ u: it.u, t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.o < 1 ? { o: it.o } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
       else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
-      else if (it.kind === 'orb') (out.orbs ||= []).push({ p: o.position.toArray().map(r3), ...(it.g != null ? { g: it.g } : {}) });
+      else if (it.kind === 'orb') (out.orbs ||= []).push({ u: it.u, p: o.position.toArray().map(r3), ...(it.g != null ? { g: it.g } : {}) });
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
     }
     return out;
@@ -954,7 +984,11 @@ export class MapBrowser extends TouchPanel {
     this.loading = true; this.status = '';
     this.layout(); this.draw();
     try {
-      if (this.view === 'mine') this.mine = (await this.engine.cloud.rpc('list_my_maps', { p_player: this.engine.profile.id })) || [];
+      if (this.view === 'mine') {
+        const crews = getFriends(this.engine).rpc('crew_list').catch((err) => { console.warn(err.message); return this.crews || []; });
+        this.mine = (await this.engine.cloud.rpc('list_my_maps', { p_player: this.engine.profile.id })) || [];
+        this.crews = (await crews) || [];
+      }
       else this.maps = (await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 100, p_offset: 0 })) || [];
     } catch (err) {
       this.status = `Couldn't load maps: ${err.message}`;
@@ -968,9 +1002,15 @@ export class MapBrowser extends TouchPanel {
 
   // your maps in one list: everything saved on this device, plus published maps with no copy here
   get myMaps() {
-    const here = new Set(this.saved.map((m) => m.publishedId).filter(Boolean));
+    const crews = this.crews || [], byCrew = new Map(crews.map((c) => [c.id, c]));
+    const localCrew = new Set(this.saved.map((m) => m.crewId).filter(Boolean));
+    // crew maps with no copy here (a friend's, or yours from another device)
+    const shared = crews.filter((c) => !localCrew.has(c.id)).map((c) => ({ id: 'crew:' + c.id, remote: true, crewOnly: true, crew: c, title: c.title,
+      publishedId: c.role === 'owner' ? c.published_id || null : null, updated: Date.parse(c.updated_at) || 0, shapeCount: Number(c.shapes) || 0 }));
+    const here = new Set([...this.saved, ...shared].map((m) => m.publishedId).filter(Boolean));
     const online = new Map(this.mine.map((m) => [m.id, m]));
-    const out = this.saved.map((m) => ({ ...m, online: m.publishedId ? online.get(m.publishedId) || null : null }));
+    const out = [...this.saved.map((m) => ({ ...m, crew: m.crewId ? byCrew.get(m.crewId) || null : null })), ...shared]
+      .map((m) => ({ ...m, online: m.publishedId ? online.get(m.publishedId) || null : null }));
     for (const m of this.mine) if (!here.has(m.id)) {
       out.push({ id: 'online:' + m.id, remote: true, title: m.title, publishedId: m.id, online: m, updated: Date.parse(m.updated_at || m.created_at) || 0, shapeCount: Number(m.shapes) || 0 });
     }
@@ -988,7 +1028,8 @@ export class MapBrowser extends TouchPanel {
     if (this.confirm) {
       const dw = 236, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2, bw = (dw - 36) / 2;
       els.push({ id: 'cancel', label: 'Cancel', color: GREY, rect: [dx + 12, dy + dh - 32, bw, 22] });
-      els.push({ id: 'reallydelete', label: this.busy ? 'Deleting…' : 'Delete', color: RED, rect: [dx + 24 + bw, dy + dh - 32, bw, 22], disabled: this.busy });
+      const leave = this.confirm.kind === 'leave';
+      els.push({ id: 'reallydelete', label: this.busy ? (leave ? 'Leaving…' : 'Deleting…') : leave ? 'Leave' : 'Delete', color: RED, rect: [dx + 24 + bw, dy + dh - 32, bw, 22], disabled: this.busy });
       this.elements = els;
       return;
     }
@@ -1018,8 +1059,9 @@ export class MapBrowser extends TouchPanel {
       const rh = 32;
       this.list.forEach((m, i) => {
         const y = y0 + i * (rh + 5);
-        this.place(els, { id: 'sdel:' + m.id, local: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55) }, [pad + listW - 6 - 26, y + 6, 26, rh - 12]);
-        this.place(els, { id: 'open:' + m.id, local: m, label: 'Open', icon: 'edit', color: GREY }, [pad + listW - 6 - 26 - 6 - 58, y + 6, 58, rh - 12]);
+        if (m.crew?.role === 'editor') this.place(els, { id: 'leave:' + m.id, local: m, label: 'Leave', color: mix(RED, PALETTE.slate, 0.55) }, [pad + listW - 6 - 40, y + 6, 40, rh - 12]);
+        else this.place(els, { id: 'sdel:' + m.id, local: m, icon: 'trash', color: mix(RED, PALETTE.slate, 0.55) }, [pad + listW - 6 - 26, y + 6, 26, rh - 12]);
+        this.place(els, { id: 'open:' + m.id, local: m, label: 'Open', icon: 'edit', color: GREY }, [pad + listW - 6 - (m.crew?.role === 'editor' ? 40 : 26) - 6 - 58, y + 6, 58, rh - 12]);
         this.place(els, { id: 'srow:' + m.id, local: m, button: false }, [pad, y, listW, rh]);
       });
     }
@@ -1170,12 +1212,13 @@ export class MapBrowser extends TouchPanel {
   drawSavedRow(e) {
     const [x, y, w, h] = e.rect, m = e.local;
     this.box(x, y, w, h, { fill: PALETTE.slate, radius: 7 });
-    const published = !!m.publishedId;
+    const published = !!(m.publishedId || m.crew?.published_id);
     this.statusIcon(x + 14, y + h / 2, published, 5.5);
     const named = m.title?.trim();
     this.text(named || 'Untitled map', x + 26, y + 11.5, { size: 5.8, weight: 700, maxWidth: w - 140, color: named ? PALETTE.white : LIGHT });
     const shapes = m.remote ? m.shapeCount : m.map?.shapes?.length || 0;
-    const bits = [published ? 'Published' : `Only on this ${DEVICE}`, `${shapes} ${shapes === 1 ? 'shape' : 'shapes'}`];
+    const crewText = m.crew ? (m.crew.role === 'owner' ? `Your crew of ${m.crew.members?.length || 1}` : `${m.crew.owner_name}'s map  ·  you're in the crew`) : m.crewId ? 'Shared with friends' : null;
+    const bits = [crewText || (published ? 'Published' : `Only on this ${DEVICE}`), `${shapes} ${shapes === 1 ? 'shape' : 'shapes'}`];
     if (m.online?.best_ms) bits.push(`best ${formatTime(m.online.best_ms)}`);
     else bits.push(`edited ${timeAgo(m.updated)}`);
     this.text(bits.join('  ·  '), x + 26, y + 22.5, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w - 140 });
@@ -1196,10 +1239,12 @@ export class MapBrowser extends TouchPanel {
     const dw = 236, dh = 100, dx = (W - dw) / 2, dy = (H - dh) / 2;
     this.box(dx, dy, dw, dh, { fill: PALETTE.slate, radius: 10, edge: 'rgba(255,255,255,0.12)' });
     const c = this.confirm, dw2 = 236;
-    const lines = c.kind === 'local'
-      ? [`It's removed from this ${DEVICE}.`, "This can't be undone."]
-      : [`It's taken offline for everyone, with its leaderboard, and removed from this ${DEVICE}.`, "This can't be undone."];
-    this.text(`Delete “${c.title?.trim() || 'Untitled map'}”?`, dx + 14, dy + 17, { size: 6.2, weight: 700, maxWidth: dw2 - 28 });
+    const lines = c.kind === 'leave' ? [`You can't open it anymore unless ${c.owner || 'the owner'} invites you again.`, '']
+      : c.kind === 'crew' ? ['Your crew loses it too.', "This can't be undone."]
+      : c.kind === 'local'
+        ? [`It's removed from this ${DEVICE}${c.crewId ? ' and from your crew' : ''}.`, "This can't be undone."]
+        : [`It's taken offline for everyone, with its leaderboard, and removed from this ${DEVICE}.`, "This can't be undone."];
+    this.text(c.kind === 'leave' ? `Leave the crew for “${c.title?.trim() || 'Untitled map'}”?` : `Delete “${c.title?.trim() || 'Untitled map'}”?`, dx + 14, dy + 17, { size: 6.2, weight: 700, maxWidth: dw2 - 28 });
     this.text(lines[0], dx + 14, dy + 33, { size: 4.2, weight: 500, color: LIGHT, maxWidth: dw2 - 28 });
     this.text(c.error || lines[1], dx + 14, dy + 44, { size: 4.2, weight: 500, color: this.confirm.error ? '#ff8a8f' : LIGHT, maxWidth: dw - 28 });
     for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
@@ -1212,9 +1257,10 @@ export class MapBrowser extends TouchPanel {
     if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
     else if (id === 'newmap') this.openMaker({ mode: 'new' });
     else if (id.startsWith('edit:')) this.openMaker({ mode: 'edit', id: e.map.id, title: e.map.title });
-    else if (id.startsWith('open:')) this.openMaker(e.local.remote ? { mode: 'edit', id: e.local.publishedId, title: e.local.title } : { mode: 'local', localId: e.local.id });
+    else if (id.startsWith('open:')) this.openMaker(e.local.crewOnly ? { mode: 'crew', id: e.local.crew.id } : e.local.remote ? { mode: 'edit', id: e.local.publishedId, title: e.local.title } : { mode: 'local', localId: e.local.id });
+    else if (id.startsWith('leave:')) this.confirm = { kind: 'leave', crewId: e.local.crew.id, owner: e.local.crew.owner_name, title: e.local.title };
     else if (id.startsWith('del:')) this.confirm = { kind: 'online', id: e.map.id, title: e.map.title };
-    else if (id.startsWith('sdel:')) this.confirm = { kind: e.local.publishedId ? 'online' : 'local', id: e.local.publishedId || e.local.id, localId: e.local.remote ? null : e.local.id, title: e.local.title };
+    else if (id.startsWith('sdel:')) this.confirm = { kind: e.local.publishedId ? 'online' : e.local.crewOnly ? 'crew' : 'local', id: e.local.publishedId || e.local.id, localId: e.local.remote ? null : e.local.id, crewId: e.local.crew?.role === 'owner' ? e.local.crew.id : e.local.crewId || null, title: e.local.title };
     else if (id === 'cancel') this.confirm = null;
     else if (id === 'reallydelete') this.deleteMap();
     else if (e.map && id.startsWith('map:')) { pickMap({ id: e.map.id, title: e.map.title, author: e.map.author }); this.go(SCENES.play); }
@@ -1227,7 +1273,11 @@ export class MapBrowser extends TouchPanel {
     this.busy = true; c.error = null;
     this.layout(); this.draw();
     try {
-      if (c.kind === 'local') LocalMaps.remove(c.id);
+      const f = getFriends(this.engine);
+      if (c.kind === 'leave') { await f.rpc('crew_leave', { p_map: c.crewId }); this.crews = (this.crews || []).filter((x) => x.id !== c.crewId); }
+      else if (c.crewId) { await f.rpc('crew_delete', { p_map: c.crewId }).catch((err) => { if (!/crew/.test(err.message)) throw err; }); this.crews = (this.crews || []).filter((x) => x.id !== c.crewId); }
+      if (c.kind === 'leave' || c.kind === 'crew') { /* done */ }
+      else if (c.kind === 'local') LocalMaps.remove(c.id);
       else {
         const p = await ensureProfileOnline(this.engine);
         await this.engine.cloud.rpc('delete_map', { p_player: p.id, p_secret: p.secret, p_map: c.id });
@@ -1494,6 +1544,7 @@ class Moderation {
   // other players' movement (from their position updates): faster than the game allows (a launch off
   // something bouncy at the biggest player size, plus what falling can add), again and again = report it
   watch(peer, x, y, z) {
+    if (this.relaxed) return;                 // the map maker: everyone flies
     const now = performance.now();
     let w = this.watched.get(peer);
     if (!w) this.watched.set(peer, (w = { pts: [], hmax: y, strikes: [], reported: false }));
@@ -1554,7 +1605,7 @@ class Friends {
   constructor(engine) {
     this.engine = engine;
     this.me = { appear_offline: false, joinable: true };
-    this.friends = []; this.requests = []; this.sent = new Set(); this.blocked = []; this.notes = [];
+    this.friends = []; this.requests = []; this.invites = []; this.sent = new Set(); this.blocked = []; this.notes = [];
     this.loaded = false; this.error = ''; this.version = 0;
     this.place = 'ship';               // ship, map or maker: what your friends see
     this.queue = [];                   // notifications waiting to pop up
@@ -1594,7 +1645,7 @@ class Friends {
   apply(r) {
     this.me = r?.me || this.me;
     this.friends = r?.friends || []; this.requests = r?.requests || []; this.sent = new Set(r?.sent || []);
-    this.blocked = r?.blocked || []; this.notes = r?.notes || [];
+    this.blocked = r?.blocked || []; this.notes = r?.notes || []; this.invites = r?.invites || [];
     const top = this.notes.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
     if (this.popped === null) this.popped = top;
     else {
@@ -1602,6 +1653,7 @@ class Friends {
       for (const n of [...this.notes].reverse()) {
         if (Number(n.id) <= this.popped) continue;
         if (n.kind === 'request' && !this.requests.some((q) => q.id === n.other)) continue;   // already answered
+        if (n.kind === 'invite' && !this.invites.some((q) => q.map === n.map)) continue;
         this.queue.push({ ...n, got: now });
       }
     }
@@ -1618,9 +1670,9 @@ class Friends {
 
   // the Notifications tab: friend requests waiting for you, then who accepted yours
   get items() {
-    return [...this.requests.map((r) => ({ type: 'request', ...r })), ...this.notes.filter((n) => n.kind === 'accepted').map((n) => ({ type: 'accepted', id: n.other, name: n.name, color: n.color, at: n.at, nid: Number(n.id) }))];
+    return [...this.requests.map((r) => ({ type: 'request', ...r })), ...this.invites.map((r) => ({ type: 'invite', ...r })), ...this.notes.filter((n) => n.kind === 'accepted').map((n) => ({ type: 'accepted', id: n.other, name: n.name, color: n.color, at: n.at, nid: Number(n.id) }))];
   }
-  get unread() { return this.requests.length + this.notes.filter((n) => n.kind === 'accepted' && Number(n.id) > this.read).length; }
+  get unread() { return this.requests.length + this.invites.length + this.notes.filter((n) => n.kind === 'accepted' && Number(n.id) > this.read).length; }
   markRead() {
     const top = this.notes.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
     if (top <= this.read) return;
@@ -1659,6 +1711,11 @@ class Friends {
     this.requests = this.requests.filter((q) => q.id !== id); this.changed(); this.poll();
     return r;
   }
+  async respondCrew(map, accept) {
+    const r = await this.rpc('crew_respond', { p_map: map, p_accept: accept });
+    this.invites = this.invites.filter((q) => q.map !== map); this.changed(); this.poll();
+    return r;
+  }
   async unfriend(id) {
     await this.rpc('unfriend', { p_target: id });
     this.friends = this.friends.filter((f) => f.id !== id); this.changed(); this.poll();
@@ -1686,11 +1743,420 @@ class Friends {
   }
 }
 
+// ================================================================= profile pictures
+// 420 x 420 JPEGs taken with the photo camera (Profile > Change picture). Kept in memory once
+// loaded; the friends list says which version each player has, so a new one is fetched when it changes.
+const PHOTO = 420;
+class Avatars {
+  constructor(engine) { this.engine = engine; this.cache = new Map(); this.wait = new Set(); }
+  // a player's picture (an <img> once loaded), or null. v: their picture's version (null: none)
+  get(id, v) {
+    if (!id || !v) return null;
+    let a = this.cache.get(id);
+    if (!a) this.cache.set(id, (a = { v: 0, img: null, want: 0, failed: -Infinity }));
+    if (a.v !== v && a.want !== v && performance.now() - a.failed > 30000) {
+      a.want = v; this.wait.add(id);
+      clearTimeout(this._t); this._t = setTimeout(() => this.fetch(), 60);
+    }
+    return a.v === v ? a.img : a.img;   // the old one until the new one arrives
+  }
+  async fetch() {
+    const ids = [...this.wait].slice(0, 40);
+    for (const id of ids) this.wait.delete(id);
+    if (this.wait.size) this._t = setTimeout(() => this.fetch(), 60);
+    if (!ids.length) return;
+    try {
+      const rows = (await this.engine.cloud.rpc('get_avatars', { p_ids: ids })) || [];
+      for (const id of ids) {
+        const r = rows.find((x) => x.id === id), a = this.cache.get(id);
+        if (r) this.show(id, r.jpeg, r.v); else { a.v = a.want; a.img = null; }
+      }
+    } catch (err) {
+      for (const id of ids) { const a = this.cache.get(id); a.want = 0; a.failed = performance.now(); }
+    }
+    this.changed();
+  }
+  show(id, jpeg, v) {
+    const img = new Image();
+    img.onload = () => {
+      let a = this.cache.get(id);
+      if (!a) this.cache.set(id, (a = { v: 0, img: null, want: 0, failed: -Infinity }));
+      a.img = img; a.v = v; a.want = v;
+      this.changed();
+    };
+    img.src = jpeg;
+  }
+  changed() { this.engine.friends?.changed(); }
+}
+function getAvatars(engine) { return (engine.avatars ||= new Avatars(engine)); }
+
+// A camera for your profile picture: it floats in front of you looking back at you. VR: grab it with
+// a grip to move it (it keeps looking at you) and pull the trigger while holding it to take the photo.
+// What it sees shows on the menu and on its little screens, 15 times a second.
+class PhotoCam {
+  constructor(engine, scene, player) {
+    this.engine = engine; this.scene = scene; this.player = player;
+    this.camera = new THREE.PerspectiveCamera(50, 1, 0.03, 4000);
+    this.rtScene = new THREE.WebGLRenderTarget(PHOTO, PHOTO, { type: THREE.HalfFloatType, samples: 4 });
+    this.rtOut = new THREE.WebGLRenderTarget(PHOTO, PHOTO);
+    this.output = new OutputPass();
+    this.pixels = new Uint8Array(PHOTO * PHOTO * 4);
+    const canvas = () => { const c = document.createElement('canvas'); c.width = c.height = PHOTO; return c; };
+    this.flip = canvas(); this.flipCtx = this.flip.getContext('2d'); this.image = this.flipCtx.createImageData(PHOTO, PHOTO);
+    this.live = canvas(); this.liveCtx = this.live.getContext('2d');
+    this.frame = 0; this.acc = 1; this.reading = false;
+    this.pos = null; this.quat = new THREE.Quaternion(); this.anchor = null; this.held = null;
+    this.gripOn = [false, false]; this.trigWas = [false, false];
+    this.makeBody();
+  }
+
+  get scale() { return this.player?.playerScale || 1; }
+
+  makeBody() {
+    const g = new THREE.Group();
+    const dark = new THREE.MeshStandardMaterial({ color: 0x2b2f38, roughness: 0.5, metalness: 0.2 });
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.065, 0.045), dark);
+    const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.022, 0.025, 20).rotateX(Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x0b0c0f, roughness: 0.2, metalness: 0.6 }));
+    lens.position.z = -0.034;
+    const glass = new THREE.Mesh(new THREE.CircleGeometry(0.015, 20).rotateY(Math.PI), new THREE.MeshBasicMaterial({ color: 0x3a6ff0 }));
+    glass.position.z = -0.047;
+    const flash = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.012, 0.004), new THREE.MeshBasicMaterial({ color: 0xfff3c4 }));
+    flash.position.set(0.032, 0.02, -0.024);
+    // two little screens: one on the back, one on top facing the lens (a selfie screen, mirrored)
+    this.screenTex = new THREE.CanvasTexture(this.live); this.screenTex.colorSpace = THREE.SRGBColorSpace;
+    const screenMat = new THREE.MeshBasicMaterial({ map: this.screenTex, toneMapped: false });
+    const back = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05), screenMat);
+    back.position.set(0, 0, 0.0235);
+    const top = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05), screenMat);
+    top.rotation.y = Math.PI; top.scale.x = -1;
+    top.position.set(0, 0.062, -0.01);
+    const hinge = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.056, 0.004), dark);
+    hinge.position.set(0, 0.062, -0.0075);
+    this.glow = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.08, 0.06), new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.7, toneMapped: false }));
+    this.glow.visible = false;
+    g.add(box, lens, glass, flash, back, hinge, top, this.glow);
+    this.scene.three.add(g);
+    this.body = g;
+  }
+
+  update(dt) {
+    const p = this.player;
+    if (!p?._started) return;
+    this.grab();
+    this.aim(dt);
+    // VR: the trigger of the hand holding it takes the photo
+    for (let i = 0; i < 2; i++) {
+      const v = p.gripFor?.(i)?.userData.source?.gamepad?.buttons?.[0]?.value ?? 0, on = v > 0.6;
+      if (on && !this.trigWas[i] && this.held === i) this.onShutter?.();
+      this.trigWas[i] = on;
+    }
+    this.acc += dt;
+    if (this.acc >= 1 / 15 && !this.reading) { this.acc = 0; this.shoot(); }
+  }
+
+  grab() {
+    const p = this.player;
+    if (!p.vr || !this.pos) { this.release(); return; }
+    const reach = 0.2 * this.scale;
+    let near = false;
+    for (let i = 0; i < 2; i++) {
+      const v = p.gripFor?.(i)?.userData.source?.gamepad?.buttons?.[1]?.value ?? 0;
+      const was = this.gripOn[i];
+      this.gripOn[i] = was ? v > 0.35 : v > 0.6;
+      const hand = p.currentHandPosition(i);
+      const close = hand && hand.distanceTo(this.pos) < reach;
+      if (close) near = true;
+      if (this.gripOn[i] && !was && close && this.held === null) this.held = i;
+      if (this.held === i && !this.gripOn[i]) this.release();
+    }
+    p.cameraHeld = [this.held === 0, this.held === 1];
+    this.glow.visible = near || this.held !== null;
+  }
+
+  release() {
+    if (this.held !== null) this.anchor = this.pos?.clone() || null;
+    this.held = null;
+    if (this.player) this.player.cameraHeld = [false, false];
+    if (this.glow) this.glow.visible = false;
+  }
+
+  aim(dt) {
+    const p = this.player, s = this.scale, up = new THREE.Vector3(0, 1, 0);
+    const head = p.headPosition(), hq = p.headQuat?.clone() || new THREE.Quaternion();
+    const target = head.clone().addScaledVector(up, -0.03 * s);
+    const lookAt = (from) => new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(from, target, up));
+    let pos, kp;
+    if (this.held !== null) {
+      const hand = p.currentHandPosition(this.held);
+      pos = hand.clone().addScaledVector(head.clone().sub(hand).normalize(), -0.05 * s); kp = 40;
+      this.anchor = pos.clone();
+    } else if (this.anchor) { pos = this.anchor; kp = 40; }
+    else {
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(hq); fwd.y = 0;
+      if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
+      fwd.normalize();
+      // desktop: a little to the side so it isn't in the middle of your view
+      const side = p.vr ? 0 : 0.16;
+      pos = head.clone().addScaledVector(fwd, (p.vr ? 0.55 : 0.7) * s).addScaledVector(new THREE.Vector3(-fwd.z, 0, fwd.x), side * s).addScaledVector(up, 0.04 * s);
+      kp = 8;
+    }
+    if (!this.pos) { this.pos = pos.clone(); this.quat.copy(lookAt(pos)); }
+    this.pos.lerp(pos, 1 - Math.exp(-dt * kp));
+    this.quat.slerp(lookAt(this.pos), 1 - Math.exp(-dt * 12));
+    const c = this.camera;
+    c.position.copy(this.pos); c.quaternion.copy(this.quat);
+    c.near = 0.03 * s; c.updateProjectionMatrix(); c.updateMatrixWorld(true);
+    this.body.position.copy(this.pos); this.body.quaternion.copy(this.quat); this.body.scale.setScalar(s);
+  }
+
+  // one frame of what the camera sees (without the camera, the menu or anything stuck to your view)
+  shoot() {
+    const r = this.engine.renderer, xr = r.xr, three = this.scene.three, p = this.player;
+    const hidden = [];
+    const hide = (o) => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
+    hide(this.body);
+    for (const e of this.scene.entities()) for (const c of e.components) {
+      if (c instanceof MapMenu && c.mesh) { hide(c.mesh); hide(c.reticle); }
+    }
+    for (const ch of this.engine.getMainCamera?.()?.children || []) hide(ch);
+    for (const ch of p.camComp?.camera?.children || []) hide(ch);
+    const avatars = [];
+    for (const e of this.scene.entities()) for (const c of e.components) if (c.typeName === 'GorillaAvatar' && !c.remoteSource) avatars.push(c);
+    const heads = avatars.map((a) => a.head?.scale.x ?? 1);
+    for (const a of avatars) { a.showArmsOnly?.(false); a.head?.scale.setScalar(1); }
+    const prev = r.getRenderTarget(), xrWas = xr.enabled, shadows = r.shadowMap.autoUpdate;
+    try {
+      xr.enabled = false;
+      r.shadowMap.autoUpdate = false;
+      r.setRenderTarget(this.rtScene); r.clear();
+      r.render(three, this.camera);
+      this.output.render(r, this.rtOut, this.rtScene);
+    } catch (err) {
+      console.warn('Photo camera:', err.message);
+    } finally {
+      xr.enabled = xrWas; r.shadowMap.autoUpdate = shadows; r.setRenderTarget(prev);
+      for (const o of hidden) o.visible = true;
+      avatars.forEach((a, i) => { a.showArmsOnly?.(a.armsOnlyInFirstPerson && (p.firstPerson || p.uiFirstPerson)); a.head?.scale.setScalar(heads[i]); });
+    }
+    this.reading = true;
+    r.readRenderTargetPixelsAsync(this.rtOut, 0, 0, PHOTO, PHOTO, this.pixels)
+      .then(() => {
+        if (this.disposed) return;
+        this.image.data.set(this.pixels);
+        this.flipCtx.putImageData(this.image, 0, 0);
+        const c = this.liveCtx;
+        c.save(); c.scale(1, -1); c.drawImage(this.flip, 0, -PHOTO); c.restore();   // GPU rows run bottom-up
+        this.screenTex.needsUpdate = true;
+        this.frame++;
+      })
+      .catch((err) => console.warn('Photo camera:', err.message))
+      .finally(() => { this.reading = false; });
+  }
+
+  // the photo: a copy of the last frame
+  take() {
+    if (!this.frame) return null;
+    const c = document.createElement('canvas'); c.width = c.height = PHOTO;
+    c.getContext('2d').drawImage(this.live, 0, 0);
+    return c;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.release();
+    this.body.removeFromParent();
+    this.body.traverse((o) => { o.geometry?.dispose(); o.material?.dispose?.(); });
+    this.screenTex.dispose(); this.rtScene.dispose(); this.rtOut.dispose(); this.output.dispose?.();
+  }
+}
+
+// a photo as a JPEG small enough to keep online
+function photoJpeg(canvas) {
+  for (const q of [0.85, 0.75, 0.62, 0.5, 0.38]) {
+    const url = canvas.toDataURL('image/jpeg', q);
+    if (url.length <= 115000) return url;
+  }
+  return null;
+}
+
 // What a friend is doing, for their row and their profile.
 function friendStatus(f) {
   if (!f?.online) return ['Offline', LIGHT];
   if (f.where?.map) return [`Playing ${f.where.title || 'a map'}`, GREEN];
   return [{ ship: 'On the spaceship', maker: 'Building a map', map: 'In a map' }[f.place] || 'Online', GREEN];
+}
+
+// ================================================================= building a map with friends (a crew)
+// The owner invites friends (Map tab > Invite friends). Everyone in the crew can open it from My maps
+// and build at the same time: the maker joins a server just for that map, and each change goes to the
+// others as the blocks that changed (by id). The map is also kept online (crew_maps) for everyone
+// between sessions. Only the owner can publish or delete it; the others can leave the crew.
+const CREW_CHUNK = 12000;
+const crewLobby = (id) => 'c' + String(id).replace(/[^0-9a-f]/gi, '');
+
+// a map's parts by id, as text (to see what changed)
+function mapIndex(m) {
+  const out = { shapes: new Map(), orbs: new Map(), mk: {} };
+  for (const x of m.shapes || []) if (x.u) out.shapes.set(x.u, JSON.stringify(x));
+  for (const x of m.orbs || []) if (x.u) out.orbs.set(x.u, JSON.stringify(x));
+  for (const k of ['spawn', 'start', 'end', 'board']) out.mk[k] = m[k] ? JSON.stringify(m[k]) : null;
+  return out;
+}
+// what changed from a to b (indexes): { set, del, oset, odel, mk } or null
+function mapDiff(a, b) {
+  const ops = {};
+  const side = (A, B, set, del) => {
+    for (const [u, j] of B) if (A.get(u) !== j) (ops[set] ||= []).push(JSON.parse(j));
+    for (const u of A.keys()) if (!B.has(u)) (ops[del] ||= []).push(u);
+  };
+  side(a.shapes, b.shapes, 'set', 'del');
+  side(a.orbs, b.orbs, 'oset', 'odel');
+  for (const k of Object.keys(b.mk)) if (a.mk[k] !== b.mk[k]) (ops.mk ||= {})[k] = b.mk[k] ? JSON.parse(b.mk[k]) : null;
+  return Object.keys(ops).length ? ops : null;
+}
+// a friend's changes made to a saved copy of the map (the undo history), so undo only undoes yours
+function patchMap(m, ops) {
+  if (!m) return m;
+  const fix = (list, set, del) => {
+    const out = (list || []).filter((x) => !del?.includes(x.u));
+    for (const d of set || []) { const i = out.findIndex((x) => x.u === d.u); if (i >= 0) out[i] = d; else out.push(d); }
+    return out;
+  };
+  m.shapes = fix(m.shapes, ops.set, ops.del);
+  if (ops.oset || ops.odel) m.orbs = fix(m.orbs, ops.oset, ops.odel);
+  for (const [k, v] of Object.entries(ops.mk || {})) m[k] = v;
+  return m;
+}
+
+class Crew {
+  // info: from crew_get / crew_create: { id, key, role, owner, owner_name, title, members, published_id }
+  constructor(maker, info) {
+    this.maker = maker; this.engine = maker.engine; this.info = info;
+    this.id = info.id; this.key = info.key; this.role = info.role;
+    this.members = [...(info.members || [])];
+    this.since = Date.now() + Math.random();   // who opened it first (they send the map to the others)
+    this.synced = false; this.here = new Map(); this.invited = new Set(); this.parts = new Map(); this.seq = 0;
+  }
+  get owner() { return this.role === 'owner'; }
+  get net() { return this.engine.network; }
+  get lobby() { return crewLobby(this.id); }
+  isMember(id) { return this.members.some((m) => m.id === id); }
+  changed() { this.onChange?.(); }
+
+  start() {
+    const net = this.net;
+    this.rebase();
+    this.loadBase = this.base; this.loadTitle = this.maker.title;   // the map as it was opened (to merge with a friend's)
+    this.offs = [
+      net.on('message', (peer, msg) => this.onMessage(String(peer), msg)),
+      net.on('peer-join', (peer) => this.hello(String(peer))),
+      net.on('peer-leave', (peer) => { this.here.delete(String(peer)); this.changed(); }),
+    ];
+    try {
+      net.connect('')?.catch?.((err) => console.warn('Crew:', err.message));
+      if (net.lobby && net.lobby.map !== this.lobby) net.leave();
+      net.joinPublic(this.lobby);
+    } catch (err) { console.warn('Crew:', err.message); }
+    for (const p of net.readyPeers || []) this.hello(String(p.id));
+    // talk to each other while you build
+    try { findComp(this.maker.scene, 'GorillaNetwork')?.startVoice(); } catch (err) { console.warn(err.message); }
+  }
+
+  stop({ save = true } = {}) {
+    if (this.stopped) return;
+    this.stopped = true;
+    clearTimeout(this._lt); clearTimeout(this._saveT);
+    for (const off of this.offs || []) off();
+    if (save && !this.lost) { try { this.flushLocal(); } catch { /* gone */ } if (this.dirty) this.saveServer(); }
+    try { if (this.net.lobby?.map === this.lobby) this.net.leave(); } catch { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------- sending
+  send(obj, to = null) {
+    const full = { t: 'crew', k: this.key, ...obj }, text = JSON.stringify(full);
+    if (text.length <= CREW_CHUNK) { this.net.sendMessage(full, to); return; }
+    const id = ++this.seq, n = Math.ceil(text.length / CREW_CHUNK);
+    for (let i = 0; i < n; i++) this.net.sendMessage({ t: 'crew', k: this.key, op: 'part', id, i, n, d: text.slice(i * CREW_CHUNK, (i + 1) * CREW_CHUNK) }, to);
+  }
+
+  me() { const p = this.engine.profile; return { pid: p.id, name: p.name }; }
+  hello(peer) { this.send({ op: 'hello', since: this.since, ...this.me() }, peer); }
+
+  // what you just changed, to the others (a moment after each change)
+  local() {
+    if (this.stopped || this.lost || this._lt) return;
+    this._lt = setTimeout(() => { this._lt = null; this.flushLocal(); }, 120);
+  }
+  flushLocal() {
+    clearTimeout(this._lt); this._lt = null;
+    if (this.stopped && !this.dirty && !this.base) return;
+    const m = this.maker, now = mapIndex(m.world.serialize()), ops = mapDiff(this.base, now);
+    const title = m.title !== this.baseTitle ? m.title : undefined;
+    this.base = now; this.baseTitle = m.title;
+    if (!ops && title === undefined) return;
+    if (!this.stopped) this.send({ op: 'ops', ops: ops || {}, title });
+    this.dirty = true;
+    this.saveSoon();
+  }
+  rebase() { this.base = mapIndex(this.maker.world.serialize()); this.baseTitle = this.maker.title; }
+
+  // ---------------------------------------------------------------- receiving
+  onMessage(peer, m) {
+    if (m?.t !== 'crew' || m.k !== this.key || this.stopped) return;
+    if (m.op === 'part') {
+      const key = peer + ':' + m.id;
+      let p = this.parts.get(key);
+      if (!p) this.parts.set(key, (p = { n: m.n, got: 0, d: [] }));
+      if (p.d[m.i] === undefined) { p.d[m.i] = String(m.d || ''); p.got++; }
+      if (p.got < p.n) return;
+      this.parts.delete(key);
+      try { this.handle(peer, JSON.parse(p.d.join(''))); } catch (err) { console.warn('Crew:', err.message); }
+      return;
+    }
+    this.handle(peer, m);
+  }
+
+  handle(peer, m) {
+    if (m.op === 'hello') {
+      this.here.set(peer, { id: m.pid, name: String(m.name || 'Player').slice(0, 24) });
+      if (m.pid && !this.isMember(m.pid)) this.members.push({ id: m.pid, name: m.name, role: 'editor' });
+      // you were here first: send them the map as it is now
+      if (this.since < m.since) this.send({ op: 'snap', since: this.since, scene: this.maker.world.serialize(), title: this.maker.title }, peer);
+      this.changed();
+    } else if (m.op === 'snap') {
+      // from someone who opened it before you: theirs is the map, with anything you did before you met put back on top
+      if (this.synced || !(m.since < this.since)) return;
+      this.synced = true;
+      const mk = this.maker, mine = mapDiff(this.loadBase, mapIndex(mk.world.serialize()));
+      const myTitle = mk.title !== this.loadTitle ? mk.title : undefined;
+      mk.loadShared(m.scene, m.title);
+      if (mine || myTitle !== undefined) mk.applyShared(mine || {}, myTitle);
+      this.rebase();
+      if (mine || myTitle !== undefined) { this.send({ op: 'ops', ops: mine || {}, title: myTitle }); this.dirty = true; this.saveSoon(); }
+      this.changed();
+    } else if (m.op === 'ops') {
+      this.flushLocal();                      // yours go first, so theirs don't swallow them
+      this.maker.applyShared(m.ops || {}, m.title);
+      this.rebase();
+      this.changed();
+    }
+  }
+
+  // ---------------------------------------------------------------- kept online
+  saveSoon() { clearTimeout(this._saveT); this._saveT = setTimeout(() => this.saveServer(), 2500); }
+  async saveServer() {
+    clearTimeout(this._saveT);
+    if (this.lost) return;
+    const m = this.maker, scene = m.world.serialize(), title = m.title.trim();
+    this.dirty = false;
+    try {
+      await getFriends(this.engine).rpc('crew_save', { p_map: this.id, p_title: title, p_scene: scene });
+      this.savedAt = Date.now();
+    } catch (err) {
+      if (/crew/.test(err.message)) { this.lost = true; m.info?.("This map isn't shared with you anymore", ORANGE, 5000); this.changed(); }
+      else { this.dirty = true; if (!this.stopped) this.saveSoon(); }
+    }
+  }
 }
 
 // ================================================================= the friend pop-up
@@ -1728,15 +2194,15 @@ class FriendPopup {
     ctx.clearRect(0, 0, W, H);
     const x = 6, y = 6, w = W - 12, h = H - 12;
     ctx.fillStyle = 'rgba(12,14,18,0.9)'; roundRect(ctx, x, y, w, h, 30); ctx.fill();
-    ctx.strokeStyle = n.kind === 'accepted' ? GREEN : YELLOW; ctx.lineWidth = 5; roundRect(ctx, x + 2.5, y + 2.5, w - 5, h - 5, 28); ctx.stroke();
+    ctx.strokeStyle = n.kind === 'accepted' ? GREEN : n.kind === 'invite' ? BLUE : YELLOW; ctx.lineWidth = 5; roundRect(ctx, x + 2.5, y + 2.5, w - 5, h - 5, 28); ctx.stroke();
     ctx.beginPath(); ctx.arc(x + 62, H / 2, 30, 0, Math.PI * 2); ctx.fillStyle = n.color || '#ffffff'; ctx.fill();
     ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.stroke();
     const tx = x + 118, maxW = w - 140;
     const s1 = Math.min(5.2, PixelFont.fit(n.name || 'Player', maxW, 40, 12, 700));
     PixelFont.draw(ctx, n.name || 'Player', tx, H / 2 - 22, { scale: s1, color: '#ffffff', weight: 700 });
-    const line = n.kind === 'accepted' ? 'accepted your friend request' : 'sent you a friend request';
+    const line = n.kind === 'accepted' ? 'accepted your friend request' : n.kind === 'invite' ? `invited you to build ${n.title?.trim() || 'a map'}` : 'sent you a friend request';
     const s2 = Math.min(3.6, PixelFont.fit(line, maxW, 30, 12, 600));
-    PixelFont.draw(ctx, line, tx, H / 2 + 24, { scale: s2, color: n.kind === 'accepted' ? '#9fe8b8' : '#ffe08a', weight: 600 });
+    PixelFont.draw(ctx, line, tx, H / 2 + 24, { scale: s2, color: n.kind === 'accepted' ? '#9fe8b8' : n.kind === 'invite' ? '#a9cdff' : '#ffe08a', weight: 600 });
     this.tex.needsUpdate = true;
   }
   dispose() { this.mesh.removeFromParent(); this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.tex.dispose(); }
@@ -1869,7 +2335,7 @@ class MapMenu extends TouchPanel {
     window.addEventListener('keydown', this._onKey);
   }
 
-  onDetach() { window.removeEventListener('keydown', this._onKey); clearTimeout(this._searchT); super.onDetach(); }
+  onDetach() { this.stopPhoto(); window.removeEventListener('keydown', this._onKey); clearTimeout(this._searchT); super.onDetach(); }
 
   get mod() { return this.owner?.mod || null; }
   get net() { return this.engine.network; }
@@ -1878,6 +2344,7 @@ class MapMenu extends TouchPanel {
   go(view) { this.view = view; this.vpage = 0; this.layout(); this.draw(); }
   setTab(t) {
     this.tab = t; this.view = null; this.page = 0;
+    this.stopPhoto();
     if (t === 'admin') this.mod?.loadOverview();
     if (t === 'players') this.mod?.refreshPeers();
     if (t === 'notes') this.friends?.markRead();
@@ -1900,6 +2367,7 @@ class MapMenu extends TouchPanel {
     if (this.tab === 'admin' || this.view?.type === 'player') key += '|' + Math.floor(now / 1000);
     key += '|' + (this.friends?.version ?? '');
     if (this.view?.type === 'search') key += '|' + Math.floor(now / 500);
+    if (this.photo) { this.photo.update(dt); if (this.view?.type !== 'photo') this.stopPhoto(); else key += '|' + this.photo.frame; }
     if (this.tab === 'notes' && !this.view && this.friends?.unread) this.friends.markRead();
     if (key !== this._key) { this._key = key; this.layout(); this.draw(); }
     if (this.tab === 'admin' && now - (this.mod?.overviewAt || 0) > 10000) this.mod?.loadOverview();
@@ -1946,6 +2414,7 @@ class MapMenu extends TouchPanel {
 
   layoutPlayers(els, W, H, pad) {
     const all = this.players(), per = 7, pages = Math.max(1, Math.ceil(all.length / per));
+    this._rowLeft = null;
     this.page = Math.min(this.page, pages - 1);
     const admin = !!this.mod?.admin;
     all.slice(this.page * per, this.page * per + per).forEach((p, i) => {
@@ -1955,7 +2424,15 @@ class MapMenu extends TouchPanel {
       if (admin) { x -= 46; els.push({ id: 'padmin:' + p.peer, peer: p.peer, label: 'Admin', icon: 'gear', color: mix(BLUE, PALETTE.slate, 0.3), rect: [x, y, 46, 17] }); x -= 4; }
       x -= 50; els.push({ id: 'preport:' + p.peer, peer: p.peer, label: 'Report', icon: 'flag', color: GREY, rect: [x, y, 50, 17] }); x -= 4;
       const muted = this.mod?.isMuted(p.peer);
-      x -= 54; els.push({ id: 'pmute:' + p.peer, peer: p.peer, label: muted ? 'Unmute' : 'Mute', icon: 'mic', color: muted ? mix(RED, PALETTE.slate, 0.3) : GREY, rect: [x, y, 54, 17] });
+      x -= 54; els.push({ id: 'pmute:' + p.peer, peer: p.peer, label: muted ? 'Unmute' : 'Mute', icon: 'mic', color: muted ? mix(RED, PALETTE.slate, 0.3) : GREY, rect: [x, y, 54, 17] }); x -= 4;
+      // friends: add them (or accept their request) right from here
+      const fid = p.info?.id, fr = this.friends;
+      if (fid && fr && !fr.isBlocked(fid)) {
+        const st = fr.friend(fid) ? 'friends' : fr.sent.has(fid) ? 'sent' : fr.requests.some((q) => q.id === fid) ? 'accept' : 'add';
+        const look = { friends: ['Friends', 'check', mix(GREEN, PALETTE.slate, 0.55)], sent: ['Sent', 'check', GREY], accept: ['Accept', 'plus', mix(GREEN, PALETTE.slate, 0.25)], add: ['Add', 'plus', mix(BLUE, PALETTE.slate, 0.3)] }[st];
+        x -= 44; els.push({ id: 'pfriend:' + p.peer, peer: p.peer, fid, label: look[0], icon: look[1], color: look[2], rect: [x, y, 44, 17], disabled: st === 'friends' || st === 'sent' });
+      }
+      this._rowLeft = Math.min(this._rowLeft ?? W, x);
     });
     if (pages > 1) this.pager(els, W, H, pad, pages);
   }
@@ -2005,6 +2482,7 @@ class MapMenu extends TouchPanel {
 
   layoutView(els, W, H, pad) {
     if (['friend', 'search', 'blocked'].includes(this.view.type)) { this.layoutSocialView(els, W, H, pad); return; }
+    if (this.view.type === 'photo') { this.layoutPhoto(els, W, H, pad); return; }
     const v = this.view, half = (W - pad * 2 - 8) / 2, third = (W - pad * 2 - 12) / 3, by = H - pad - 22;
     const back = (label = 'Back') => els.push({ id: 'vback', label, icon: 'back', color: GREY, rect: [pad, by, half, 22] });
     if (v.type === 'report' || v.type === 'mapreport') {
@@ -2026,6 +2504,7 @@ class MapMenu extends TouchPanel {
         ban ? { id: 'unban', label: 'Unban', icon: 'check', color: GREY, sanction: ban, disabled: locked } : { id: 'ban', label: 'Ban…', icon: 'skull', color: RED, disabled: !known || locked },
         { id: 'deltimes', label: 'Delete times', icon: 'trash', color: GREY, disabled: !known || locked || !this.owner?.rows?.some((r) => r.player_id === t.id) },
       ]);
+      row(146, [{ id: 'delpic', label: 'Remove picture', icon: 'trash', color: GREY, disabled: !known || locked }]);
       back();
     } else if (v.type === 'sanction') {
       const lw = (W - pad * 2 - 5 * 4) / 6;
@@ -2111,6 +2590,14 @@ class MapMenu extends TouchPanel {
     roundRect(ctx, pad - 4, y, W - pad * 2 + 8, h, 4); ctx.fill();
   }
   dot(ctx, x, y, color, r = 2.4) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = color || '#ffffff'; ctx.fill(); }
+  // a player's profile picture in a circle, or their colour while they have none
+  face(ctx, x, y, r, color, id, v) {
+    const img = this.engine ? getAvatars(this.engine).get(id, v) : null;   // (no engine: the menu just closed)
+    if (!img) { this.dot(ctx, x, y, color, r); return; }
+    ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.clip();
+    ctx.drawImage(img, x - r, y - r, r * 2, r * 2);
+    ctx.restore();
+  }
 
   drawMap(ctx, W, H, pad) {
     const o = this.owner;
@@ -2144,8 +2631,9 @@ class MapMenu extends TouchPanel {
       this.rowBg(ctx, W, pad, y, 21, i, p.self ? 'rgba(240,192,74,0.10)' : null);
       this.dot(ctx, pad + 4, cy, p.color, 3);
       let x = pad + 12;
-      x += this.text(p.name, x, cy, { size: 5.2, weight: 700, maxWidth: p.self ? 140 : 96 }) + 5;
-      const tag = (label, color) => { x += this.text(label, x, cy, { size: 3.8, weight: 700, color }) + 5; };
+      const end = p.self ? W - pad : (this._rowLeft ?? W - pad) - 4;
+      x += this.text(p.name, x, cy, { size: 5.2, weight: 700, maxWidth: Math.max(30, Math.min(p.self ? 140 : 96, end - x - 4)) }) + 5;
+      const tag = (label, color) => { if (x + PixelFont.measure(label, 3.8 / PixelFont.CAP, 700) > end) return; x += this.text(label, x, cy, { size: 3.8, weight: 700, color }) + 5; };
       if (p.self) tag('YOU', LIGHT);
       if (p.info?.admin) tag(p.info.role === 'owner' ? 'OWNER' : p.info.role === 'mod' ? 'MOD' : 'STAFF', YELLOW);
       if (p.info?.muted) tag('MUTED', ORANGE);
@@ -2209,6 +2697,7 @@ class MapMenu extends TouchPanel {
 
   drawView(ctx, W, H, pad) {
     if (['friend', 'search', 'blocked'].includes(this.view.type)) { this.drawSocialView(ctx, W, H, pad); return; }
+    if (this.view.type === 'photo') { this.drawPhoto(ctx, W, H, pad); return; }
     const v = this.view;
     if (v.type === 'report' || v.type === 'mapreport') {
       this.text(v.type === 'report' ? `Report ${v.name}` : `Report ${this.owner?.title || 'this map'}`, pad, 42, { size: 7, weight: 700, maxWidth: W - 30 });
@@ -2313,6 +2802,7 @@ class MapMenu extends TouchPanel {
     const toggle = (id, on, y) => els.push({ id, label: on ? 'On' : 'Off', color: on ? mix(GREEN, PALETTE.slate, 0.25) : GREY, selected: on, rect: [W - 12 - 58, y + 4, 58, 18], disabled: !f?.loaded });
     toggle('set:offline', !!me.appear_offline, 86);
     toggle('set:joinable', me.joinable !== false, 114);
+    els.push({ id: 'photo', label: 'Change picture', icon: 'camera', color: mix(BLUE, PALETTE.slate, 0.3), rect: [W - pad - 84, 40, 84, 17] });
     this.layoutMaps(els, W, pad, 148, this.engine.profile.id);
   }
 
@@ -2349,9 +2839,9 @@ class MapMenu extends TouchPanel {
 
   drawProfile(ctx, W, H, pad) {
     const f = this.friends, prof = this.engine.profile, me = f?.me || {};
-    this.dot(ctx, pad + 18, 62, prof.color, 16);
+    this.face(ctx, pad + 18, 62, 16, prof.color, prof.id, me.pic);
     ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 62, 16, 0, Math.PI * 2); ctx.stroke();
-    this.text(prof.name || 'Player', pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad - 60 });
+    this.text(prof.name || 'Player', pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad * 2 - 44 - 92 });
     const [st, sc] = !f?.loaded ? [f?.error ? `Can't reach the server: ${f.error}` : 'Connecting…', LIGHT] : me.appear_offline ? ['Showing as offline', LIGHT] : ['Online', GREEN];
     this.dot(ctx, pad + 47, 70, sc, 2.6);
     this.text(st, pad + 53, 70, { size: 4.6, weight: 600, color: sc, maxWidth: W - pad - 70 });
@@ -2371,8 +2861,13 @@ class MapMenu extends TouchPanel {
     const items = this.friends?.items || [], per = 6, rh = 26, pages = Math.max(1, Math.ceil(items.length / per));
     this.page = Math.min(this.page, pages - 1);
     items.slice(this.page * per, this.page * per + per).forEach((it, i) => {
-      if (it.type !== 'request') return;
       const y = 36 + i * rh + 4;
+      if (it.type === 'invite') {
+        els.push({ id: 'cacc:' + it.map, map: it.map, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 17] });
+        els.push({ id: 'cdec:' + it.map, map: it.map, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 17] });
+        return;
+      }
+      if (it.type !== 'request') return;
       els.push({ id: 'acc:' + it.id, pid: it.id, name: it.name, label: 'Accept', icon: 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 104, y, 54, 17] });
       els.push({ id: 'dec:' + it.id, pid: it.id, name: it.name, label: 'Decline', color: GREY, rect: [W - pad - 46, y, 46, 17] });
     });
@@ -2383,11 +2878,11 @@ class MapMenu extends TouchPanel {
     const f = this.friends, items = f?.items || [], per = 6, rh = 26;
     if (!items.length) { this.text(f?.loaded ? 'No notifications yet.' : 'Loading…', W / 2, 110, { size: 5, weight: 600, align: 'center', color: LIGHT }); return; }
     items.slice(this.page * per, this.page * per + per).forEach((it, i) => {
-      const y = 36 + i * rh, req = it.type === 'request';
-      this.rowBg(ctx, W, pad, y, rh - 2, i, req ? 'rgba(240,192,74,0.10)' : 'rgba(255,255,255,0.035)');
-      this.dot(ctx, pad + 5, y + 12, it.color, 3.4);
+      const y = 36 + i * rh, inv = it.type === 'invite', req = it.type === 'request' || inv;
+      this.rowBg(ctx, W, pad, y, rh - 2, i, inv ? 'rgba(65,140,240,0.12)' : req ? 'rgba(240,192,74,0.10)' : 'rgba(255,255,255,0.035)');
+      this.face(ctx, pad + 5, y + 12, 4.6, it.color, it.id, f.friend(it.id)?.pic);
       this.text(it.name, pad + 14, y + 8, { size: 5.2, weight: 700, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
-      this.text(req ? 'sent you a friend request' : 'accepted your friend request', pad + 14, y + 17.5, { size: 3.9, weight: 600, color: req ? YELLOW : GREEN, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
+      this.text(inv ? `invited you to build ${it.title?.trim() || 'a map'}` : req ? 'sent you a friend request' : 'accepted your friend request', pad + 14, y + 17.5, { size: 3.9, weight: 600, color: inv ? '#a9cdff' : req ? YELLOW : GREEN, maxWidth: req ? W - pad * 2 - 130 : W - pad * 2 - 60 });
       if (!req) this.text(ago(it.at), W - pad, y + 12, { size: 3.9, weight: 500, align: 'right', color: LIGHT });
     });
   }
@@ -2426,7 +2921,7 @@ class MapMenu extends TouchPanel {
     list.slice(this.page * per, this.page * per + per).forEach((fr, i) => {
       const y = 56 + i * rh, [st, sc] = friendStatus(fr);
       this.rowBg(ctx, W, pad, y, rh - 2, i, this.hover === 'fr:' + fr.id ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)');
-      this.dot(ctx, pad + 5, y + 11, fr.color, 3.4);
+      this.face(ctx, pad + 5, y + 11, 4.6, fr.color, fr.id, fr.pic);
       if (fr.online) this.dot(ctx, pad + 8, y + 14, GREEN, 1.6);
       this.text(fr.name, pad + 14, y + 7, { size: 5.2, weight: 700, maxWidth: W - pad * 2 - 80 });
       this.text(fr.online && !fr.joinable ? `${st}  ·  can't be joined` : st, pad + 14, y + 16, { size: 3.9, weight: 600, color: sc, maxWidth: W - pad * 2 - 80 });
@@ -2476,7 +2971,7 @@ class MapMenu extends TouchPanel {
     const v = this.view, f = this.friends;
     if (v.type === 'friend') {
       const fr = f?.friend(v.id), [st, sc] = fr ? friendStatus(fr) : ['Not your friend anymore', LIGHT];
-      this.dot(ctx, pad + 18, 62, fr?.color || v.color, 16);
+      this.face(ctx, pad + 18, 62, 16, fr?.color || v.color, v.id, fr?.pic);
       ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(pad + 18, 62, 16, 0, Math.PI * 2); ctx.stroke();
       this.text(fr?.name || v.name, pad + 44, 55, { size: 8, weight: 700, maxWidth: W - pad - 60 });
       this.dot(ctx, pad + 47, 70, sc, 2.6);
@@ -2493,7 +2988,7 @@ class MapMenu extends TouchPanel {
       res.slice(this.vpage * 3, this.vpage * 3 + 3).forEach((it, i) => {
         const y = 55 + i * 17;
         this.rowBg(ctx, W, pad, y, 16, i, 'rgba(255,255,255,0.035)');
-        this.dot(ctx, pad + 5, y + 8, it.color, 3);
+        this.face(ctx, pad + 5, y + 8, 4.2, it.color, it.id, it.pic);
         this.text(it.name, pad + 14, y + 8, { size: 5, weight: 700, maxWidth: W - pad * 2 - 80 });
       });
     } else if (v.type === 'blocked') {
@@ -2509,12 +3004,91 @@ class MapMenu extends TouchPanel {
     }
   }
 
+  // into the map maker with a crew map
+  openCrew(id) {
+    const o = this.owner, engine = this.engine;
+    if (o?.leaving) return;
+    if (o) o.leaving = true;
+    window.canopyMakerOpen = { mode: 'crew', id };
+    setTimeout(() => { o?.closeMenu?.(); engine.loadScene(SCENES.create, { title: 'Map maker' }).catch((err) => { if (o) o.leaving = false; console.error(err.message); }); }, 400);
+  }
+
+  // ------------------------------------------------------------------ profile picture: the photo camera
+  get photoBox() { return [12, 34, 164, 164]; }
+  layoutPhoto(els, W, H, pad) {
+    const v = this.view, x = 186, w = W - pad - x;
+    if (v.stage === 'review') {
+      els.push({ id: 'puse', label: v.busy ? 'Saving…' : 'Use this photo', icon: v.busy ? null : 'check', color: mix(GREEN, PALETTE.slate, 0.25), rect: [x, 146, w, 26], disabled: v.busy });
+      els.push({ id: 'pretake', label: 'Retake', icon: 'refresh', color: GREY, rect: [x, 177, w, 21], disabled: v.busy });
+    } else {
+      els.push({ id: 'pshoot', label: 'Take photo', icon: 'camera', color: mix(BLUE, PALETTE.slate, 0.25), rect: [x, 146, w, 26], disabled: !this.photo?.frame });
+      els.push({ id: 'pcancel', label: 'Cancel', icon: 'back', color: GREY, rect: [x, 177, w, 21] });
+    }
+  }
+  drawPhoto(ctx, W, H, pad) {
+    const v = this.view, [bx, by, bw, bh] = this.photoBox, x = 186, w = W - pad - x;
+    ctx.fillStyle = '#0b0c0f'; roundRect(ctx, bx - 2, by - 2, bw + 4, bh + 4, 6); ctx.fill();
+    const pic = v.stage === 'review' ? v.canvas : this.photo?.frame ? this.photo.live : null;
+    if (pic) { ctx.save(); roundRect(ctx, bx, by, bw, bh, 4); ctx.clip(); ctx.drawImage(pic, bx, by, bw, bh); ctx.restore(); }
+    else this.text('Starting the camera…', bx + bw / 2, by + bh / 2, { size: 4.6, weight: 600, align: 'center', color: LIGHT });
+    this.text(v.stage === 'review' ? 'Keep it?' : 'Profile picture', x, 44, { size: 6.4, weight: 700, maxWidth: w });
+    const vr = !!this.owner?.player?.vr;
+    const lines = v.stage === 'review'
+      ? ['Your friends see it on', 'your profile and in', 'their friends list.', '', '420 x 420']
+      : vr ? ['The camera floats in', 'front of you, facing you.', 'Squeeze a grip on it to', 'move it, and pull the', 'trigger to take the photo.']
+        : ['The camera floats in', 'front of you, facing you.', 'Turn and move to frame', 'your shot, then take it.'];
+    lines.forEach((t, i) => this.text(t, x, 60 + i * 10, { size: 4.2, weight: 500, color: LIGHT, maxWidth: w }));
+    if (v.error) this.text(v.error, x, 134, { size: 4, weight: 600, color: '#ff8a8f', maxWidth: w });
+  }
+  startPhoto() {
+    const p = this.owner?.player;
+    if (!p) return;
+    this.photo?.dispose();
+    this.photo = new PhotoCam(this.engine, this.scene, p);
+    this.photo.onShutter = () => { if (this.view?.type === 'photo' && this.view.stage !== 'review') this.shutter(); };
+    this.go({ type: 'photo', stage: 'aim' });
+  }
+  stopPhoto() { this.photo?.dispose(); this.photo = null; }
+  shutter() {
+    const c = this.photo?.take();
+    if (!c) return;
+    try { beep(1200, 0.05, 0.08, 'sine'); } catch { /* no sound */ }
+    this.view = { type: 'photo', stage: 'review', canvas: c };
+    this.layout(); this.draw();
+  }
+  async usePhoto() {
+    const v = this.view, f = this.friends;
+    if (!v?.canvas || v.busy) return;
+    const jpeg = photoJpeg(v.canvas);
+    if (!jpeg) { v.error = "Couldn't make the picture small enough"; this.layout(); this.draw(); return; }
+    v.busy = true; v.error = null; this.layout(); this.draw();
+    try {
+      const ver = await f.rpc('set_avatar', { p_jpeg: jpeg });
+      f.me = { ...f.me, pic: ver };
+      getAvatars(this.engine).show(this.engine.profile.id, jpeg, ver);
+      this.stopPhoto();
+      this.view = null;
+      this.say('Profile picture saved');
+      return;
+    } catch (err) {
+      v.error = `Couldn't save it: ${err.message}`.slice(0, 80);
+    }
+    v.busy = false; this.layout(); this.draw();
+  }
+
   // the friend tabs' presses (true = handled)
   pressSocial(e) {
     const id = e.id, v = this.view, f = this.friends;
     if (!f) return false;
-    if (id === 'set:offline') this.setting({ p_appear_offline: !f.me.appear_offline });
+    if (id === 'photo') { this.startPhoto(); return true; }
+    else if (id === 'pshoot') { this.shutter(); return true; }
+    else if (id === 'pretake') { this.view = { type: 'photo', stage: 'aim' }; }
+    else if (id === 'pcancel') { this.stopPhoto(); this.view = null; }
+    else if (id === 'puse') { this.usePhoto(); return true; }
+    else if (id === 'set:offline') this.setting({ p_appear_offline: !f.me.appear_offline });
     else if (id === 'set:joinable') this.setting({ p_joinable: f.me.joinable === false });
+    else if (id.startsWith('cacc:')) { this.run(() => f.respondCrew(e.map, true).then(() => this.openCrew(e.map)), 'Joining the crew…'); return true; }
+    else if (id.startsWith('cdec:')) this.run(() => f.respondCrew(e.map, false), 'Invite declined');
     else if (id.startsWith('acc:') || id.startsWith('dec:')) {
       const yes = id.startsWith('acc:');
       this.run(() => f.respond(e.pid, yes), yes ? `You and ${e.name} are friends now` : 'Request declined');
@@ -2561,6 +3135,11 @@ class MapMenu extends TouchPanel {
     else if (id === 'leave') { o?.leave(); return; }
     else if (id === 'reportmap') this.go({ type: 'mapreport' });
     // players tab
+    else if (id.startsWith('pfriend:')) {
+      const fr = this.friends, accept = fr.requests.some((q) => q.id === e.fid);
+      this.run(() => (accept ? fr.respond(e.fid, true) : fr.request(e.fid)), (r) => (accept || r === 'friends' ? "You're friends now" : 'Friend request sent'));
+      return;
+    }
     else if (id.startsWith('pmute:')) { const on = mod?.toggleMute(e.peer); this.say(on ? 'Muted for you' : 'Unmuted', on ? ORANGE : GREEN); }
     else if (id.startsWith('preport:')) { const p = this.players().find((x) => x.peer === e.peer); this.go({ type: 'report', peer: e.peer, name: p?.name || 'Player' }); return; }
     else if (id.startsWith('padmin:')) { const p = this.players().find((x) => x.peer === e.peer); this.openPlayer({ peer: e.peer, id: p?.info?.id || null, name: p?.name || 'Player' }); return; }
@@ -2604,6 +3183,12 @@ class MapMenu extends TouchPanel {
       this.go({ type: 'sanction', kind: id, target: t, minutes: null, picked: false, reason: '', back: v });
       return;
     } else if (id === 'unmute' || id === 'unban') this.run(() => mod.adminCall('admin_lift', { p_sanction: e.sanction.id }), id === 'unban' ? 'Unbanned' : 'Unmuted');
+    else if (id === 'delpic') {
+      const t = v.target;
+      this.go({ type: 'confirm', title: `Remove ${t.name}'s picture?`, text: 'Their profile picture is deleted. They can take a new one.', yes: 'Remove', icon: 'trash', back: v,
+        act: () => this.run(() => mod.adminCall('admin_clear_avatar', { p_target: t.id }), 'Picture removed') });
+      return;
+    }
     else if (id === 'deltimes') {
       const t = v.target;
       this.go({ type: 'confirm', title: `Delete ${t.name}'s times?`, text: 'Takes them off this map\'s leaderboard.', yes: 'Delete', icon: 'trash', back: v,
@@ -2670,6 +3255,7 @@ export class SpeedrunMap extends Component {
     if (this.player) this.player.flyMode = true;       // hold still until the map is built
     this.mod = getMod(this.engine);
     this.mod.mapId = this.mapId;
+    this.mod.relaxed = false;
     this.mod.onAction = (a) => this.adminAction(a);
     this.friends = getFriends(this.engine);
     this.friends.place = 'map'; this.friends.soon();
@@ -3096,9 +3682,10 @@ class MakerMenu extends TouchPanel {
         .forEach(([t, label], i) => els.push({ id: 'add:' + t, label, icon: t, tile: true, color: GREY, rect: [x0 + i * (tw + 4), 47, tw, 42] }));
       // colour: the spectrum, greys, and your last 5 colours
       const cy = 107, ch = 38;
-      els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [x0, cy, 172, ch] });
-      els.push({ id: 'greys', drag: true, greys: true, rect: [x0 + 177, cy, 10, ch] });
-      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [x0 + 197 + (i % 3) * 18, cy + 2 + Math.floor(i / 3) * 20, 15, 15] }));
+      els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [x0, cy, 120, ch] });
+      els.push({ id: 'greys', drag: true, greys: true, rect: [x0 + 125, cy, 10, ch] });
+      els.push({ id: 'clear', drag: true, clear: true, rect: [x0 + 141, cy, 34, ch], disabled: !m.selShapes.length });
+      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [x0 + 202 + (i % 3) * 17, cy + 2 + Math.floor(i / 3) * 20, 14, 14] }));
       // edit the selection
       const none = !m.selected;
       row(163, 26, [
@@ -3110,17 +3697,19 @@ class MakerMenu extends TouchPanel {
       ], x0, x1, 4);
       // materials: only for selected blocks
       if (m.selShapes.length) {
-        row(207, 26, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x0 + 186, 4);
-        els.push({ id: 'clear', drag: true, clear: true, rect: [x0 + 191, 207, x1 - x0 - 191, 26] });
+        row(207, 26, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x1, 4);
       }
     } else if (this.page === 'map') {
       // the name: tap to rename
       els.push({ id: 'rename', button: true, rect: [x0, 47, iw, 26] });
-      const ready = !m.missing().some((x) => x !== 'TEST');
+      const ready = !m.missing().some((x) => x !== 'TEST'), editor = m.crewEditor;
       row(86, 30, [
         { id: 'test', label: 'Test run', icon: 'play', color: GREEN, disabled: !ready },
-        { id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, disabled: !m.tested },
-      ], x0, x1, 6);
+        editor ? null : { id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, disabled: !m.tested },
+      ].filter(Boolean), x0, x1, 6);
+      // building with friends: the owner invites, the others can leave
+      if (editor) els.push({ id: 'leavecrew', label: m.leavingCrew ? 'Leaving…' : 'Leave crew', icon: 'back', color: mix(RED, PALETTE.slate, 0.45), rect: [x0, 152, iw, 24], disabled: m.leavingCrew });
+      else els.push({ id: 'invitepage', label: 'Invite friends', icon: 'friends', color: mix(BLUE, PALETTE.slate, 0.3), rect: [x0, 152, iw, 24], disabled: m.crewLoading || !m.engine.cloud.enabled });
       const justSaved = this.savedAt && performance.now() - this.savedAt < 1500;
       row(SHEET.y + SHEET.h - 34, 24, [
         { id: 'save', label: justSaved ? 'Saved' : 'Save', icon: justSaved ? 'check' : 'save', color: justSaved ? GREEN : GREY },
@@ -3152,9 +3741,24 @@ class MakerMenu extends TouchPanel {
         row(138, 22, MOVE_PRESETS.map(([label, v]) => ({ id: 'speedset:' + v, label, color: GREY, preset: v })), x0, x1, 4);
         els.push({ id: 'motion:flip', label: 'Swap ends', icon: 'refresh', color: GREY, rect: [x0, 198, 110, 22] });
       }
+    } else if (this.page === 'invite') {
+      els.push({ id: 'back', icon: 'back', color: GREY, rect: [pad, 10, 22, 18] });
+      const list = m.inviteList(), per = 7, pages = Math.max(1, Math.ceil(list.length / per));
+      this.ipage = Math.min(this.ipage || 0, pages - 1);
+      list.slice(this.ipage * per, this.ipage * per + per).forEach((f, i) => {
+        const y = 40 + i * 27, member = !!m.crew?.isMember(f.id), sent = !!m.crew?.invited.has(f.id), busy = m.inviting === f.id;
+        els.push({ id: 'invite:' + f.id, fid: f.id, label: member ? 'In crew' : sent ? 'Invited' : busy ? 'Inviting…' : 'Invite', icon: member || sent ? 'check' : busy ? null : 'plus',
+          color: member || sent ? GREY : mix(GREEN, PALETTE.slate, 0.25), rect: [W - pad - 74, y + 4, 74, 18], disabled: member || sent || !!m.inviting });
+      });
+      if (pages > 1) {
+        els.push({ id: 'iprev', icon: 'back', color: GREY, rect: [W / 2 - 50, H - pad - 18, 24, 18], disabled: this.ipage <= 0 });
+        els.push({ id: 'inext', icon: 'next', color: GREY, rect: [W / 2 + 26, H - pad - 18, 24, 18], disabled: this.ipage >= pages - 1 });
+      }
+    } else if (this.page === 'confirm-leave') {
+      row(130, 24, [{ id: 'back', label: 'Cancel', color: GREY }, { id: 'reallyleave', label: 'Leave crew', color: RED, disabled: m.leavingCrew }], pad + 30, W - pad - 30);
     } else if (this.page === 'test') {
       row(112, 26, [{ id: 'respawn', label: 'Respawn', icon: 'refresh', color: GREY }, { id: 'stoptest', label: 'Back to editing', icon: 'back', color: GREY }]);
-      els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
+      if (!m.crewEditor) els.push({ id: 'publishpage', label: m.editId ? 'Republish' : 'Publish', icon: 'upload', color: BLUE, rect: [pad, 145, W - pad * 2, 26], disabled: !m.tested });
     } else if (this.page === 'publish') {
       els.push({ id: 'back', icon: 'back', color: GREY, rect: [pad, 10, 22, 18] });
       const top = 64, kh = 21, kgap = 3, kw = (W - pad * 2 - kgap * 9) / 10;
@@ -3190,10 +3794,10 @@ class MakerMenu extends TouchPanel {
       const shapes = m.world.items.filter((i) => i.kind === 'shape').length;
       this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  you ×${m.rigScale.toFixed(1)}`, x1, 40, { size: 4, weight: 500, align: 'right', color: LIGHT });
       this.caption('Colour', x0, 101);
-      this.caption('Recent', x0 + 197, 101);
+      this.caption('Recent', x0 + 202, 101);
       this.caption('Edit', x0, 157);
       this.caption('Materials', x0, 201);
-      if (m.selShapes.length) this.caption('See-through', x0 + 191, 201);
+      this.caption('See-through', x0 + 141, 101);
       if (!m.selShapes.length) {
         ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
         roundRect(ctx, x0 + 0.5, 207.5, x1 - x0 - 1, 25, 7); ctx.stroke(); ctx.restore();
@@ -3206,10 +3810,22 @@ class MakerMenu extends TouchPanel {
       let note, tint = LIGHT;
       if (miss.some((x) => x !== 'TEST')) note = `Add the ${miss.filter((x) => x !== 'TEST').map((x) => x.toLowerCase()).join(' and ')} (Special tab), then give it a run`;
       else if (!m.tested) note = 'Beat your own map once to unlock publishing';
+      else if (m.crewEditor) { note = `Your run: ${formatTime(m.draft.testMs)}  ·  only ${m.crew.info.owner_name || 'the owner'} can publish this map`; tint = '#a9cdff'; }
       else if (m.editId) { note = `Your run: ${formatTime(m.draft.testMs)}  ·  republishing clears its leaderboard`; tint = '#f2b36b'; }
       else { note = `Your run: ${formatTime(m.draft.testMs)}  ·  ready when you are`; tint = '#5fe0a0'; }
       this.text(note, (x0 + x1) / 2, 130, { size: 4.4, weight: 500, align: 'center', color: tint, maxWidth: x1 - x0 });
       this.caption('Map file', x0, SHEET.y + SHEET.h - 41);
+      this.caption('Build with friends', x0, 146);
+      const c = m.crew;
+      if (c) {
+        const me = m.engine.profile.id, names = c.members.map((x) => (x.id === me ? 'You' : x.name) + (x.role === 'owner' ? ' (owner)' : ''));
+        this.text(`Crew: ${names.join(', ')}`, x0, 186, { size: 4.2, weight: 600, maxWidth: x1 - x0 });
+        const here = [...c.here.values()].map((x) => x.name);
+        this.text(c.lost ? "This map isn't shared with you anymore" : here.length ? `Building now: ${here.join(', ')}` : 'Nobody else is building right now', x0, 197, { size: 4, weight: 500, color: c.lost ? '#ff8a8f' : here.length ? '#5fe0a0' : LIGHT, maxWidth: x1 - x0 });
+      } else {
+        this.text(m.crewLoading ? 'Opening the shared map…' : 'Invite friends to build this map with you at the same time.', x0, 186, { size: 4.2, weight: 500, color: LIGHT, maxWidth: x1 - x0 });
+        this.text('They get a notification. Only you can publish or delete it.', x0, 197, { size: 4, weight: 500, color: LIGHT, maxWidth: x1 - x0 });
+      }
     } else if (this.page === 'special') {
       this.caption('Run markers', x0, 40);
       this.caption('Leaderboard', x0, 103);
@@ -3254,6 +3870,21 @@ class MakerMenu extends TouchPanel {
       ctx.strokeStyle = '#5fe0a0'; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
       this.text(m.wasUpdate ? 'Republished' : 'Published', W / 2, 104, { size: 8, weight: 700, align: 'center' });
       this.text(m.title, W / 2, 119, { size: 4.8, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
+    } else if (this.page === 'invite') {
+      this.text('Invite friends', pad + 30, 19, { size: 7, weight: 700 });
+      const list = m.inviteList(), per = 7, fr = getFriends(m.engine);
+      if (!list.length) this.text(fr.loaded ? 'Add friends from the spaceship menu first.' : 'Loading your friends…', W / 2, 110, { size: 5, weight: 600, align: 'center', color: LIGHT, maxWidth: W - 30 });
+      list.slice((this.ipage || 0) * per, (this.ipage || 0) * per + per).forEach((f, i) => {
+        const y = 40 + i * 27, [st, sc] = friendStatus(f);
+        ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.04)' : 'rgba(255,255,255,0.02)'; roundRect(ctx, pad, y, W - pad * 2, 25, 5); ctx.fill();
+        ctx.beginPath(); ctx.arc(pad + 12, y + 12.5, 6, 0, Math.PI * 2); ctx.fillStyle = f.color || '#ffffff'; ctx.fill();
+        this.text(f.name, pad + 24, y + 8.5, { size: 5.4, weight: 700, maxWidth: W - pad * 2 - 110 });
+        this.text(st, pad + 24, y + 18, { size: 3.9, weight: 600, color: sc, maxWidth: W - pad * 2 - 110 });
+      });
+      if (list.length > per) this.text(`${(this.ipage || 0) + 1} / ${Math.ceil(list.length / per)}`, W / 2, H - 10 - 9, { size: 4.4, weight: 600, align: 'center', color: LIGHT });
+    } else if (this.page === 'confirm-leave') {
+      this.text('Leave the crew?', W / 2, 80, { size: 7, weight: 700, align: 'center' });
+      this.text(`${m.crew?.info.owner_name || 'The owner'}'s map leaves your My maps. They can invite you again.`, W / 2, 98, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
     } else if (this.page === 'confirm-new') {
       this.text('Start a new map?', W / 2, 80, { size: 7, weight: 700, align: 'center' });
       this.text('This clears what you are building now. Undo brings it back.', W / 2, 98, { size: 4.4, weight: 500, align: 'center', color: LIGHT, maxWidth: W - 40 });
@@ -3392,20 +4023,23 @@ class MakerMenu extends TouchPanel {
 
   // how see-through the selected block is: solid on the left, invisible on the right
   drawClear(e, m) {
-    const [x, y, w, h] = e.rect, { ctx } = this, o = m.selOpacity, k = 1 - o;
-    this.box(x, y, w, h, { fill: this.background, inset: true, radius: 7 });
+    const [x, y, w, h] = e.rect, { ctx } = this, on = !e.disabled, o = on ? m.selOpacity : 1, k = 1 - o;
+    this.box(x, y, w, h, { fill: this.background, inset: true, radius: 5 });
     ctx.save();
-    roundRect(ctx, x + 2, y + 2, w - 4, h - 4, 5.5); ctx.clip();
+    ctx.globalAlpha = on ? 1 : 0.35;
+    roundRect(ctx, x + 2, y + 2, w - 4, h - 4, 3.5); ctx.clip();
     for (let cx = 0; cx < w; cx += 4) for (let cy = 0; cy < h; cy += 4) if (((cx + cy) / 4) % 2 === 0) { ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(x + cx, y + cy, 4, 4); }
-    const g = ctx.createLinearGradient(x, 0, x + w, 0);
-    const c = m.selShapes[0]?.c || '#c9ced6';
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    const c = (on && m.selShapes[0]?.c) || '#c9ced6';
     g.addColorStop(0, c); g.addColorStop(1, c + '00');
     ctx.fillStyle = g; ctx.fillRect(x + 2, y + 2, w - 4, h - 4);
     ctx.restore();
-    const kx = x + 3 + (w - 6) * k;
-    ctx.fillStyle = '#ffffff'; roundRect(ctx, kx - 1.6, y + 3, 3.2, h - 6, 1.6); ctx.fill();
+    if (!on) { this.text('Pick a block', x + w / 2, y + h / 2, { size: 3.2, weight: 600, align: 'center', color: LIGHT, maxWidth: w - 4 }); return; }
+    const ky = y + 3 + (h - 6) * k;
+    ctx.fillStyle = '#ffffff'; roundRect(ctx, x + 3, ky - 1.6, w - 6, 3.2, 1.6); ctx.fill();
     const label = o >= 1 ? 'Solid' : o <= 0 ? 'Invisible' : `${Math.round(k * 100)}%`;
-    this.text(label, x + w / 2, y + h / 2 + 0.5, { size: 4.6, weight: 700, align: 'center' });
+    const ly = k > 0.5 ? y + 9 : y + h - 9;   // out of the knob's way
+    this.text(label, x + w / 2, ly, { size: 4, weight: 700, align: 'center', maxWidth: w - 4 });
   }
 
   // a little picture of the path: where it is now, moving at its real speed
@@ -3492,6 +4126,9 @@ export class MapMaker extends Component {
     this.normalScale = p.playerScale;
     p.flyMode = true;
     getFriends(this.engine).place = 'maker';
+    this.popup = new FriendPopup(p);
+    const mod = getMod(this.engine);
+    mod.relaxed = true; mod.mapId = null;
     p.uiCapture = true;             // desktop: mouse buttons are the laser, not the hands
     p.firstPerson = true;
     p.thirdPerson = false;
@@ -3516,12 +4153,14 @@ export class MapMaker extends Component {
     window.canopyMakerOpen = null;
     let entry = null, fetch = false;
     if (open.mode === 'local') entry = LocalMaps.get(open.localId);
+    else if (open.mode === 'crew' && open.id) entry = LocalMaps.all().find((m) => m.crewId === open.id) || { ...LocalMaps.blank(), id: 'crew-' + open.id, crewId: open.id, shared: true };
     else if (open.mode === 'edit' && open.id) {
       entry = LocalMaps.byPublished(open.id);
       if (!entry) { entry = { ...LocalMaps.blank(), publishedId: open.id, title: open.title || '' }; fetch = true; }
     }
     this.openMap(entry || LocalMaps.blank());
     if (fetch) this.fetchPublished(open);
+    if (this.draft.crewId) this.joinCrew(this.draft.crewId);
     this.makeGizmo();
     this.makeLasers();
     this.grid = new THREE.GridHelper(400, 400, 0xffffff, 0xffffff);
@@ -3552,7 +4191,7 @@ export class MapMaker extends Component {
     clearTimeout(this._saveTimer);
     this.draft.map = this.world.serialize();
     this.draft.title = this.title;
-    if (this.isBlank) return true;
+    if (this.isBlank || this.draft.shared) return true;   // a friend's map isn't kept on this device
     return LocalMaps.put(this.draft);
   }
 
@@ -3589,7 +4228,7 @@ export class MapMaker extends Component {
   get rigScale() { return this.player?.vr ? this.player.playerScale : 1; }
   get signature() {
     const m = this.world.serialize(); delete m.board;
-    for (const x of [...m.shapes, ...(m.orbs || [])]) delete x.g;
+    for (const x of [...m.shapes, ...(m.orbs || [])]) { delete x.g; delete x.u; }
     return JSON.stringify(m);
   }
   get tested() { return !!this.draft.testMs && this.draft.testedSig === this.signature; }
@@ -3612,6 +4251,7 @@ export class MapMaker extends Component {
   }
 
   saveDraft() {
+    this.crew?.local();
     clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(() => this.saveNow(), 300);
   }
@@ -3644,6 +4284,122 @@ export class MapMaker extends Component {
   }
 
   info(text, color = LIGHT, ms = 1800) { this.msg = { text, color, until: performance.now() + ms }; }
+
+  // ------------------------------------------------------------------ building with friends
+  menuRefresh() { if (this.menu) { this.menu.layout(); this.menu.draw(); } }
+  get crewEditor() { return !!this.crew && !this.crew.owner; }
+  // friends you can invite: online ones first
+  inviteList() { return [...getFriends(this.engine).friends].sort((a, b) => Number(!!b.online) - Number(!!a.online)); }
+
+  // open a crew map: the online copy is the one everyone shares
+  async joinCrew(id) {
+    this.crewLoading = true; this.menuRefresh();
+    this.info('Opening the shared map…', LIGHT, 10000);
+    try {
+      const c = await getFriends(this.engine).rpc('crew_get', { p_map: id });
+      if (!this.world || this.leaving) return;
+      const { testMs, ...map } = c.scene || {};
+      this.select(null);
+      this.world.load(map);
+      this.title = c.title || this.title || '';
+      this.undoStack = []; this.redoStack = []; this.blankSig = null;
+      if (c.role === 'owner' && c.published_id && !this.draft.publishedId) this.draft.publishedId = c.published_id;
+      this.publishedId = this.draft.publishedId || null;
+      this.crew = new Crew(this, c);
+      this.crew.onChange = () => this.menuRefresh();
+      this.crew.start();
+      this.saveNow();
+      const sp = this.world.markers.spawn?.entity.object.position;
+      if (sp) this.player.teleport(sp.clone().add(new THREE.Vector3(0, 0.6, 3)), 0);
+      this.info(c.role === 'owner' ? `Building ${this.title.trim() || 'your map'} with your crew` : `Building ${c.owner_name}'s map`, '#5fe0a0', 3000);
+    } catch (err) {
+      // it was deleted (or you left): yours stays a map on this device; a friend's can't be opened
+      if (/crew/.test(err.message) && !this.draft.shared) { this.draft.crewId = null; this.saveNow(); this.info('That map is no longer shared', ORANGE, 4000); }
+      else this.info(`Couldn't open it: ${err.message}`, RED, 6000);
+    }
+    this.crewLoading = false; this.menuRefresh();
+  }
+
+  // a friend sent the whole map (you joined after them)
+  loadShared(scene, title) {
+    if (!scene) return;
+    this.select(null);
+    const { testMs, ...map } = scene;
+    this.world.load(map);
+    if (typeof title === 'string') this.title = title.slice(0, 28);
+    this.undoStack = []; this.redoStack = [];
+    clearTimeout(this._saveTimer); this._saveTimer = setTimeout(() => this.saveNow(), 300);
+    this.menuRefresh();
+  }
+
+  // a friend's changes
+  applyShared(ops, title) {
+    const w = this.world, sel = this.selected;
+    const touched = new Set([...(ops.set || []), ...(ops.oset || [])].map((d) => d.u).concat(ops.del || [], ops.odel || []));
+    const mine = sel ? (sel.kind === 'multi' ? sel.members : sel.kind === 'pathEnd' ? sel.owners : [sel]) : [];
+    if (mine.some((x) => touched.has(x?.u)) || (ops.mk && mine.some((x) => x && x.kind in ops.mk))) this.select(null);
+    const byU = new Map(w.items.filter((x) => x.u).map((x) => [x.u, x]));
+    for (const u of [...(ops.del || []), ...(ops.odel || [])]) { const it = byU.get(u); if (it) w.remove(it); }
+    for (const d of ops.set || []) {
+      const it = byU.get(d.u);
+      if (it && it.kind === 'shape' && it.t === d.t) w.updateShape(it, d);
+      else { if (it) w.remove(it); w.addShape(d); }
+    }
+    for (const d of ops.oset || []) {
+      const it = byU.get(d.u);
+      if (it) { it.entity.object.position.fromArray(d.p || [0, 0, 0]); it.g = Number.isInteger(d.g) ? d.g : null; }
+      else w.addOrb(d);
+    }
+    for (const [k, d] of Object.entries(ops.mk || {})) {
+      if (d) w.setMarker(k, d);
+      else if (w.markers[k]) w.remove(w.markers[k]);
+    }
+    if (typeof title === 'string') this.title = title.slice(0, 28);
+    for (const snap of [...this.undoStack, ...this.redoStack]) patchMap(snap, ops);
+    clearTimeout(this._saveTimer); this._saveTimer = setTimeout(() => this.saveNow(), 300);
+    if (this.selected && this.gizmo) this.rebuildGizmo();
+    this.menuRefresh();
+  }
+
+  // the owner: share this map, so friends can be invited to it
+  async makeCrew() {
+    this.saveNow();
+    const c = await getFriends(this.engine).rpc('crew_create', { p_title: this.title.trim(), p_scene: this.world.serialize(), p_published: this.draft.publishedId || null });
+    this.draft.crewId = c.id; this.saveNow();
+    this.crew = new Crew(this, c);
+    this.crew.onChange = () => this.menuRefresh();
+    this.crew.start();
+    this.crew.dirty = true; this.crew.saveServer();   // what you have here is the map
+  }
+
+  async inviteFriend(fid) {
+    if (this.inviting || this.crewEditor) return;
+    this.inviting = fid; this.menuRefresh();
+    try {
+      if (!this.crew) await this.makeCrew();
+      const r = await getFriends(this.engine).rpc('crew_invite', { p_map: this.crew.id, p_target: fid });
+      this.crew.invited.add(fid);
+      const name = getFriends(this.engine).friend(fid)?.name || 'them';
+      this.info(r === 'member' ? `${name} is already in your crew` : `Invited ${name}`, '#5fe0a0', 2500);
+    } catch (err) {
+      this.info(`Couldn't invite: ${err.message}`, RED, 4000);
+    }
+    this.inviting = null; this.menuRefresh();
+  }
+
+  async leaveCrew() {
+    if (!this.crewEditor || this.leavingCrew) return;
+    this.leavingCrew = true; this.menuRefresh();
+    try {
+      await getFriends(this.engine).rpc('crew_leave', { p_map: this.crew.id });
+      this.crew.stop({ save: false });
+      window.canopyOpenBrowser = 'mine';
+      this.go(SCENES.menu);
+    } catch (err) {
+      this.info(`Couldn't leave: ${err.message}`, RED, 4000);
+      this.leavingCrew = false; this.menuRefresh();
+    }
+  }
 
   // ------------------------------------------------------------------ where things are
   headPos() { return this.player.headPosition(); }
@@ -3696,6 +4452,8 @@ export class MapMaker extends Component {
     const p = this.player, vr = p.vr;
     this.world.ghostRatio = vr && p.playerScale > 0 && this.normalScale > 0 ? this.normalScale / p.playerScale : 1;
     this.world.animate(this.t);
+    this.popup?.update(getFriends(this.engine));
+    if (this.crew && !this.crew.stopped) getMod(this.engine).tick(dt);
     this.updateHighlights();
     const input = this.engine.input;
 
@@ -3828,8 +4586,9 @@ export class MapMaker extends Component {
   // colour picked on the spectrum / greys (dragged: start = first touch)
   menuDrag(e, x, y, start) {
     if (e.clear) {
-      const [rx, , rw] = e.rect;
-      this.setOpacity(1 - THREE.MathUtils.clamp((x - rx - 3) / (rw - 6), 0, 1), start);
+      if (e.disabled) return;
+      const [, ry, , rh] = e.rect;
+      this.setOpacity(1 - THREE.MathUtils.clamp((y - ry - 3) / (rh - 6), 0, 1), start);
       return;
     }
     if (e.slider) {
@@ -3887,6 +4646,11 @@ export class MapMaker extends Component {
     else if (id.startsWith('speedset:')) this.setSpeed(e.preset, true);
     else if (id === 'delete') this.deleteSelected();
     else if (id === 'test') this.startTest();
+    else if (id === 'invitepage') { menu.page = 'invite'; menu.ipage = 0; getFriends(this.engine).poll(); }
+    else if (id.startsWith('invite:')) this.inviteFriend(e.fid);
+    else if (id === 'iprev' || id === 'inext') menu.ipage = Math.max(0, (menu.ipage || 0) + (id === 'inext' ? 1 : -1));
+    else if (id === 'leavecrew') menu.page = 'confirm-leave';
+    else if (id === 'reallyleave') this.leaveCrew();
     else if (id === 'stoptest') this.stopTest();
     else if (id === 'respawn') this.clock?.respawn();
     else if (id.startsWith('tab:')) menu.page = id.slice(4);
@@ -3911,6 +4675,7 @@ export class MapMaker extends Component {
 
   // a new, blank map (the one you were on stays saved on this device)
   startOver(menu) {
+    if (this.crew) { window.canopyMakerOpen = { mode: 'new' }; this.go(SCENES.create); return; }
     this.saveNow();
     this.openMap(LocalMaps.blank());
     const sp = this.world.markers.spawn?.entity.object.position;
@@ -4547,13 +5312,14 @@ export class MapMaker extends Component {
 
   async publish() {
     const can = this.canPublish();
-    if (!can.ok || this.publishing) return;
+    if (!can.ok || this.publishing || this.crewEditor) return;
     this.publishing = true;
     this.publishError = null;
     this.menu?.layout(); this.menu?.draw();
     try {
       const p = await ensureProfileOnline(this.engine);
       const scene = { ...this.world.serialize(), testMs: this.draft.testMs };
+      for (const x of [...scene.shapes, ...(scene.orbs || [])]) delete x.u;
       const args = { p_player: p.id, p_secret: p.secret, p_title: this.title.trim(), p_scene: scene };
       this.wasUpdate = !!this.editId;
       if (this.editId) args.p_map_id = this.editId;      // republish: the server clears its leaderboard
@@ -4561,6 +5327,7 @@ export class MapMaker extends Component {
       this.publishedId = id;
       this.draft.publishedId = id;                       // from now on this saved map republishes
       this.saveNow();
+      if (this.crew?.owner) this.engine.cloud.rpc('crew_set_published', { p_id: p.id, p_secret: p.secret, p_map: this.crew.id, p_published: id }).catch((err) => console.warn(err.message));
       // the maker's test run is the first time on the board
       try { await this.engine.cloud.rpc('submit_run', { p_player: p.id, p_secret: p.secret, p_map: id, p_time_ms: Math.round(this.draft.testMs), p_trace: this.draft.testTrace || null }); } catch (err) { console.warn(err.message); }
       if (this.menu) this.menu.page = 'published';
@@ -4575,6 +5342,8 @@ export class MapMaker extends Component {
   onDetach() {
     clearTimeout(this._saveTimer);
     if (this.world && this.draft && !this.leaving) this.saveNow();
+    this.crew?.stop();
+    this.popup?.dispose();
     this.hud?.dispose();
     this.gizmo?.removeFromParent();
     for (const L of this.lasers || []) { L.line.removeFromParent(); L.dot.removeFromParent(); }
