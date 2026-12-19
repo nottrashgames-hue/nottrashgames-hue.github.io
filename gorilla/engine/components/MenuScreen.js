@@ -65,29 +65,58 @@ export class MenuScreen extends TouchPanel {
 
   // the link row: the logo (for a Discord link) and the label, side by side in the middle
   drawLink(e) {
-    const { ctx } = this, [x, y, w, h] = e.rect, logo = /\/\/(www\.)?discord\.(gg|com)\//.test(this.linkUrl) ? h * 0.62 : 0, gap = logo && 7;
-    const s = PixelFont.fit(e.label || 'M', w - 24 - logo - gap, h * 0.4, 1.6), left = x + (w - logo - gap - PixelFont.measure(e.label, s)) / 2;
+    if (this.note?.exact) {
+      const { ctx } = this, [x, y, w, h] = e.rect; ctx.save();
+      ctx.font = `700 ${h * 0.6}px Arial, sans-serif`; ctx.fillStyle = PALETTE.white; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(this.note.text, x + w / 2, y + h / 2 + 1, w - 20); ctx.restore();
+      return;
+    }
+    const { ctx } = this, [x, y, w, h] = e.rect, label = this.note?.text || e.label || '', logo = /\/\/(www\.)?discord\.(gg|com)\//.test(this.linkUrl) ? h * 0.62 : 0, gap = logo && 7;
+    const s = PixelFont.fit(label || 'M', w - 24 - logo - gap, h * 0.4, 1.6), left = x + (w - logo - gap - PixelFont.measure(label, s)) / 2;
     if (logo) { ctx.save(); ctx.translate(left, y + (h - logo) / 2); ctx.scale(logo / 24, logo / 24); ctx.fillStyle = PALETTE.white; ctx.fill(DISCORD); ctx.restore(); }
-    PixelFont.draw(ctx, e.label, left + logo + gap, y + h / 2, { scale: s, color: PALETTE.white });
+    PixelFont.draw(ctx, label, left + logo + gap, y + h / 2, { scale: s, color: PALETTE.white });
   }
 
-  // A new tab, so the game stays open. Pushing a button with your hand in VR isn't a click to the
-  // browser, so it may refuse the tab: then leave VR and open the page in this one (Back returns to the game).
-  openLink() {
+  // Opens the page in the browser and never touches the game: no leaving VR, no changing this page.
+  // Browsers only open a page right after a real click. Pushing a button with your hand in VR isn't
+  // one to the browser, but pulling a trigger is, so then the row asks for that first.
+  pressLink() {
     if (!/^https:\/\//.test(this.linkUrl)) { console.warn('Menu: the Link Address must start with https://'); return; }
-    const tab = window.open(this.linkUrl, '_blank');
-    if (tab) { tab.opener = null; return; }
-    const xr = this.engine.renderer?.xr;
-    if (!xr?.isPresenting) return;
-    const go = () => window.location.assign(this.linkUrl);
-    Promise.resolve(xr.getSession()?.end()).then(go, go);
+    this.waitForPress?.();
+    if (navigator.userActivation?.isActive) { this.openLink(); return; }
+    const session = this.engine.renderer?.xr?.getSession?.(), seconds = 10;
+    const on = session ? [[session, 'select']] : [[window, 'pointerup'], [window, 'keyup']];
+    const go = () => { stop(); this.openLink(); };
+    const stop = () => { clearTimeout(timer); this.waitForPress = null; for (const [t, type] of on) t.removeEventListener(type, go); };
+    const timer = setTimeout(stop, seconds * 1000);
+    for (const [t, type] of on) t.addEventListener(type, go);
+    this.waitForPress = stop;
+    this.say(session ? 'Pull the trigger to open' : 'Click to open', seconds);
   }
+
+  openLink() {
+    const allowed = navigator.userActivation?.isActive, tab = window.open(this.linkUrl, '_blank');
+    if (tab) { try { tab.opener = null; } catch { /* another app has it */ } }
+    if (tab || allowed) this.say('Opened in your browser', 4);
+    else this.say(this.linkUrl.replace(/^https:\/\/(www\.)?|\/$/g, ''), 20, true);   // refused after all: show the address, so it can still be typed in
+  }
+
+  // Shows something else on the link row for a while. Exact: in a plain font, as the game's own has only
+  // capitals and an invite's big and small letters matter.
+  say(text, seconds, exact = false) { this.note = { text, exact, until: performance.now() + seconds * 1000 }; this.draw(); }
+
+  update() {
+    super.update();
+    if (this.note && performance.now() > this.note.until) { this.note = null; this.draw(); }
+  }
+
+  onDetach() { this.waitForPress?.(); super.onDetach?.(); }
 
   start() { super.start(); this.loading = false; }
 
   onPress(e) {
     if (this.loading) return;
-    if (e.id === 'link') { this.openLink(); return; }
+    if (e.id === 'link') { this.pressLink(); return; }
     this.scene.menuChoice = e.id;
     window.dispatchEvent(new CustomEvent('menu-button', { detail: { button: e.id, label: e.label } }));
     const path = e.id === 'play' ? this.playScene : this.createScene;
