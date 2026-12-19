@@ -4,7 +4,7 @@
 // "Network"). Joining lobbies is done by the Lobby Screen (or this.engine.network in a script).
 // Other players use the same model and arm settings as your own Avatar, in their own colour,
 // with their name above their head. Names and colours come from engine.profile (the
-// Customize Screen) and are sent again whenever they change.
+// Customize Screen) and are sent again whenever they change, and so is what you wear (Cosmetics.js).
 //
 // Voice chat: your microphone is switched on when this starts (the Lobby Screen has a mute
 // button), and each player's voice plays from their avatar's head, quieter with distance.
@@ -122,13 +122,13 @@ export default class GorillaNetwork extends Component {
   // ------------------------------------------------------------------ names and colours
   sendProfile(to = null) {
     const p = this.engine.profile;
-    this.net.sendMessage({ t: 'profile', name: p.name, color: p.color }, to);
+    this.net.sendMessage({ t: 'profile', name: p.name, color: p.color, outfit: this.engine.wardrobe?.outfit }, to);
   }
 
   onMessage(id, m) {
     if (m?.t === 'mod-ping') { this.engine.mod?.ping(); return; }
     if (m?.t !== 'profile') return;
-    const prof = { name: cleanName(m.name), color: cleanColor(m.color) };
+    const prof = { name: cleanName(m.name), color: cleanColor(m.color), outfit: m.outfit };
     this.profiles.set(id, prof);
     const r = this.remotes.get(id);
     if (r) this.applyProfile(r, prof);
@@ -138,8 +138,9 @@ export default class GorillaNetwork extends Component {
   applyProfile(r, prof) {
     const v = this.engine.mod?.peers.get(String(r.id));
     const name = v?.name || prof.name, color = v?.color || prof.color;
-    r.profileKey = name + color;
+    r.profileKey = name + color + (v?.role || '');
     r.avatar.setTint(color);
+    r.avatar.outfit = prof.outfit; r.avatar.role = v?.role || null;   // the crown and the badge need the role the database knows
     r.entity.name = `${name} (${r.id})`;
     if (r.tag) this.drawTag(r.tag, name);
   }
@@ -231,6 +232,7 @@ export default class GorillaNetwork extends Component {
   // ------------------------------------------------------------------ every frame
   update(dt) {
     // our name/colour changed: tell everyone (at most 5 times a second, e.g. while sliding a colour)
+    if (this.engine.wardrobe && !this._wardrobe) { this._wardrobe = true; this.offs.push(this.engine.wardrobe.on('change', () => { this._profileDirty = true; })); this._profileDirty = true; }
     this._profileTimer -= dt;
     if (this._profileDirty && this._profileTimer <= 0) { this._profileDirty = false; this._profileTimer = 0.2; this.sendProfile(); }
     // send ours
@@ -269,7 +271,7 @@ export default class GorillaNetwork extends Component {
       r.src.armFit = fit > 0.2 && fit < 3 ? fit : 0;
       const mod = this.engine.mod, peer = String(r.id);
       const v = mod?.peers.get(peer);
-      if (v && r.profileKey !== v.name + v.color) this.applyProfile(r, this.profiles.get(r.id) || v);
+      if (v && r.profileKey !== (v.name || '') + (v.color || '') + (v.role || '')) this.applyProfile(r, this.profiles.get(r.id) || v);
       const hidden = !!mod?.hidden(peer), quiet = hidden || !!mod?.silenced(peer);
       r.entity.object.visible = !hidden;
       if (r.tag) { r.tag.visible = !hidden; r.tag.position.copy(r.src.head).y += this.nameHeight; }

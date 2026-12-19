@@ -53,6 +53,8 @@ export default class GorillaAvatar extends Component {
       this.setTint(profile.color);
       this._offProfile = profile.on('change', (p) => this.setTint(p.color));
     }
+    // hats, things in the hands, the badge (Cosmetics.js). Other players': outfit and role come from GorillaNetwork
+    if (!this.getComponent('PlayerCosmetics')) this.entity.addComponent('PlayerCosmetics');
   }
 
   onDetach() { this._offProfile?.(); }
@@ -181,6 +183,7 @@ export default class GorillaAvatar extends Component {
 // Other players' avatars keep the shared meshes and are always drawn whole.
 GorillaAvatar.prototype.showArmsOnly = function (on) {
   const root = this.model?.root;
+  this.armsOnly = !!on;
   if (!root) return;
   if (this._splitRoot !== root) {
     const armRoots = (this.arms || []).filter(Boolean).map((a) => a.upper);

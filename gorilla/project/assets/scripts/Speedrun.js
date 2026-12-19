@@ -2405,6 +2405,8 @@ class ShipHost {
     this.isShip = true; this.menu = null; this.mod = null;
     this.friends = getFriends(this.engine);
     this.friends.place = 'ship'; this.friends.soon();
+    const mod = getMod(this.engine);          // who you are (the owner's crown and the mods' badge): asked once here
+    mod.mapId = null; mod.soon(600);
   }
   update() {
     const p = (this.player ||= findComp(this.scene, 'GorillaPlayer'));
