@@ -473,7 +473,10 @@
             "clickSounds": true,
             "firstPersonNearby": true,
             "playHint": "Browse maps and race the clock",
-            "createHint": "Build, edit and publish your maps"
+            "createHint": "Build, edit and publish your maps",
+            "linkUrl": "https://discord.gg/VwdDg2GqBr",
+            "linkLabel": "Join our Discord",
+            "linkColor": "#5865f2"
           }
         },
         {
