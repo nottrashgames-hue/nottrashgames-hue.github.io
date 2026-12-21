@@ -38,6 +38,7 @@ const DRAFT_KEY = 'canopy.mapDraft';
 const PICK_KEY = 'canopy.mapPick';
 const COLORS = ['#c9ced6', '#f4f4f2', '#6b7280', '#2f343d', '#d9434b', '#e8833a', '#f0c04a', '#9bd65c', '#2fb873', '#5aa9ff', '#3a6ff0', '#8b5cf6', '#7a4a2a'];
 const RECENT_KEY = 'canopy.recentColors';
+const PLAYED_KEY = 'canopy.played';   // maps you played on this device, newest first
 const KEYS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
 const GRID = 0.25;
 const SHAPES = ['cube', 'sphere', 'pyramid', 'cylinder', 'cone'];
@@ -74,6 +75,11 @@ const snapTo = (v, g) => Math.round(v / g) * g;
 const findComp = (scene, type) => { for (const e of scene.entities()) { const c = e.components.find((x) => x.typeName === type); if (c) return c; } return null; };
 // go back to the menu scene with the map browser open
 const openBrowser = (engine) => { window.canopyOpenBrowser = true; return engine.loadScene(SCENES.menu); };
+// maps you played lately (ids)
+const playedMaps = () => { try { const a = JSON.parse(localStorage.getItem(PLAYED_KEY) || '[]'); return Array.isArray(a) ? a.filter((x) => typeof x === 'string') : []; } catch { return []; } };
+const rememberPlayed = (id) => { try { localStorage.setItem(PLAYED_KEY, JSON.stringify([id, ...playedMaps().filter((x) => x !== id)].slice(0, 12))); } catch { /* storage is full */ } };
+// 1234 -> 1.2k
+const shortCount = (n) => (n >= 1e6 ? (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + 'm' : n >= 1000 ? (n / 1000).toFixed(n < 1e4 ? 1 : 0) + 'k' : String(n)).replace('.0', '');
 const pickMap = (map) => { window.canopyMapPick = map; try { sessionStorage.setItem(PICK_KEY, JSON.stringify(map)); } catch { /* ignore */ } };
 function pickedMap() {
   const url = new URLSearchParams(location.search).get('map');
@@ -167,6 +173,43 @@ function ditherMaterial(color) {
     sh.fragmentShader = sh.fragmentShader.replace('void main() {', 'void main() {\n  if (mod(floor(gl_FragCoord.x) + floor(gl_FragCoord.y), 2.0) < 1.0) discard;');
   };
   m.customProgramCacheKey = () => 'canopy-dither';
+  return m;
+}
+
+// ---------------------------------------------------------------- concrete
+// Every block has the same concrete look under its own colour: a grey detail map (its average is mid
+// grey) multiplies the colour, so the block's colour stays the one picked. It's mapped from the block's
+// own sides and scaled with it, so it doesn't stretch on big blocks and it rides along on moving ones.
+const CONCRETE_PER_M = 0.5;   // the texture repeats every 2 m
+let concreteTex = null;
+function concreteMaterial(m) {
+  if (!concreteTex) {
+    concreteTex = new THREE.TextureLoader().load(assetUrl('assets/textures/Concrete.jpg'));
+    concreteTex.colorSpace = THREE.NoColorSpace;
+    concreteTex.wrapS = concreteTex.wrapT = THREE.RepeatWrapping;
+    concreteTex.anisotropy = 4;
+  }
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uConcrete = { value: concreteTex };
+    sh.vertexShader = sh.vertexShader
+      .replace('void main() {', 'varying vec3 vCPos;\nvarying vec3 vCNrm;\nvoid main() {')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+  mat4 cM = modelMatrix;
+  #ifdef USE_INSTANCING
+    cM = cM * instanceMatrix;
+  #endif
+  vCPos = position * vec3(length(cM[0].xyz), length(cM[1].xyz), length(cM[2].xyz)) * ${CONCRETE_PER_M.toFixed(3)};
+  vCNrm = normal;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('void main() {', 'uniform sampler2D uConcrete;\nvarying vec3 vCPos;\nvarying vec3 vCNrm;\nvoid main() {')
+      .replace('#include <map_fragment>', `#include <map_fragment>
+  {
+    vec3 cw = abs(normalize(vCNrm)); cw *= cw; cw *= cw; cw /= cw.x + cw.y + cw.z;
+    float cg = texture2D(uConcrete, vCPos.zy).r * cw.x + texture2D(uConcrete, vCPos.xz).r * cw.y + texture2D(uConcrete, vCPos.xy).r * cw.z;
+    diffuseColor.rgb *= 1.0 + (cg - 0.5) * 0.75;
+  }`);
+  };
+  m.customProgramCacheKey = () => 'canopy-concrete';
   return m;
 }
 
@@ -337,6 +380,7 @@ class MapWorld {
     const e = this.scene.createEntity('Shape', this.root);
     const t = SHAPES.includes(d.t) ? d.t : 'cube';
     const mr = e.addComponent('MeshRenderer', { shape: t === 'cube' ? 'box' : t, color: d.c || COLORS[0], roughness: 0.9 });
+    concreteMaterial(mr.ownMaterial);
     if (t === 'cube') e.addComponent('BoxCollider');
     else e.addComponent('MeshCollider');
     const o = e.object;
@@ -396,7 +440,7 @@ class MapWorld {
   }
 
   applyLook(it) {
-    const shown = this.editing && !this.running ? Math.max(it.o, 0.2) : it.o, mr = it.renderer;
+    const shown = (this.editing && !this.running) || this.reveal ? Math.max(it.o, 0.2) : it.o, mr = it.renderer;
     if (mr.opacity === shown && mr.castShadow === it.o > 0.6) return;
     mr.opacity = shown; mr.castShadow = it.o > 0.6;
     mr.apply();
@@ -412,6 +456,13 @@ class MapWorld {
     if (!it.mv && it.home) { it.entity.object.position.copy(it.home); it.home = null; }
     if (!it.mv && it.entity.moveVel) { it.entity.moveVel.set(0, 0, 0); it.entity.moveDelta.set(0, 0, 0); }
     if (this.editing) { if (it.mv) this.makeFx(it); else this.dropFx(it); }
+  }
+
+  // staff flying in a map see its invisible blocks faintly, like in the map maker
+  setReveal(on) {
+    if (this.reveal === !!on) return;
+    this.reveal = !!on;
+    for (const it of this.items) if (it.kind === 'shape') this.applyLook(it);
   }
 
   get maxSpeed() { return this.items.reduce((v, it) => (it.mv ? Math.max(v, it.sp) : v), 0); }
@@ -834,7 +885,7 @@ function spawnPanel(scene, Cls, name, props, pos, lookAt) {
 // ================================================================= a picture of a map
 // The whole map from above and behind its spawn, drawn once into a canvas (the map's page in the Play
 // menu). Call it from an update: it uses the game's renderer between frames.
-async function mapPicture(engine, data, w, h) {
+async function mapPicture(engine, data, w, h, { shadow = 1024 } = {}) {
   const num = (a, n, d) => (Array.isArray(a) && a.length === n && a.every(Number.isFinite) ? a : d);
   const scene = new THREE.Scene(), trash = [], keep = (x) => { trash.push(x); return x; };
   const geos = {
@@ -854,7 +905,7 @@ async function mapPicture(engine, data, w, h) {
   }
   const made = {}, geo = (t) => (made[t] ||= keep(geos[t]()));
   for (const { t, o, list } of groups.values()) {
-    const im = keep(new THREE.InstancedMesh(geo(t), keep(new THREE.MeshStandardMaterial({ roughness: 0.9, transparent: o < 1, opacity: o, depthWrite: o === 1 })), list.length));
+    const im = keep(new THREE.InstancedMesh(geo(t), keep(concreteMaterial(new THREE.MeshStandardMaterial({ roughness: 0.9, transparent: o < 1, opacity: o, depthWrite: o === 1 }))), list.length));
     list.forEach(([m, c], i) => { im.setMatrixAt(i, m); im.setColorAt(i, new THREE.Color(c)); });
     im.castShadow = o > 0.6; im.receiveShadow = true; im.frustumCulled = false;
     scene.add(im);
@@ -891,7 +942,7 @@ async function mapPicture(engine, data, w, h) {
   scene.add(new THREE.HemisphereLight('#d4e8ff', '#5d6b45', 1.3));
   const sun = new THREE.DirectionalLight('#fff4e0', 2.6);
   sun.position.copy(at).addScaledVector(right, -r3d * 0.9).addScaledVector(UP, r3d * 1.6).addScaledVector(dir, r3d * 0.5); sun.target.position.copy(at);
-  sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024); sun.shadow.normalBias = r3d * 0.004;
+  sun.castShadow = true; sun.shadow.mapSize.set(shadow, shadow); sun.shadow.normalBias = r3d * 0.004;
   Object.assign(sun.shadow.camera, { left: -r3d, right: r3d, top: r3d, bottom: -r3d, near: 0.01, far: r3d * 4 }); sun.shadow.camera.updateProjectionMatrix();
   scene.add(sun, sun.target);
   const sky = document.createElement('canvas'); sky.width = 4; sky.height = 128;
@@ -918,8 +969,14 @@ async function mapPicture(engine, data, w, h) {
 }
 
 // ================================================================= Map Browser
-// PLAY: every published map; pressing one opens its page (a picture of it, your best time, who made
-// it, Play and Report). CREATE: your maps, saved on this device and published, with New map.
+// PLAY: one page that scrolls: a featured map at the top (a staff pick, its picture slowly moving),
+// then Playing now, Staff Picks, Recently played, New and Most played. Each tile has a picture of
+// the map, how many times it was played and who is in it now. Pressing one opens its page (a picture
+// of it, your best time, who made it, Play and Report; staff can make it a staff pick there).
+// CREATE: your maps, saved on this device and published, with New map.
+const HERO_H = 80, HERO_PIC = 132;              // the featured map (layout units) and its picture's width
+const THUMBS = new Map();                        // pictures of maps: key -> canvas (null: being made, or none)
+const SCENES_SEEN = new Map();                   // map id -> its scene (for the pictures)
 export class MapBrowser extends TouchPanel {
   static category = 'Speedrun';
   static allowMultiple = false;
@@ -931,7 +988,7 @@ export class MapBrowser extends TouchPanel {
   };
 
   onAttach() {
-    this.view = 'all'; this.sort = 'popular'; this.maps = []; this.mine = []; this.saved = []; this.scroll = 0; this.scrollTarget = 0;
+    this.view = 'all'; this.cat = null; this.catScroll = 0; this.maps = []; this.picks = []; this.heroIdx = 0; this.heroT = performance.now(); this.mine = []; this.saved = []; this.scroll = 0; this.scrollTarget = 0;
     this.page = null;   // the map whose page is open
     this.status = ''; this.loading = false; this.confirm = null; this.busy = false; this.counts = {};
     super.onAttach();
@@ -969,6 +1026,7 @@ export class MapBrowser extends TouchPanel {
     if (menu && this.openFromMenu) { menu.enabled = false; menu.mesh.visible = false; menu.reticle.visible = false; }
     this.open = true;
     this.view = view;
+    this.cat = null;
     this.scroll = this.scrollTarget = 0;
     this.confirm = null; this.page = null;
     this.mesh.visible = true;
@@ -981,6 +1039,7 @@ export class MapBrowser extends TouchPanel {
   hide() {
     const menu = this.menuScreen;
     this.open = false;
+    if (this.hero3d) this.hero3d.mesh.visible = false;
     this.mesh.visible = false;
     this.reticle.visible = false;
     if (menu) { menu.enabled = true; menu.mesh.visible = true; menu.handLock = [true, true]; menu._poked = [true, true]; menu.loading = false; menu.draw(); }
@@ -996,6 +1055,13 @@ export class MapBrowser extends TouchPanel {
     // VR: either thumbstick scrolls while you stand at the browser
     const p = this.findPlayer();
     if (this.page) this.updatePage();
+    this.updatePictures(p);
+    // the featured map changes every 7 seconds
+    if (this.view === 'all' && !this.cat && !this.page && !this.confirm && this.featured.length > 1 && performance.now() - this.heroT > 7000) {
+      this.heroT = performance.now(); this.heroIdx = (this.heroIdx + 1) % this.featured.length;
+      this.layout(); this.draw();
+    }
+    this.updateHero();
     if (p?.vr && !this.confirm && !this.page) {
       const head = this.toLocal(p.headPosition());
       if (head.z > 0 && head.z < 3 && Math.abs(head.x) < this.width) {
@@ -1014,18 +1080,59 @@ export class MapBrowser extends TouchPanel {
   }
 
   // ---------------------------------------------------------------- the scrolling list
-  get listTop() { return 40; }
+  get listTop() { return this.view === 'all' ? 36 : 40; }
   get listBottom() { return this.canvas.height - 12 - 26; }
   get grid() {   // the Play view: square tiles
     const W = this.canvas.width, listW = W - 24 - 12, gap = 6;
     const cols = Math.max(2, Math.round((listW + gap) / 58));
-    return { cols, gap, size: (listW - gap * (cols - 1)) / cols };
+    const size = (listW - gap * (cols - 1)) / cols;
+    return { cols, gap, size, tall: Math.round(size * 1.2) };
   }
   get contentHeight() {
     const n = this.list.length;
     if (!n) return 0;
-    if (this.view === 'all') { const g = this.grid; return Math.ceil(n / g.cols) * (g.size + g.gap) - g.gap; }
+    if (this.view === 'all') return this.plan.height;
     return n * 37 - 5;
+  }
+
+  // ---------------------------------------------------------------- the Play page's parts
+  get picked() { return new Set(this.picks || []); }
+  // the featured map: the staff picks in turn (none yet: the three most played)
+  get featured() {
+    const by = new Map(this.maps.map((m) => [m.id, m])), picks = (this.picks || []).map((id) => by.get(id)).filter(Boolean);
+    return picks.length ? picks : this.maps.slice(0, 3);
+  }
+  get featuredMap() { const f = this.featured; return f.length ? f[this.heroIdx % f.length] : null; }
+  live(m) { return this.counts?.[m.id] || 0; }
+  get sections() {
+    const maps = this.maps, by = new Map(maps.map((m) => [m.id, m])), cols = this.grid.cols, out = [];
+    const now = maps.filter((m) => this.live(m)).sort((a, b) => this.live(b) - this.live(a));
+    const picks = (this.picks || []).map((id) => by.get(id)).filter(Boolean);
+    const recent = playedMaps().map((id) => by.get(id)).filter(Boolean);
+    const fresh = [...maps].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    if (picks.length) out.push({ key: 'picks', title: 'Staff Picks', icon: 'star', all: picks });
+    if (recent.length) out.push({ key: 'recent', title: 'Recently played', icon: 'clock', all: recent });
+    if (now.length) out.push({ key: 'now', title: 'Playing now', icon: 'person', all: now });
+    if (maps.length > cols) out.push({ key: 'new', title: 'New', icon: 'plus', all: fresh });
+    out.push({ key: 'all', title: 'Most played', icon: 'trophy', all: [...maps].sort((a, b) => (Number(b.plays) || 0) - (Number(a.plays) || 0) || this.live(b) - this.live(a)) });
+    // two rows each; a section with more opens on its own to show the rest
+    for (const s of out) { s.more = s.all.length > cols * 2; s.maps = this.cat === s.key ? s.all : s.all.slice(0, cols * 2); }
+    return this.cat ? out.filter((s) => s.key === this.cat) : out;
+  }
+  get catSection() { return this.cat ? this.sections[0] || null : null; }
+  // where everything goes, from the top of the list
+  get plan() {
+    const { cols, gap, tall } = this.grid, out = { hero: null, sections: [], height: 0 };
+    if (!this.maps.length) return out;
+    let y = 0;
+    if (this.featuredMap && !this.cat) { out.hero = 0; y = HERO_H + 9; }
+    for (const s of this.sections) {
+      const head = this.cat ? 0 : 15;   // a section on its own has its name at the top of the page
+      out.sections.push({ ...s, y, tiles: y + head, bare: !!this.cat });
+      y += head + Math.ceil(s.maps.length / cols) * (tall + gap) - gap + 9;
+    }
+    out.height = y - 9;
+    return out;
   }
   get maxScroll() { return Math.max(0, this.contentHeight - (this.listBottom - this.listTop)); }
   scrollTo(y, now = false) {
@@ -1060,13 +1167,15 @@ export class MapBrowser extends TouchPanel {
       net.on('directory', () => {
         if (pending) return;
         pending = true;
-        setTimeout(() => { pending = false; this.counts = net.mapCounts(); if (this.view === 'all') { this.order(); this.layout(); } this.draw(); }, 300);
+        setTimeout(() => { pending = false; this.counts = net.mapCounts(); if (this.view === 'all') this.layout(); this.draw(); }, 300);
       }),
       net.on('status', () => this.draw()),
     ];
   }
 
-  onDetach() { this.page = null; this.ship?.dispose(); for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
+  onDetach() {
+    if (this.hero3d) { const h = this.hero3d; h.mesh.removeFromParent(); h.mesh.geometry.dispose(); h.mat.dispose(); h.alpha.dispose(); h.tex?.dispose(); this.hero3d = null; }
+    this.page = null; this.ship?.dispose(); for (const off of this._offs || []) off(); window.removeEventListener('menu-button', this._onMenu); window.removeEventListener('wheel', this._onWheel); super.onDetach(); }
 
   async fetch() {
     this.saved = LocalMaps.all();
@@ -1078,7 +1187,16 @@ export class MapBrowser extends TouchPanel {
         this.mine = (await this.engine.cloud.rpc('list_my_maps', { p_player: this.engine.profile.id })) || [];
         this.crews = (await crews) || [];
       }
-      else this.maps = (await this.engine.cloud.rpc('list_maps', { p_sort: this.sort, p_limit: 100, p_offset: 0 })) || [];
+      else {
+        try {
+          const r = await this.engine.cloud.rpc('browse_maps');
+          this.maps = r?.maps || []; this.picks = r?.picks || [];
+        } catch (err) {   // an older database: no plays or staff picks yet
+          if (!/browse_maps/.test(err.message)) throw err;
+          this.maps = ((await this.engine.cloud.rpc('list_maps', { p_sort: 'popular', p_limit: 100, p_offset: 0 })) || []).map((m) => ({ ...m, plays: Number(m.runners) || 0 }));
+          this.picks = [];
+        }
+      }
     } catch (err) {
       this.status = `Couldn't load maps: ${err.message}`;
     }
@@ -1106,15 +1224,84 @@ export class MapBrowser extends TouchPanel {
     return out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
   }
 
-  order() {
-    const n = (m) => this.counts?.[m.id] || 0;
-    if (this.view === 'all' && this.sort === 'popular') this.maps.sort((a, b) => n(b) - n(a) || Number(b.runners) - Number(a.runners) || (a.created_at < b.created_at ? 1 : -1));
+  order() {}
+
+  // ---------------------------------------------------------------- pictures of the maps
+  // Drawn one at a time as they come into view (the featured map's first), and kept while the game runs.
+  thumbKey(m, hero) { return `${m.id}:${m.shapes ?? ''}${hero ? ':hero' : ''}`; }
+  updatePictures(p) {
+    if (this._picBusy || this.view !== 'all' || this.page || this.confirm || !this.maps.length) return;
+    if (performance.now() < (this._picAt || 0)) return;
+    const want = [], f = this.cat ? null : this.featuredMap;
+    if (f) want.push({ map: f, hero: true });
+    for (const e of this.elements) if (e.tile && e.map) want.push({ map: e.map });
+    const todo = want.filter((w) => !THUMBS.has(this.thumbKey(w.map, w.hero)));
+    if (!todo.length) return;
+    // the maps themselves first, a few at a time
+    const need = [...new Set(todo.map((w) => w.map.id))].filter((id) => !SCENES_SEEN.has(id)).slice(0, 12);
+    if (need.length) {
+      this._picBusy = true;
+      this.engine.cloud.rpc('map_scenes', { p_ids: need })
+        .then((rows) => { for (const x of rows || []) if (x?.id) SCENES_SEEN.set(x.id, x.scene || null); for (const id of need) if (!SCENES_SEEN.has(id)) SCENES_SEEN.set(id, null); })
+        .catch((err) => { console.warn('Map pictures:', err.message); this._picAt = performance.now() + 15000; })
+        .finally(() => { this._picBusy = false; });
+      return;
+    }
+    const w = todo[0], key = this.thumbKey(w.map, w.hero), scene = SCENES_SEEN.get(w.map.id);
+    THUMBS.set(key, null);
+    if (!scene) return;
+    const { size } = this.grid, [pw, ph] = w.hero ? [HERO_PIC * 3, (HERO_H - 8) * 3] : [Math.round(size * 3.2), Math.round(size * 0.62 * 3.2)];
+    this._picBusy = true;
+    const { testMs, ...map } = scene;
+    mapPicture(this.engine, map, pw, ph, { shadow: w.hero ? 1024 : 512 })
+      .then((c) => { THUMBS.set(key, c); if (this.open && this.view === 'all' && !this.page) this.draw(); })
+      .catch((err) => console.warn('Map picture:', err.message))
+      .finally(() => { this._picBusy = false; this._picAt = performance.now() + (p?.vr ? 220 : 60); });
   }
+
+  // The featured map's picture is its own little screen over the panel, so it can drift slowly
+  // without redrawing the panel.
+  updateHero() {
+    const f = this.featuredMap, r = this.heroPic, pic = f && THUMBS.get(this.thumbKey(f, true));
+    const show = this.open && this.view === 'all' && !this.cat && !this.page && !this.confirm && r && pic;
+    if (!show) { if (this.hero3d) this.hero3d.mesh.visible = false; return; }
+    const o = this.hero3d || this.makeHero(), key = this.thumbKey(f, true);
+    if (o.key !== key) {
+      o.tex?.dispose();
+      o.tex = new THREE.CanvasTexture(pic); o.tex.colorSpace = THREE.SRGBColorSpace; o.tex.anisotropy = 4;
+      o.mat.map = o.tex; o.mat.needsUpdate = true; o.key = key; o.born = performance.now();
+    }
+    const [x, y, w, h] = r, top = this.listTop, bottom = this.listBottom, y0 = Math.max(y, top), y1 = Math.min(y + h, bottom);
+    if (y1 - y0 < 1) { o.mesh.visible = false; return; }
+    const CW = this.canvas.width, CH = this.canvas.height;
+    o.mesh.position.set(((x + w / 2) / CW - 0.5) * this.width, (0.5 - (y0 + y1) / 2 / CH) * this.height, 0.003);
+    o.mesh.scale.set(w / CW * this.width, (y1 - y0) / CH * this.height, 1);
+    // drift across the picture, cut to the part of it that's in the list
+    const fy0 = (y0 - y) / h, fy1 = (y1 - y) / h, z = 0.84, t = performance.now() / 1000;
+    const ox = (1 - z) * (0.5 + 0.5 * Math.sin(t * 0.21)), oy = (1 - z) * (0.5 + 0.4 * Math.sin(t * 0.16 + 1.3));
+    o.tex.repeat.set(z, z * (fy1 - fy0)); o.tex.offset.set(ox, oy + z * (1 - fy1));
+    o.alpha.repeat.set(1, fy1 - fy0); o.alpha.offset.set(0, 1 - fy1);
+    o.mat.opacity = Math.min(1, (performance.now() - o.born) / 450);
+    o.mesh.visible = true;
+  }
+  makeHero() {
+    const a = document.createElement('canvas'); a.width = HERO_PIC * 2; a.height = (HERO_H - 8) * 2;
+    const g = a.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, a.width, a.height);
+    g.fillStyle = '#fff'; g.beginPath(); g.roundRect(0, 0, a.width, a.height, 14); g.fill();
+    const alpha = new THREE.CanvasTexture(a);
+    const mat = new THREE.MeshBasicMaterial({ toneMapped: false, fog: false, transparent: true, alphaMap: alpha, depthWrite: false, opacity: 0 });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+    mesh.renderOrder = 1; mesh.visible = false;
+    this.object.add(mesh);
+    return (this.hero3d = { mesh, mat, alpha, tex: null, key: null, born: 0 });
+  }
+
+  playNow(m) { pickMap({ id: m.id, title: m.title, author: m.author }); this.go(SCENES.play); }
 
 
   // ---------------------------------------------------------------- one map's page
   openPage(map) {
-    const pg = (this.page = { map, info: null, error: '', pic: null, drawing: false, stage: null, first: 0, reported: false, sending: false, note: '' });
+    const pg = (this.page = { map, info: null, error: '', pic: null, drawing: false, stage: null, first: 0, reported: false, sending: false, note: '', picked: this.picked.has(map.id), picking: false, pickNote: '' });
     this.engine.cloud.rpc('map_page', { p_map: map.id, p_player: this.engine.profile.id })
       .then((info) => { if (info) pg.info = info; else pg.error = "This map isn't online anymore"; })
       .catch((err) => { pg.error = `Couldn't load it: ${err.message}`; })
@@ -1152,7 +1339,13 @@ export class MapBrowser extends TouchPanel {
       els.push({ id: 'mknext', icon: 'next', color: GREY, rect: [W - pad - 21, 77, 21, 14], disabled: pg.first + 4 >= n });
     }
     els.push({ id: 'play', label: 'Play', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.15), rect: [pad, by, 180, 32] });
-    els.push({ id: 'pgreport', label: pg.reported ? 'Reported' : 'Report', icon: pg.reported ? 'check' : 'flag', color: GREY, rect: [pad + 188, by, W - pad * 2 - 188, 32], disabled: pg.reported });
+    let rx = pad + 188;
+    if (getMod(this.engine).admin) {   // staff: put it in Staff Picks (or take it out)
+      const pw = (W - pad - rx - 6) / 2;
+      els.push({ id: 'pgpick', label: pg.picking ? '…' : pg.picked ? 'Picked' : 'Pick', icon: pg.picking ? null : 'star', color: pg.picked ? mix(YELLOW, PALETTE.slate, 0.55) : GREY, rect: [rx, by, pw, 32], disabled: pg.picking });
+      rx += pw + 6;
+    }
+    els.push({ id: 'pgreport', label: pg.reported ? 'Reported' : 'Report', icon: pg.reported ? 'check' : 'flag', color: GREY, rect: [rx, by, W - pad - rx, 32], disabled: pg.reported });
   }
 
   drawPage(ctx, W, H) {
@@ -1175,6 +1368,8 @@ export class MapBrowser extends TouchPanel {
       // who made it
       const list = this.makers;
       this.caption('Made by', x, 84);
+      if (pg.pickNote) this.text(pg.pickNote, x, H - pad - 38, { size: 3.8, weight: 600, color: '#ff8a8f', maxWidth: w });
+      else if (pg.picked) { drawIcon(ctx, 'star', x + 3.5, H - pad - 38, 6); this.text('Staff pick', x + 9, H - pad - 38, { size: 4, weight: 700, color: YELLOW }); }
       list.slice(pg.first, pg.first + 4).forEach((m, i) => {
         const y = 94 + i * 20;
         ctx.fillStyle = 'rgba(255,255,255,0.045)'; roundRect(ctx, x, y, w, 18.5, 5); ctx.fill();
@@ -1185,6 +1380,19 @@ export class MapBrowser extends TouchPanel {
       });
     }
     for (const e of this.elements) this.drawButton(e, { disabled: e.disabled });
+  }
+
+  async togglePick() {
+    const pg = this.page;
+    if (!pg || pg.picking) return;
+    pg.picking = true; pg.pickNote = ''; this.refreshPage(pg);
+    try {
+      const on = !!(await getMod(this.engine).rpc('admin_staff_pick', { p_map: pg.map.id, p_on: !pg.picked }));
+      pg.picked = on;
+      this.picks = on ? [pg.map.id, ...this.picks.filter((x) => x !== pg.map.id)] : this.picks.filter((x) => x !== pg.map.id);
+      this.heroIdx = 0;
+    } catch (err) { pg.pickNote = `Couldn't change it: ${err.message}`; }
+    pg.picking = false; this.refreshPage(pg);
   }
 
   async reportMap(reason) {
@@ -1210,26 +1418,34 @@ export class MapBrowser extends TouchPanel {
     }
     // header
     els.push({ id: 'refresh', icon: 'refresh', color: GREY, rect: [W - pad - 22, 11, 22, 20] });
-    if (this.view === 'all') {
-      els.push({ id: 'tab:popular', label: 'Popular', color: GREY, rect: [W - pad - 22 - 6 - 112, 11, 56, 20] });
-      els.push({ id: 'tab:new', label: 'New', color: GREY, rect: [W - pad - 22 - 6 - 56, 11, 56, 20] });
-    } else {
+    if (this.view !== 'all') {
       els.push({ id: 'newmap', label: 'New map', icon: 'plus', color: BLUE, rect: [W - pad - 22 - 6 - 82, 11, 82, 20] });
     }
     // footer
     const fy = H - pad - 20;
-    els.push({ id: 'back', label: 'Menu', icon: 'back', color: GREY, rect: [pad, fy, 64, 20] });
+    if (this.cat && !this.catSection) this.cat = null;   // its maps are gone (no one playing now)
+    els.push({ id: 'back', label: this.cat ? 'Back' : 'Menu', icon: 'back', color: GREY, rect: [pad, fy, 64, 20] });
     // scrollbar (only when there's more than fits)
     const top = this.listTop, listW = W - pad * 2 - 12;
     if (this.maxScroll > 0) els.push({ id: 'scrollbar', drag: true, scrollbar: true, rect: [W - pad - 7, top, 7, this.listBottom - top] });
     // the list, moved up by the scroll
     const y0 = top - this.scroll;
+    this.heroPic = null;
     if (this.view === 'all') {
-      const { cols, gap, size } = this.grid;
-      this.list.forEach((m, i) => {
-        const c = i % cols, r = Math.floor(i / cols);
-        this.place(els, { id: 'map:' + m.id, map: m, tile: true }, [pad + c * (size + gap), y0 + r * (size + gap), size, size]);
-      });
+      const { cols, gap, size, tall } = this.grid, plan = this.plan, f = this.featuredMap;
+      if (plan.hero !== null && f && !this.cat) {
+        const hy = y0 + plan.hero;
+        this.heroPic = [pad + 4, hy + 4, HERO_PIC, HERO_H - 8];
+        this.place(els, { id: 'heroplay', map: f, label: 'Play', icon: 'play', color: mix(GREEN, PALETTE.slate, 0.15) }, [pad + HERO_PIC + 14, hy + HERO_H - 27, 66, 21]);
+        this.place(els, { id: 'map:hero:' + f.id, map: f, hero: true }, [pad, hy, listW, HERO_H]);
+      }
+      for (const s of plan.sections) {
+        if (!s.bare) this.place(els, { id: 'sec:' + s.key, section: s, button: s.more }, [pad, y0 + s.y, listW, 13]);
+        s.maps.forEach((m, i) => {
+          const c = i % cols, r = Math.floor(i / cols);
+          this.place(els, { id: `map:${s.key}:${m.id}`, map: m, tile: true }, [pad + c * (size + gap), y0 + s.tiles + r * (tall + gap), size, tall]);
+        });
+      }
     } else {
       const rh = 32;
       this.list.forEach((m, i) => {
@@ -1246,18 +1462,23 @@ export class MapBrowser extends TouchPanel {
   drawContent(ctx, W, H) {
     if (this.page) { this.drawPage(ctx, W, H); return; }
     const pad = 12;
-    const title = this.view === 'mine' ? 'My maps' : 'Maps';
+    const cat = this.view === 'all' ? this.catSection : null;
+    const title = this.view === 'mine' ? 'My maps' : cat ? cat.title : 'Play';
     const tw = this.text(title, pad, 21, { size: 9, weight: 700 });
     if (this.view === 'mine') {   // what the two symbols mean
       let x = pad + tw + 10;
       x += this.statusIcon(x + 5, 21.5, true, 4.5) + 3; x += this.text('Published', x + 7, 21.5, { size: 4.2, weight: 500, color: LIGHT }) + 15;
       this.statusIcon(x + 5, 21.5, false, 4.5); this.text(`Only on this ${DEVICE}`, x + 13, 21.5, { size: 4.2, weight: 500, color: LIGHT });
     }
-    if (this.view === 'all') {
+    if (cat) {
+      const note = cat.key === 'picks' ? 'chosen by staff' : cat.key === 'recent' ? `on this ${DEVICE}` : cat.key === 'new' ? 'newest first' : cat.key === 'all' ? 'most played first' : '';
+      this.text(`${cat.all.length} ${cat.all.length === 1 ? 'map' : 'maps'}${note ? '  ·  ' + note : ''}`, pad + tw + 9, 21.5, { size: 4.6, weight: 500, color: LIGHT });
+    } else if (this.view === 'all') {
       const online = Object.values(this.counts || {}).reduce((a, b) => a + b, 0);
       const sub = this.net?.status === 'online' ? `${online} playing now` : this.net?.status === 'connecting' ? 'Connecting…' : 'Offline';
       if (online > 0) { ctx.beginPath(); ctx.arc(pad + tw + 10, 21, 2.2, 0, Math.PI * 2); ctx.fillStyle = GREEN; ctx.fill(); }
-      this.text(sub, pad + tw + (online > 0 ? 16 : 9), 21.5, { size: 4.6, weight: 500, color: LIGHT });
+      this.text(sub, pad + tw + (online > 0 ? 16 : 9), 21.5, { size: 4.6, weight: 500, color: online > 0 ? '#7dffb8' : LIGHT });
+      if (this.maps.length) this.text(`${this.maps.length} ${this.maps.length === 1 ? 'map' : 'maps'}`, W - pad - 28, 21.5, { size: 4.4, weight: 500, align: 'right', color: LIGHT });
     }
 
     // the list, cut off above and below (rows first, then the buttons on them)
@@ -1271,21 +1492,23 @@ export class MapBrowser extends TouchPanel {
       const full = { ...e, rect: [e.full[0], e.full[1] - off, e.full[2], e.full[3]] };
       if (e.id.startsWith('srow:')) this.drawSavedRow(full);
     }
-    for (const e of this.elements) {
+    const under = (e) => (e.hero || e.id.startsWith('srow:') ? 0 : 1);
+    for (const e of [...this.elements].sort((a, b) => under(a) - under(b))) {
       if (!e.full || e.id.startsWith('srow:')) continue;
       const full = { ...e, rect: [e.full[0], e.full[1] - off, e.full[2], e.full[3]] };
       if (e.tile) this.drawMapTile(full);
+      else if (e.hero) this.drawHero(full);
+      else if (e.section) this.drawSection(full);
       else this.drawButton(full, { disabled: e.disabled });
     }
     ctx.restore();
     for (const e of this.elements) {
       if (e.full) continue;
       if (e.scrollbar) { this.drawScrollbar(e); continue; }
-      if (e.id.startsWith('tab:')) { const on = this.sort === e.id.slice(4); this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.12) : GREY }); continue; }
       this.drawButton(e, { disabled: e.disabled });
     }
     // how many
-    if (!this.confirm && this.list.length) this.text(`${this.list.length} ${this.list.length === 1 ? 'map' : 'maps'}`, W - pad, H - pad - 10, { size: 4.4, align: 'right', color: LIGHT, weight: 500 });
+    if (!this.confirm && this.list.length && this.view !== 'all') this.text(`${this.list.length} ${this.list.length === 1 ? 'map' : 'maps'}`, W - pad, H - pad - 10, { size: 4.4, align: 'right', color: LIGHT, weight: 500 });
 
     // empty / loading / error
     if (!this.confirm && !this.list.length) {
@@ -1301,40 +1524,120 @@ export class MapBrowser extends TouchPanel {
     if (this.confirm) this.drawConfirm(ctx, W, H);
   }
 
-  // A map as a square tile: a coloured top with its best time and players now, then its name
-  // (shrunk and wrapped onto two lines to fit) and who made it.
+  // a map's own colour (from its id), for while its picture is being drawn
+  mapHue(m) { let hash = 0; for (const ch of String(m.id)) hash = (hash * 31 + ch.charCodeAt(0)) | 0; return Math.round(Math.abs(hash) * 137.508) % 360; }
+
+  // a picture of the map in a box (cut to fill it), or its colour until the picture is ready
+  drawPicture(m, x, y, w, h, r, hero, hot) {
+    const { ctx } = this, pic = THUMBS.get(this.thumbKey(m, hero));
+    ctx.save(); roundRect(ctx, x, y, w, h, r, 0); ctx.clip();
+    if (pic) {
+      const k = Math.max(w / pic.width, h / pic.height), dw = pic.width * k, dh = pic.height * k;
+      ctx.drawImage(pic, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+      if (hot) { ctx.fillStyle = 'rgba(255,255,255,0.1)'; ctx.fillRect(x, y, w, h); }
+    } else {
+      const hue = this.mapHue(m), g = ctx.createLinearGradient(0, y, 0, y + h);
+      g.addColorStop(0, `hsl(${hue}, 50%, ${hot ? 50 : 44}%)`); g.addColorStop(1, `hsl(${hue}, 45%, ${hot ? 34 : 28}%)`);
+      ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+      drawIcon(ctx, 'map', x + w / 2, y + h / 2, Math.min(w, h) * 0.38, null, 0.35);
+    }
+    ctx.restore();
+  }
+  // a little dark pill on a picture: an icon and a number
+  pill(x, y, icon, str, color, right = false) {
+    const { ctx } = this, s = 3.3, tw = PixelFont.measure(str, s / PixelFont.CAP, 700), w = tw + 11.5;
+    const px = right ? x - w : x;
+    ctx.fillStyle = 'rgba(8,10,14,0.72)'; roundRect(ctx, px, y - 4.6, w, 9.2, 4.6, 0); ctx.fill();
+    drawIcon(ctx, icon, px + 5, y, 5);
+    this.text(str, px + 9, y, { size: s, weight: 700, color });
+    return w;
+  }
+
+  // A map as a tile: its picture, with how many times it was played, who is in it now and a star if
+  // staff picked it, then its name (shrunk and wrapped onto two lines to fit) and who made it.
   drawMapTile(e) {
     const [x, y, w, h] = e.rect, m = e.map, { ctx } = this;
-    const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
-    this.box(x, y, w, h, { fill: flash ? tone(PALETTE.slate, 0.16) : hot ? tone(PALETTE.slate, 0.08) : PALETTE.slate, edge: hot ? PALETTE.white : PALETTE.ink, radius: 8 });
-    // the top: a colour of its own (from its id)
-    let hash = 0; for (const ch of String(m.id)) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
-    const hue = Math.round(Math.abs(hash) * 137.508) % 360, bh = Math.round(h * 0.34);
-    ctx.fillStyle = `hsl(${hue}, 48%, ${hot ? 46 : 40}%)`;
-    roundRect(ctx, x + 3, y + 3, w - 6, bh, 6); ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.14)'; roundRect(ctx, x + 3, y + 3, w - 6, bh * 0.4, 6, 0); ctx.fill();
-    // best time (top left) and players in it now (top right)
-    const ty = y + 3 + bh / 2;
-    drawIcon(ctx, 'clock', x + 9.5, ty, 6);
-    this.text(m.best_ms ? formatTime(m.best_ms) : '—', x + 14.5, ty, { size: 3.3, weight: 700, maxWidth: w - 36 });
-    const n = this.counts?.[m.id] || 0;
-    if (n) {
-      const pw = 17, px = x + w - 5 - pw;
-      ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, px, ty - 5, pw, 10, 5, 0); ctx.fill();
-      drawIcon(ctx, 'person', px + 5.5, ty, 5.5);
-      this.text(String(n), px + 10, ty, { size: 3.3, weight: 700, color: '#7dffb8' });
+    const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now(), pick = this.picked.has(m.id);
+    this.box(x, y, w, h, { fill: flash ? tone(PALETTE.slate, 0.16) : hot ? tone(PALETTE.slate, 0.08) : PALETTE.slate, edge: hot ? PALETTE.white : pick ? mix(YELLOW, PALETTE.ink, 0.35) : PALETTE.ink, radius: 8 });
+    const ph = Math.round(w * 0.62), px = x + 2.5, py = y + 2.5, pw = w - 5;
+    this.drawPicture(m, px, py, pw, ph, 6, false, hot);
+    // on the picture: played (bottom left), playing now (top right), staff pick or new (top left)
+    this.pill(px + 2, py + ph - 6.5, 'play', shortCount(Number(m.plays) || 0), PALETTE.white);
+    const n = this.live(m);
+    if (n) this.pill(px + pw - 2, py + 6.5, 'person', String(n), '#7dffb8', true);
+    if (pick) {
+      ctx.beginPath(); ctx.arc(px + 6.5, py + 6.5, 5, 0, Math.PI * 2); ctx.fillStyle = 'rgba(8,10,14,0.72)'; ctx.fill();
+      drawIcon(ctx, 'star', px + 6.5, py + 6.5, 6);
+    } else if (Date.now() - Date.parse(m.created_at || 0) < 3 * 86400e3) {
+      ctx.fillStyle = mix(BLUE, '#000000', 0.1); roundRect(ctx, px + 2, py + 2, 16, 8, 4, 0); ctx.fill();
+      this.text('NEW', px + 10, py + 6, { size: 2.9, weight: 700, align: 'center' });
     }
     // the name, as big as fits on two lines
-    const area = { w: w - 8, top: y + bh + 5, bottom: y + h - 11 };
-    const fit = this.fitLines(m.title || 'Untitled', area.w, 4.6, 2.8, 2, area.bottom - area.top);
+    const bh = ph;
+    const area = { w: w - 8, top: y + bh + 6, bottom: y + h - 10 };
+    const fit = this.fitLines(m.title || 'Untitled', area.w, 4.4, 2.8, 2, area.bottom - area.top);
     const lh = fit.size * 1.5, cy = (area.top + area.bottom) / 2 - (fit.lines.length - 1) * lh / 2;
     fit.lines.forEach((t, i) => this.text(t, x + w / 2, cy + i * lh, { size: fit.size, weight: 700, align: 'center' }));
     // who made it
-    const by = y + h - 7;
+    const by = y + h - 6;
     const aw = PixelFont.measure(m.author || 'someone', 3 / PixelFont.CAP, 500);
     const bw = Math.min(aw, w - 16);
     ctx.beginPath(); ctx.arc(x + w / 2 - bw / 2 - 3, by, 1.5, 0, Math.PI * 2); ctx.fillStyle = m.author_color || LIGHT; ctx.fill();
     this.text(m.author || 'someone', x + w / 2 + 1.5, by, { size: 3, weight: 500, align: 'center', color: LIGHT, maxWidth: w - 14 });
+  }
+
+  // the featured map: big, with its picture drifting (its own screen, see updateHero), who made it,
+  // its plays, who's in it, and Play
+  drawHero(e) {
+    const [x, y, w, h] = e.rect, m = e.map, { ctx } = this, pick = this.picked.has(m.id);
+    const hot = this.hover === e.id;
+    const g = ctx.createLinearGradient(x, y, x + w, y + h);
+    g.addColorStop(0, tone(PALETTE.slate, hot ? 0.1 : 0.05)); g.addColorStop(1, mix(PALETTE.slate, `hsl(${this.mapHue(m)}, 45%, 30%)`, 0.35));
+    ctx.fillStyle = g; roundRect(ctx, x, y, w, h, 9); ctx.fill();
+    ctx.strokeStyle = pick ? mix(YELLOW, PALETTE.slate, 0.35) : hot ? PALETTE.white : 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1.2; roundRect(ctx, x + 0.6, y + 0.6, w - 1.2, h - 1.2, 8.5); ctx.stroke();
+    this.drawPicture(m, x + 4, y + 4, HERO_PIC, h - 8, 7, true, false);   // under the moving picture (seen while it loads)
+    const tx = x + HERO_PIC + 14, tw = x + w - 8 - tx;
+    const tag = pick ? 'Staff pick' : 'Most played';
+    drawIcon(ctx, pick ? 'star' : 'trophy', tx + 3, y + 11, 6.5);
+    this.text(tag.toUpperCase(), tx + 9, y + 11.2, { size: 3.8, weight: 700, color: pick ? YELLOW : '#ffb347', tracking: 0.5 });
+    const fit = this.fitLines(m.title || 'Untitled', tw, 8, 5, 2, 22);
+    const lh = fit.size * 1.3;
+    fit.lines.forEach((t, i) => this.text(t, tx, y + 24 + i * lh, { size: fit.size, weight: 700, maxWidth: tw }));
+    const ay = y + 24 + (fit.lines.length - 1) * lh + fit.size + 3.5;
+    ctx.beginPath(); ctx.arc(tx + 2, ay, 1.8, 0, Math.PI * 2); ctx.fillStyle = m.author_color || LIGHT; ctx.fill();
+    this.text(`by ${m.author || 'someone'}`, tx + 6, ay, { size: 4.2, weight: 600, color: LIGHT, maxWidth: tw - 6 });
+    // played, and who's in it now
+    const sy = y + h - 16.5, plays = Number(m.plays) || 0, n = this.live(m);
+    let sx = tx + 74;
+    drawIcon(ctx, 'play', sx + 3, sy, 5.5); sx += this.text(`${shortCount(plays)} ${plays === 1 ? 'play' : 'plays'}`, sx + 8, sy, { size: 4, weight: 700 }) + 14;
+    if (n) {
+      ctx.beginPath(); ctx.arc(sx + 2, sy, 2, 0, Math.PI * 2); ctx.fillStyle = GREEN; ctx.fill();
+      this.text(`${n} playing`, sx + 6, sy, { size: 4, weight: 700, color: '#7dffb8', maxWidth: x + w - 8 - sx - 6 });
+    }
+    // which one of the featured maps this is
+    const f = this.featured;
+    if (f.length > 1) {
+      const i0 = this.heroIdx % f.length;
+      f.forEach((_, i) => { ctx.beginPath(); ctx.arc(x + w - 8 - (f.length - 1 - i) * 5.5, y + 10, i === i0 ? 1.8 : 1.3, 0, Math.PI * 2); ctx.fillStyle = i === i0 ? PALETTE.white : 'rgba(255,255,255,0.3)'; ctx.fill(); });
+    }
+  }
+
+  // a heading over a part of the Play page
+  drawSection(e) {
+    const [x, y] = e.rect, s = e.section, { ctx } = this;
+    drawIcon(ctx, s.icon, x + 4, y + 6.5, 7);
+    const tw = this.text(s.title, x + 11, y + 6.8, { size: 5.6, weight: 700 });
+    if (s.key === 'now') { ctx.beginPath(); ctx.arc(x + 11 + tw + 5, y + 6.5, 2, 0, Math.PI * 2); ctx.fillStyle = GREEN; ctx.fill(); }
+    const right = x + e.rect[2];
+    if (s.more) {   // the whole header opens the section; this shows that it does
+      const str = `See all ${s.all.length}`, sz = 3.9, w = PixelFont.measure(str, sz / PixelFont.CAP, 700) + 21;
+      ctx.fillStyle = 'rgba(255,255,255,0.1)'; roundRect(ctx, right - w, y + 0.5, w, 12, 6, 0); ctx.fill();
+      this.text(str, right - w + 6, y + 6.8, { size: sz, weight: 700 });
+      drawIcon(ctx, 'next', right - 7.5, y + 6.5, 5);
+      return;
+    }
+    const note = s.key === 'all' ? `${s.all.length} ${s.all.length === 1 ? 'map' : 'maps'}` : s.key === 'picks' ? 'chosen by staff' : s.key === 'recent' ? `on this ${DEVICE}` : '';
+    if (note) this.text(note, right, y + 7, { size: 3.8, weight: 500, align: 'right', color: LIGHT });
   }
 
   // Wrap text into at most maxLines lines of width maxW, as big as fits (between max and min size).
@@ -1428,9 +1731,10 @@ export class MapBrowser extends TouchPanel {
 
   onPress(e) {
     const id = e.id;
-    if (id.startsWith('tab:')) { this.sort = id.slice(4); this.scroll = this.scrollTarget = 0; this.fetch(); return; }
     if (id === 'refresh') { this.fetch(); return; }
+    if (id === 'back' && this.cat) { this.cat = null; this.layout(); this.scrollTo(this.catScroll, true); return; }
     if (id === 'back') { if (this.openFromMenu) this.hide(); else this.go(SCENES.menu); }
+    else if (id.startsWith('sec:') && e.section?.more && !this.cat) { this.catScroll = this.scrollTarget; this.cat = e.section.key; this.layout(); this.scrollTo(0, true); return; }
     else if (id === 'newmap') this.openMaker({ mode: 'new' });
     else if (id.startsWith('edit:')) this.openMaker({ mode: 'edit', id: e.map.id, title: e.map.title });
     else if (id.startsWith('open:')) this.openMaker(e.local.crewOnly ? { mode: 'crew', id: e.local.crew.id } : e.local.remote ? { mode: 'edit', id: e.local.publishedId, title: e.local.title } : { mode: 'local', localId: e.local.id });
@@ -1439,7 +1743,9 @@ export class MapBrowser extends TouchPanel {
     else if (id.startsWith('sdel:')) this.confirm = { kind: e.local.publishedId ? 'online' : e.local.crewOnly ? 'crew' : 'local', id: e.local.publishedId || e.local.id, localId: e.local.remote ? null : e.local.id, crewId: e.local.crew?.role === 'owner' ? e.local.crew.id : e.local.crewId || null, title: e.local.title };
     else if (id === 'cancel') this.confirm = null;
     else if (id === 'reallydelete') this.deleteMap();
+    else if (id === 'heroplay' && e.map) { this.playNow(e.map); return; }
     else if (e.map && id.startsWith('map:')) this.openPage(e.map);
+    else if (id === 'pgpick') this.togglePick();
     // a map's page
     else if (id === 'pgback') { if (this.page.stage) { this.page.stage = null; this.page.note = ''; } else this.page = null; }
     else if (id === 'play') { const m = this.page.map; pickMap({ id: m.id, title: m.title, author: m.author }); this.go(SCENES.play); }
@@ -3515,6 +3821,8 @@ export class SpeedrunMap extends Component {
       this.mod.platSpeed = Math.min(MOVE_MAX, this.world.maxSpeed);
       if (this.world.markers.spawn) this.world.markers.spawn.entity.active = false;
       this.ready = true;
+      rememberPlayed(this.mapId);
+      if (prof?.secret) this.engine.cloud.rpc('map_played', { p_player: prof.id, p_secret: prof.secret, p_map: this.mapId }).catch((err) => console.warn(err.message));
       this.clock = new RunClock(this.world, this.player, (ms, pb, trace) => this.finished(ms, pb, trace));
       if (this.player) { this.player.flyMode = false; this.clock.respawn(); }
       const at = this.joinAt?.pos;
@@ -3769,6 +4077,7 @@ export class SpeedrunMap extends Component {
   // 'fly' keeps you out of walls, 'noclip' goes through them. Runs don't count meanwhile.
   setFly(mode) {
     this.adminFly = mode || null;
+    this.world?.setReveal(!!this.adminFly);
     if (!this.adminFly && this.player) { this.player.flyMode = false; this.player.velocity.set(0, 0, 0); }
     this.say(mode ? (mode === 'noclip' ? 'Noclip fly on' : 'Fly on') : 'Fly off', LIGHT, 1500);
   }
