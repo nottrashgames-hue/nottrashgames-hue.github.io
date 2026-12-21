@@ -2655,6 +2655,14 @@ class Crew {
 
 // ================================================================= the friend pop-up
 // A friend request or an accepted request, at the top of your view for 3 seconds.
+// a coin, for the coins you have (the shop's panels draw the same one)
+function drawCoin(ctx, x, y, r) {
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = '#e5a91d'; ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y - r * 0.08, r * 0.78, 0, Math.PI * 2); ctx.fillStyle = '#ffd75e'; ctx.fill();
+  ctx.fillStyle = '#e5a91d'; ctx.fillRect(x - r * 0.12, y - r * 0.5, r * 0.24, r * 0.9);
+}
+const formatCoins = (n) => (Number(n) || 0).toLocaleString('en-US');
+
 class FriendPopup {
   constructor(player) {
     this.canvas = document.createElement('canvas');
@@ -2677,9 +2685,9 @@ class FriendPopup {
     this.attach();
     const now = performance.now();
     if (this.cur && now < this.cur.until) return;
-    const n = friends?.nextPopup();
+    const n = this.player?.engine?.wardrobe?.takeNote?.() || friends?.nextPopup();
     if (!n) { if (this.cur) { this.cur = null; this.mesh.visible = false; } return; }
-    this.cur = { ...n, until: now + 3000 };
+    this.cur = { ...n, until: now + (n.kind === 'coins' ? 5000 : 3000) };
     this.draw(n);
     this.mesh.visible = true;
   }
@@ -2689,12 +2697,15 @@ class FriendPopup {
     const x = 6, y = 6, w = W - 12, h = H - 12;
     ctx.fillStyle = 'rgba(12,14,18,0.9)'; roundRect(ctx, x, y, w, h, 30); ctx.fill();
     ctx.strokeStyle = n.kind === 'accepted' ? GREEN : n.kind === 'invite' ? BLUE : YELLOW; ctx.lineWidth = 5; roundRect(ctx, x + 2.5, y + 2.5, w - 5, h - 5, 28); ctx.stroke();
-    ctx.beginPath(); ctx.arc(x + 62, H / 2, 30, 0, Math.PI * 2); ctx.fillStyle = n.color || '#ffffff'; ctx.fill();
-    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.stroke();
+    if (n.kind === 'coins') drawCoin(ctx, x + 62, H / 2, 32);
+    else {
+      ctx.beginPath(); ctx.arc(x + 62, H / 2, 30, 0, Math.PI * 2); ctx.fillStyle = n.color || '#ffffff'; ctx.fill();
+      ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.stroke();
+    }
     const tx = x + 118, maxW = w - 140;
     const s1 = Math.min(5.2, PixelFont.fit(n.name || 'Player', maxW, 40, 12, 700));
     PixelFont.draw(ctx, n.name || 'Player', tx, H / 2 - 22, { scale: s1, color: '#ffffff', weight: 700 });
-    const line = n.kind === 'accepted' ? 'accepted your friend request' : n.kind === 'invite' ? `invited you to build ${n.title?.trim() || 'a map'}` : 'sent you a friend request';
+    const line = n.kind === 'coins' ? 'Open the menu to claim 500 coins' : n.kind === 'accepted' ? 'accepted your friend request' : n.kind === 'invite' ? `invited you to build ${n.title?.trim() || 'a map'}` : 'sent you a friend request';
     const s2 = Math.min(3.6, PixelFont.fit(line, maxW, 30, 12, 600));
     PixelFont.draw(ctx, line, tx, H / 2 + 24, { scale: s2, color: n.kind === 'accepted' ? '#9fe8b8' : n.kind === 'invite' ? '#a9cdff' : '#ffe08a', weight: 600 });
     this.tex.needsUpdate = true;
@@ -2870,6 +2881,8 @@ class MapMenu extends TouchPanel {
     if (this.screen === 'map' && o?.clock?.running) key += '|' + Math.floor(o.clock.elapsed / 100);
     if (this.screen === 'admin' || this.view?.type === 'player') key += '|' + Math.floor(now / 1000);
     key += '|' + (this.friends?.version ?? '');
+    const wr = this.engine.wardrobe;
+    if (wr && this.screen === 'home' && !this.view) key += `|${wr.coins}|${wr.canClaim}|${wr.busy}|${wr.error}|${Math.floor(now / 30000)}`;
     if (this.view?.type === 'search') key += '|' + Math.floor(now / 500);
     if (this.photo) { this.photo.update(dt); if (this.view?.type !== 'photo') this.stopPhoto(); else key += '|' + this.photo.frame; }
     if (this.screen === 'notes' && !this.view && this.friends?.unread) this.friends.markRead();
@@ -2899,6 +2912,8 @@ class MapMenu extends TouchPanel {
     els.push({ id: 'close', icon: 'close', color: GREY, rect: [W - pad - 26, 9, 26, 22] });
     if (this.view) this.layoutView(els, W, H, pad);
     else if (this.screen === 'home') {
+      const wr = this.engine.wardrobe;
+      if (wr?.canClaim) els.push({ id: 'claim', label: wr.busy === 'claim' ? 'Claiming…' : 'Claim 500', icon: 'plus', color: GREEN, rect: [W - pad - 26 - 6 - 78, 9, 78, 22], disabled: !!wr.busy });
       const bh = this.owner?.isShip ? 0 : 28;
       this.layoutCards(els, W, bh ? H - bh - 8 : H, pad, this.homePages());
       if (bh) {
@@ -3087,6 +3102,7 @@ class MapMenu extends TouchPanel {
     const title = this.pageTitle();
     if (title) this.text(title, this.elements.some((e) => e.id === 'back') ? pad + 38 : pad + 2, 20.5, { size: 8, weight: 700, maxWidth: W - pad * 2 - 38 - 34 });
     if (this.view) this.drawView(ctx, W, H, pad);
+    else if (this.screen === 'home') this.drawCoins(ctx, W, pad);
     else if (this.screen === 'map') this.drawMap(ctx, W, H, pad);
     else if (this.screen === 'players') this.drawPlayers(ctx, W, H, pad);
     else if (this.screen === 'profile') this.drawProfile(ctx, W, H, pad);
@@ -3112,6 +3128,22 @@ class MapMenu extends TouchPanel {
   }
 
   // the name at the top of the page you're on
+  // your coins at the top of the home page, left of Claim (or how long until you can)
+  drawCoins(ctx, W, pad) {
+    const wr = this.engine.wardrobe;
+    if (!wr || wr.coins === null || wr.coins === undefined) return;
+    const claim = this.elements.find((e) => e.id === 'claim'), right = claim ? claim.rect[0] - 6 : W - pad - 26 - 6;
+    const str = formatCoins(wr.coins), tw = this.text(str, -999, -999, { size: 6, weight: 700 }), w = tw + 21;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, right - w, 10, w, 20, 10); ctx.fill();
+    drawCoin(ctx, right - w + 10, 20, 5.4);
+    this.text(str, right - tw - 6, 20.5, { size: 6, weight: 700, color: '#ffd75e' });
+    if (!claim && wr.claimWait) {
+      const min = Math.max(1, Math.ceil(wr.claimWait / 60)), h = Math.floor(min / 60), m = min % 60;
+      this.text(`+500 in ${h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`}`, right - w - 6, 20.5, { size: 4.2, weight: 500, align: 'right', color: LIGHT });
+    }
+    else if (wr.error && !wr.busy) this.text(wr.error, right - w - 6, 20.5, { size: 4.2, weight: 500, align: 'right', color: '#ff8a8f' });
+  }
+
   pageTitle() {
     const v = this.view;
     if (v) {
@@ -3661,6 +3693,7 @@ class MapMenu extends TouchPanel {
     const o = this.owner, mod = this.mod, id = e.id, v = this.view;
     if (id === 'close') { o?.closeMenu(); return; }
     if (id === 'back' || id === 'cancel') { this.goBack(); return; }
+    if (id === 'claim') { this.engine.wardrobe?.claim(); return; }
     if (id.startsWith('page:')) { this.openPage(id.slice(5)); return; }
     if (this.pressSocial(e)) return;
     if (id.startsWith('sub:')) { this.sub = id.slice(4); this.page = 0; if (this.sub !== 'tools') mod?.loadOverview(); }

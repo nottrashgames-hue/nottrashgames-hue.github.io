@@ -23,6 +23,7 @@ const FLOATS = 13;
 const MIN_FLOATS = 11;   // older builds sent no size
 const NAME_RE = /[^A-Za-z0-9 _.\-]/g;
 const cleanName = (n) => String(n ?? '').replace(NAME_RE, '').replace(/\s+/g, ' ').trim().slice(0, 16) || 'Player';
+const profileKey = (v) => [v?.name || '', v?.color || '', v?.role || '', ...(Array.isArray(v?.items) ? v.items : [])].join('|');
 const cleanColor = (c) => (/^#[0-9a-f]{6}$/i.test(String(c)) ? String(c).toLowerCase() : '#ffffff');
 
 export default class GorillaNetwork extends Component {
@@ -138,9 +139,10 @@ export default class GorillaNetwork extends Component {
   applyProfile(r, prof) {
     const v = this.engine.mod?.peers.get(String(r.id));
     const name = v?.name || prof.name, color = v?.color || prof.color;
-    r.profileKey = name + color + (v?.role || '');
+    r.profileKey = profileKey(v);
     r.avatar.setTint(color);
-    r.avatar.outfit = prof.outfit; r.avatar.role = v?.role || null;   // the crown and the badge need the role the database knows
+    // the crown and the badge need the role the database knows, and the rest what it says they own
+    r.avatar.outfit = prof.outfit; r.avatar.role = v?.role || null; r.avatar.items = Array.isArray(v?.items) ? v.items : null;
     r.entity.name = `${name} (${r.id})`;
     if (r.tag) this.drawTag(r.tag, name);
   }
@@ -271,7 +273,7 @@ export default class GorillaNetwork extends Component {
       r.src.armFit = fit > 0.2 && fit < 3 ? fit : 0;
       const mod = this.engine.mod, peer = String(r.id);
       const v = mod?.peers.get(peer);
-      if (v && r.profileKey !== (v.name || '') + (v.color || '') + (v.role || '')) this.applyProfile(r, this.profiles.get(r.id) || v);
+      if (v && r.profileKey !== profileKey(v)) this.applyProfile(r, this.profiles.get(r.id) || v);
       const hidden = !!mod?.hidden(peer), quiet = hidden || !!mod?.silenced(peer);
       r.entity.object.visible = !hidden;
       if (r.tag) { r.tag.visible = !hidden; r.tag.position.copy(r.src.head).y += this.nameHeight; }
