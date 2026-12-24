@@ -1,0 +1,11 @@
+Block textures, from ambientCG (ambientcg.com), CC0 1.0 (public domain):
+https://creativecommons.org/publicdomain/zero/1.0/
+Made black and white, evened out and shrunk to 512 px, so they can take any colour.
+
+Concrete.jpg      = Concrete046
+Wood.jpg          = Planks021
+DiamondPlate.jpg  = DiamondPlate008C
+Checker.jpg       = Tiles012
+Grass.jpg         = Grass004
+Dirt.jpg          = Ground103
+Stone.jpg         = Rock058

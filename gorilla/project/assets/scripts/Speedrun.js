@@ -176,21 +176,41 @@ function ditherMaterial(color) {
   return m;
 }
 
-// ---------------------------------------------------------------- concrete
-// Every block has the same concrete look under its own colour: a grey detail map (its average is mid
-// grey) multiplies the colour, so the block's colour stays the one picked. It's mapped from the block's
-// own sides and scaled with it, so it doesn't stretch on big blocks and it rides along on moving ones.
-const CONCRETE_PER_M = 0.5;   // the texture repeats every 2 m
-let concreteTex = null;
-function concreteMaterial(m) {
-  if (!concreteTex) {
-    concreteTex = new THREE.TextureLoader().load(assetUrl('assets/textures/Concrete.jpg'));
-    concreteTex.colorSpace = THREE.NoColorSpace;
-    concreteTex.wrapS = concreteTex.wrapT = THREE.RepeatWrapping;
-    concreteTex.anisotropy = 4;
-  }
+// ---------------------------------------------------------------- block textures
+// Every block has a texture under its own colour (concrete unless another one is picked): a black and
+// white picture that lightens and darkens the colour, so the block keeps the colour picked. It's mapped
+// from the block's own sides and scaled with it, so it doesn't stretch on big blocks and it rides along
+// on moving ones. Each is loaded the first time a block uses it.
+// lo / hi: what black and white do to the colour. size: metres before it repeats.
+const TEXTURES = {
+  concrete: { label: 'Concrete', file: 'Concrete.jpg', lo: 0.625, hi: 1.375, size: 2 },
+  wood: { label: 'Wood', file: 'Wood.jpg', lo: 0.5, hi: 1.5, size: 2 },
+  metal: { label: 'Metal', file: 'DiamondPlate.jpg', lo: 0.55, hi: 1.45, size: 2.5 },
+  checker: { label: 'Checker', file: 'Checker.jpg', lo: 0.12, hi: 1.12, size: 2 },
+  grass: { label: 'Grass', file: 'Grass.jpg', lo: 0.5, hi: 1.5, size: 2 },
+  dirt: { label: 'Dirt', file: 'Dirt.jpg', lo: 0.55, hi: 1.45, size: 2 },
+  stone: { label: 'Stone', file: 'Stone.jpg', lo: 0.45, hi: 1.55, size: 3 },
+};
+const texKey = (k) => (Object.hasOwn(TEXTURES, k) ? k : 'concrete');
+const blockTex = {};   // key -> { map, ready }
+function blockTexture(k) {
+  if (blockTex[k]) return blockTex[k];
+  const t = (blockTex[k] = {});
+  t.ready = new Promise((done) => {
+    t.map = new THREE.TextureLoader().load(assetUrl('assets/textures/' + TEXTURES[k].file), done, undefined, () => { console.warn('Block texture missing:', k); done(); });
+  });
+  t.map.colorSpace = THREE.NoColorSpace;
+  t.map.wrapS = t.map.wrapT = THREE.RepeatWrapping;
+  t.map.anisotropy = 4;
+  return t;
+}
+// give a block's material a texture (its shader is made once; after that only the picture is swapped)
+function texturedMaterial(m, k) {
+  const { lo, hi, size } = TEXTURES[k = texKey(k)], map = blockTexture(k).map;
+  if (m.blockTex) { m.blockTex.uBlockTex.value = map; m.blockTex.uBlockSet.value.set(lo, hi, 1 / size); return m; }
+  m.blockTex = { uBlockTex: { value: map }, uBlockSet: { value: new THREE.Vector3(lo, hi, 1 / size) } };
   m.onBeforeCompile = (sh) => {
-    sh.uniforms.uConcrete = { value: concreteTex };
+    Object.assign(sh.uniforms, m.blockTex);
     sh.vertexShader = sh.vertexShader
       .replace('void main() {', 'varying vec3 vCPos;\nvarying vec3 vCNrm;\nvoid main() {')
       .replace('#include <begin_vertex>', `#include <begin_vertex>
@@ -198,18 +218,19 @@ function concreteMaterial(m) {
   #ifdef USE_INSTANCING
     cM = cM * instanceMatrix;
   #endif
-  vCPos = position * vec3(length(cM[0].xyz), length(cM[1].xyz), length(cM[2].xyz)) * ${CONCRETE_PER_M.toFixed(3)};
+  vCPos = position * vec3(length(cM[0].xyz), length(cM[1].xyz), length(cM[2].xyz));
   vCNrm = normal;`);
     sh.fragmentShader = sh.fragmentShader
-      .replace('void main() {', 'uniform sampler2D uConcrete;\nvarying vec3 vCPos;\nvarying vec3 vCNrm;\nvoid main() {')
+      .replace('void main() {', 'uniform sampler2D uBlockTex;\nuniform vec3 uBlockSet;\nvarying vec3 vCPos;\nvarying vec3 vCNrm;\nvoid main() {')
       .replace('#include <map_fragment>', `#include <map_fragment>
   {
     vec3 cw = abs(normalize(vCNrm)); cw *= cw; cw *= cw; cw /= cw.x + cw.y + cw.z;
-    float cg = texture2D(uConcrete, vCPos.zy).r * cw.x + texture2D(uConcrete, vCPos.xz).r * cw.y + texture2D(uConcrete, vCPos.xy).r * cw.z;
-    diffuseColor.rgb *= 1.0 + (cg - 0.5) * 0.75;
+    vec3 cp = vCPos * uBlockSet.z;
+    float cg = texture2D(uBlockTex, cp.zy).r * cw.x + texture2D(uBlockTex, cp.xz).r * cw.y + texture2D(uBlockTex, cp.xy).r * cw.z;
+    diffuseColor.rgb *= mix(uBlockSet.x, uBlockSet.y, cg);
   }`);
   };
-  m.customProgramCacheKey = () => 'canopy-concrete';
+  m.customProgramCacheKey = () => 'canopy-block';
   return m;
 }
 
@@ -380,7 +401,6 @@ class MapWorld {
     const e = this.scene.createEntity('Shape', this.root);
     const t = SHAPES.includes(d.t) ? d.t : 'cube';
     const mr = e.addComponent('MeshRenderer', { shape: t === 'cube' ? 'box' : t, color: d.c || COLORS[0], roughness: 0.9 });
-    concreteMaterial(mr.ownMaterial);
     if (t === 'cube') e.addComponent('BoxCollider');
     else e.addComponent('MeshCollider');
     const o = e.object;
@@ -389,6 +409,7 @@ class MapWorld {
     o.scale.fromArray(d.s || [1, 1, 1]);
     const it = { kind: 'shape', t, c: d.c || COLORS[0], entity: e, renderer: mr, pick: [mr.mesh], g: Number.isInteger(d.g) ? d.g : null, u: this.uid(d.u) };
     this.items.push(it);
+    this.setTexture(it, d.tx);
     this.setMaterial(it, d.m);
     this.setOpacity(it, d.o);
     const mv = Array.isArray(d.mv) && d.mv.length === 3 && d.mv.every(Number.isFinite) ? new THREE.Vector3().fromArray(d.mv) : null;
@@ -429,6 +450,13 @@ class MapWorld {
     it.renderer.color = c;
     it.renderer.apply();
     if (it.fx) this.tintFx(it);
+  }
+
+  // What a block looks like under its colour: a key of TEXTURES.
+  setTexture(it, k) {
+    if (it.kind !== 'shape') return;
+    it.tx = texKey(k);
+    texturedMaterial(it.renderer.ownMaterial, it.tx);
   }
 
   // How see-through a block is: o = 1 solid ... 0 invisible (still solid to touch). While you build,
@@ -650,6 +678,7 @@ class MapWorld {
     o.quaternion.fromArray(d.q || [0, 0, 0, 1]).normalize();
     o.scale.fromArray(d.s || [1, 1, 1]);
     if ((d.c || COLORS[0]) !== it.c) this.setColor(it, d.c || COLORS[0]);
+    if (texKey(d.tx) !== it.tx) this.setTexture(it, d.tx);
     this.setMaterial(it, d.m);
     this.setOpacity(it, d.o);
     it.g = Number.isInteger(d.g) ? d.g : null;
@@ -670,7 +699,7 @@ class MapWorld {
     const yawOf = (o) => r3(new THREE.Euler().setFromQuaternion(o.quaternion, 'YXZ').y);
     for (const it of this.items) {
       const o = it.entity.object;
-      if (it.kind === 'shape') out.shapes.push({ u: it.u, t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.o < 1 ? { o: it.o } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
+      if (it.kind === 'shape') out.shapes.push({ u: it.u, t: it.t, p: (it.home || o.position).toArray().map(r3), q: o.quaternion.toArray().map((v) => Math.round(v * 1e5) / 1e5), s: o.scale.toArray().map(r3), c: it.c, ...(it.tx !== 'concrete' ? { tx: it.tx } : {}), ...(it.m ? { m: it.m } : {}), ...(it.g != null ? { g: it.g } : {}), ...(it.o < 1 ? { o: it.o } : {}), ...(it.mv ? { mv: it.mv.toArray().map(r3), sp: it.sp } : {}) });
       else if (it.kind === 'spawn' || it.kind === 'board') out[it.kind] = { p: o.position.toArray().map(r3), yaw: yawOf(o) };
       else if (it.kind === 'orb') (out.orbs ||= []).push({ u: it.u, p: o.position.toArray().map(r3), ...(it.g != null ? { g: it.g } : {}) });
       else out[it.kind] = { p: o.position.toArray().map(r3), r: r3(o.scale.x) };
@@ -892,20 +921,21 @@ async function mapPicture(engine, data, w, h, { shadow = 1024 } = {}) {
     cube: () => new THREE.BoxGeometry(1, 1, 1), sphere: () => new THREE.SphereGeometry(0.5, 24, 12), cylinder: () => new THREE.CylinderGeometry(0.5, 0.5, 1, 24), cone: () => new THREE.ConeGeometry(0.5, 1, 24),
     pyramid: () => { const g = new THREE.ConeGeometry(Math.SQRT1_2, 1, 4, 1).rotateY(Math.PI / 4).toNonIndexed(); g.computeVertexNormals(); return g; },
   };
-  // blocks of the same kind and see-throughness are drawn together
+  // blocks of the same kind, texture and see-throughness are drawn together
   const groups = new Map(), pts = [];
   for (const d of data?.shapes || []) {
     const t = SHAPES.includes(d.t) ? d.t : 'cube', o = Number.isFinite(d.o) ? d.o : 1;
     if (o <= 0) continue;
     const m = new THREE.Matrix4().compose(new THREE.Vector3(...num(d.p, 3, [0, 0, 0])), new THREE.Quaternion(...num(d.q, 4, [0, 0, 0, 1])).normalize(), new THREE.Vector3(...num(d.s, 3, [1, 1, 1])));
-    const key = t + o;
-    if (!groups.has(key)) groups.set(key, { t, o, list: [] });
+    const tx = texKey(d.tx), key = t + o + tx;
+    if (!groups.has(key)) groups.set(key, { t, o, tx, list: [] });
     groups.get(key).list.push([m, d.c || COLORS[0]]);
     for (let i = 0; i < 8; i++) pts.push(new THREE.Vector3(i & 1 ? 0.5 : -0.5, i & 2 ? 0.5 : -0.5, i & 4 ? 0.5 : -0.5).applyMatrix4(m));
   }
+  await Promise.all([...new Set([...groups.values()].map((g) => g.tx))].map((k) => blockTexture(k).ready));
   const made = {}, geo = (t) => (made[t] ||= keep(geos[t]()));
-  for (const { t, o, list } of groups.values()) {
-    const im = keep(new THREE.InstancedMesh(geo(t), keep(concreteMaterial(new THREE.MeshStandardMaterial({ roughness: 0.9, transparent: o < 1, opacity: o, depthWrite: o === 1 }))), list.length));
+  for (const { t, o, tx, list } of groups.values()) {
+    const im = keep(new THREE.InstancedMesh(geo(t), keep(texturedMaterial(new THREE.MeshStandardMaterial({ roughness: 0.9, transparent: o < 1, opacity: o, depthWrite: o === 1 }), tx)), list.length));
     list.forEach(([m, c], i) => { im.setMatrixAt(i, m); im.setColorAt(i, new THREE.Color(c)); });
     im.castShadow = o > 0.6; im.receiveShadow = true; im.frustumCulled = false;
     scene.add(im);
@@ -4253,16 +4283,18 @@ class MakerMenu extends TouchPanel {
       // shapes
       const tw = (iw - 16) / 5;
       [['cube', 'Cube'], ['sphere', 'Sphere'], ['pyramid', 'Pyramid'], ['cylinder', 'Cylinder'], ['cone', 'Cone']]
-        .forEach(([t, label], i) => els.push({ id: 'add:' + t, label, icon: t, tile: true, color: GREY, rect: [x0 + i * (tw + 4), 47, tw, 42] }));
+        .forEach(([t, label], i) => els.push({ id: 'add:' + t, label, icon: t, tile: true, color: GREY, rect: [x0 + i * (tw + 4), 45, tw, 36] }));
+      // textures
+      row(94, 29, Object.entries(TEXTURES).map(([k, v]) => ({ id: 'tex:' + k, label: v.label, tex: k })), x0, x1, 4);
       // colour: the spectrum, greys, and your last 5 colours
-      const cy = 107, ch = 38;
+      const cy = 137, ch = 32;
       els.push({ id: 'spectrum', drag: true, spectrum: true, rect: [x0, cy, 120, ch] });
       els.push({ id: 'greys', drag: true, greys: true, rect: [x0 + 125, cy, 10, ch] });
       els.push({ id: 'clear', drag: true, clear: true, rect: [x0 + 141, cy, 34, ch], disabled: !m.selShapes.length });
-      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [x0 + 202 + (i % 3) * 17, cy + 2 + Math.floor(i / 3) * 20, 14, 14] }));
+      m.recent.forEach((c, i) => els.push({ id: 'recent:' + i, color: c, swatch: true, rect: [x0 + 202 + (i % 3) * 17, cy + 1 + Math.floor(i / 3) * 17, 13, 13] }));
       // edit the selection
       const none = !m.selected;
-      row(163, 26, [
+      row(181, 23, [
         { id: 'undo', label: 'Undo', icon: 'undo', color: GREY, disabled: !m.undoStack.length },
         { id: 'redo', label: 'Redo', icon: 'redo', color: GREY, disabled: !m.redoStack.length },
         { id: 'copy', label: 'Copy', icon: 'copy', color: GREY, disabled: none || (m.selected.kind !== 'shape' && m.selected.kind !== 'multi') },
@@ -4271,7 +4303,7 @@ class MakerMenu extends TouchPanel {
       ], x0, x1, 4);
       // materials: only for selected blocks
       if (m.selShapes.length) {
-        row(207, 26, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x1, 4);
+        row(217, 23, Object.entries(MATERIALS).map(([k, v]) => ({ id: 'mat:' + k, label: v.label, icon: v.icon, color: GREY, mat: k })), x0, x1, 4);
       }
     } else if (this.page === 'map') {
       // the name: tap to rename
@@ -4364,18 +4396,19 @@ class MakerMenu extends TouchPanel {
     const pad = 10;
     const { x0, x1 } = IN, hint = (t) => this.text(t, (x0 + x1) / 2, HINT_Y, { size: 4, weight: 500, align: 'center', color: LIGHT, maxWidth: x1 - x0 });
     if (this.page === 'build') {
-      this.caption('Shapes', x0, 40);
+      this.caption('Shapes', x0, 39);
       const shapes = m.world.items.filter((i) => i.kind === 'shape').length;
-      this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  you ×${m.rigScale.toFixed(1)}`, x1, 40, { size: 4, weight: 500, align: 'right', color: LIGHT });
-      this.caption('Colour', x0, 101);
-      this.caption('Recent', x0 + 202, 101);
-      this.caption('Edit', x0, 157);
-      this.caption('Materials', x0, 201);
-      this.caption('See-through', x0 + 141, 101);
+      this.text(`${shapes} ${shapes === 1 ? 'shape' : 'shapes'}  ·  you ×${m.rigScale.toFixed(1)}`, x1, 39, { size: 4, weight: 500, align: 'right', color: LIGHT });
+      this.caption('Textures', x0, 88);
+      this.caption('Colour', x0, 131);
+      this.caption('Recent', x0 + 202, 131);
+      this.caption('Edit', x0, 175);
+      this.caption('Materials', x0, 211);
+      this.caption('See-through', x0 + 141, 131);
       if (!m.selShapes.length) {
         ctx.save(); ctx.setLineDash([3, 2.5]); ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
-        roundRect(ctx, x0 + 0.5, 207.5, x1 - x0 - 1, 25, 7); ctx.stroke(); ctx.restore();
-        this.text('Select a block to give it a material or make it see-through', (x0 + x1) / 2, 220, { size: 3.9, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 - 12 });
+        roundRect(ctx, x0 + 0.5, 217.5, x1 - x0 - 1, 22, 7); ctx.stroke(); ctx.restore();
+        this.text('Select a block to give it a material or make it see-through', (x0 + x1) / 2, 228.5, { size: 3.9, weight: 600, align: 'center', color: LIGHT, maxWidth: x1 - x0 - 12 });
       }
       hint(m.player?.vr ? 'Grip to fly  ·  both grips to resize  ·  trigger to select (hold in the air and swipe for many)  ·  X undo' : 'WASD to fly  ·  click to select (hold in the air and swipe for many)  ·  Z undo');
     } else if (this.page === 'map') {
@@ -4477,6 +4510,7 @@ class MakerMenu extends TouchPanel {
       if (e.preset) { const on = m.moveSpeed === e.preset; this.drawButton(e, { selected: on, color: on ? tone(GREY, 0.18) : GREY }); continue; }
       if (e.swatch) { this.drawSwatch(e, m); continue; }
       if (e.tile) { this.drawTile(e, m); continue; }
+      if (e.tex) { this.drawTexture(e, m); continue; }
       if (e.marker) { this.drawMarker(e, m); continue; }
       if (e.id === 'rename') { this.drawName(e, m); continue; }
       const selected = (e.id === 'tool:' + m.tool) || (e.id === 'snap' && m.snap) || (e.id === 'shift' && this.shift) || (e.id === 'tab:' + this.page);
@@ -4543,13 +4577,32 @@ class MakerMenu extends TouchPanel {
     const [x, y, w, h] = e.rect, { ctx } = this;
     const hot = this.hover === e.id, flash = this.flash?.id === e.id && this.flash.until > performance.now();
     this.box(x, y, w, h, { fill: flash ? tone(GREY, 0.22) : hot ? tone(GREY, 0.1) : GREY, edge: hot ? PALETTE.white : PALETTE.ink, radius: 7 });
-    drawIcon(ctx, e.icon, x + w / 2, y + 15, 11, e.tint || PALETTE.white);
-    this.text(e.label, x + w / 2, y + 30, { size: 4.2, weight: 600, align: 'center', maxWidth: w - 4 });
+    drawIcon(ctx, e.icon, x + w / 2, y + h * 0.36, 11, e.tint || PALETTE.white);
+    this.text(e.label, x + w / 2, y + h * 0.72, { size: 4.2, weight: 600, align: 'center', maxWidth: w - 4 });
     if (e.id.startsWith('mark:')) {   // placed already: a small check dot
       const placed = !!m.world.markers[e.id.slice(5)];
       ctx.beginPath(); ctx.arc(x + w - 6, y + 6, 2.2, 0, Math.PI * 2);
       ctx.fillStyle = placed ? '#5fe0a0' : 'rgba(255,255,255,0.15)'; ctx.fill();
     }
+  }
+
+  // a texture to pick: a piece of it in the colour you're using, with its name under it
+  drawTexture(e, m) {
+    const [x, y, w, h] = e.rect, { ctx } = this, t = blockTexture(e.tex), img = t.map.image;
+    const sh = m.selShapes, on = sh.length ? sh.every((s) => s.tx === e.tex) : m.tex === e.tex, hot = this.hover === e.id, ph = h - 8;
+    ctx.save();
+    roundRect(ctx, x, y, w, ph, 5); ctx.clip();
+    ctx.fillStyle = sh[0]?.c || m.color; ctx.fillRect(x, y, w, ph);
+    if (img) {
+      const check = e.tex === 'checker', pw = img.width * (check ? 1 : 0.55);
+      // mid grey leaves the colour as it is, like on a block (the checker only darkens)
+      ctx.globalCompositeOperation = check ? 'multiply' : 'hard-light'; ctx.globalAlpha = check ? 0.9 : 0.6;
+      ctx.drawImage(img, 0, 0, pw, pw * ph / w, x, y, w, ph);
+    } else if (!t.asked) { t.asked = true; t.ready.then(() => { t.asked = false; if (this.maker && t.map.image) this.draw(); }); }
+    ctx.restore();
+    ctx.strokeStyle = on ? this.accent : hot ? PALETTE.white : 'rgba(0,0,0,0.4)'; ctx.lineWidth = on ? 1.8 : 1;
+    roundRect(ctx, x, y, w, ph, 5); ctx.stroke();
+    this.text(e.label, x + w / 2, y + h - 3, { size: 3.8, weight: on ? 700 : 600, align: 'center', color: on || hot ? PALETTE.white : LIGHT, maxWidth: w + 2 });
   }
 
   drawSpectrum(e, m) {
@@ -4711,6 +4764,7 @@ export class MapMaker extends Component {
     this.tool = 'move';
     this.snap = true;
     this.color = COLORS[0];
+    this.tex = 'concrete';          // the texture new blocks get
     this.recent = loadRecent();     // the last 5 colours used
     this.pick = null;               // where on the spectrum the colour came from
     this.selected = null;
@@ -5210,6 +5264,7 @@ export class MapMaker extends Component {
     else if (id === 'undo') this.undo();
     else if (id === 'redo') this.redo();
     else if (id.startsWith('mat:')) this.setMaterial(id.slice(4));
+    else if (id.startsWith('tex:')) this.setTexture(id.slice(4));
     else if (id === 'clearorbs') this.clearOrbs();
     else if (id === 'unboard') { const b = this.world.markers.board; if (b) { if (this.selected === b) this.select(null); this.pushUndo(); this.world.remove(b); this.saveDraft(); this.info('Leaderboard removed', LIGHT); } }
     else if (id === 'copy') this.duplicate();
@@ -5271,7 +5326,7 @@ export class MapMaker extends Component {
   addShape(t) {
     this.pushUndo();
     const s = Math.max(0.25, this.snap ? snapTo(this.rigScale, GRID) : this.rigScale);
-    const it = this.world.addShape({ t, p: this.spawnSpot(1.4).toArray(), q: [0, 0, 0, 1], s: [s, s, s], c: this.color });
+    const it = this.world.addShape({ t, p: this.spawnSpot(1.4).toArray(), q: [0, 0, 0, 1], s: [s, s, s], c: this.color, tx: this.tex });
     this.select(it);
     this.saveDraft();
   }
@@ -5306,6 +5361,16 @@ export class MapMaker extends Component {
     this.info('Orbs cleared  ·  undo brings them back', LIGHT);
   }
 
+  // use a texture: for new blocks and on the selected ones
+  setTexture(k) {
+    this.tex = k;
+    const shapes = this.selShapes.filter((x) => x.tx !== k);
+    if (!shapes.length) return;
+    this.pushUndo();
+    for (const x of shapes) this.world.setTexture(x, k);
+    this.saveDraft();
+  }
+
   // the selected block's material (pressing the one it has turns it back to normal)
   setMaterial(k) {
     const shapes = this.selShapes;
@@ -5324,7 +5389,7 @@ export class MapMaker extends Component {
     this.pushUndo();
     const o = it.entity.object;
     const off = new THREE.Vector3(0, Math.max(GRID, o.scale.y), 0);
-    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c, m: it.m, o: it.o, mv: it.mv?.toArray(), sp: it.sp });
+    const copy = this.world.addShape({ t: it.t, p: o.position.clone().add(off).toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), c: it.c, tx: it.tx, m: it.m, o: it.o, mv: it.mv?.toArray(), sp: it.sp });
     this.select(copy);
     this.saveDraft();
   }
@@ -5512,7 +5577,7 @@ export class MapMaker extends Component {
     const g = it.g != null ? this.nextGroupId() : null;
     const copies = it.members.map((x) => {
       const o = x.entity.object, p = o.position.clone().add(off).toArray();
-      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, m: x.m, o: x.o, g, mv: x.mv?.toArray(), sp: x.sp });
+      return x.kind === 'orb' ? this.world.addOrb({ p, g }) : this.world.addShape({ t: x.t, p, q: o.quaternion.toArray(), s: o.scale.toArray(), c: x.c, tx: x.tx, m: x.m, o: x.o, g, mv: x.mv?.toArray(), sp: x.sp });
     });
     this.select(this.makeMulti(copies, g));
     this.saveDraft();
