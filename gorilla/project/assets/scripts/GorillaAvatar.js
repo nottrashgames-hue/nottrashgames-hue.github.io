@@ -170,6 +170,7 @@ export default class GorillaAvatar extends Component {
       const a = this.arms[i];
       if (!a) continue;
       const tgt = p.lastHand[i].clone().addScaledVector(UP, this.handLift);
+      stretchArm(a, tgt);
       const hint = new THREE.Vector3().fromArray(this[a.hint]).applyQuaternion(q).normalize();
       solveTwoBone(a, tgt, hint);
       if (p.vr && p.handQuat) poseWrist(a, p.handQuat[i], this.forearmRoll, this.wristBendLimit * D2R);
@@ -254,6 +255,17 @@ function poseWrist(arm, want, share, limit) {
 
 // ---------------------------------------------------------------- two-bone IK
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+
+// A hand far out of reach (stretched to a menu): lengthen the arm so it gets there. A little out of
+// reach leaves the arm as it is, just straight.
+function stretchArm(arm, target) {
+  const A = arm.upper.getWorldPosition(_a), B = arm.fore.getWorldPosition(_b), C = arm.hand.getWorldPosition(_c);
+  const r = A.distanceTo(target) / Math.max(1e-4, A.distanceTo(B) + B.distanceTo(C));
+  if (r <= 1.1) return;
+  const k = 1 + (r * 1.001 - 1) * Math.min(1, (r - 1.1) / 0.25);
+  arm.fore.position.multiplyScalar(k); arm.hand.position.multiplyScalar(k);
+  arm.upper.updateMatrixWorld(true);
+}
 
 function solveTwoBone(arm, target, hint) {
   const A = arm.upper.getWorldPosition(new THREE.Vector3());

@@ -3844,6 +3844,7 @@ export class SpeedrunMap extends Component {
   init() {
     this.inited = true;
     this.player = findComp(this.scene, 'GorillaPlayer');
+    if (this.player) this.player.mapRules = this;   // normal arms in a map (they only stretch to the ship's menus)
     const pick = pickedMap();
     this.mapId = pick?.id || null;
     this.title = pick?.title || 'Loading...';
@@ -4751,6 +4752,7 @@ export class MapMaker extends Component {
     this.player = findComp(this.scene, 'GorillaPlayer');
     if (!this.player) { console.warn('MapMaker needs a GorillaPlayer in the scene'); return; }
     const p = this.player;
+    p.mapRules = this;   // normal arms in a test run
     this.normalScale = p.playerScale;
     p.flyMode = true;
     getFriends(this.engine).place = 'maker';

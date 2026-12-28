@@ -342,7 +342,7 @@ export class TouchPanel extends Component {
     if (player && !vr) {
       const cam = this.mainCamera();
       const hit = cam ? this.raycast(cam.getWorldPosition(new THREE.Vector3()), cam.getWorldDirection(new THREE.Vector3())) : null;
-      const reach = hit && hit.point.distanceTo(player.headPosition()) <= player.maxArmLength;
+      const reach = hit && hit.point.distanceTo(player.headPosition()) <= (player.menuReach ?? player.maxArmLength);
       if (hit) {
         this.reticle.visible = true;
         this.reticle.position.set(hit.local.x, hit.local.y, 0.004);
