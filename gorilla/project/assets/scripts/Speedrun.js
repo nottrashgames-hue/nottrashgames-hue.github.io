@@ -763,8 +763,8 @@ class RunClock {
 
   near(c, r) {
     const p = this.player;
-    const pts = [[p.headPosition(), p.headRadius || 0.2], [p.lastHand[0], p.minimumRaycastDistance || 0.05], [p.lastHand[1], p.minimumRaycastDistance || 0.05]];
-    return pts.some(([pt, rad]) => pt && pt.distanceTo(c) < r + rad);
+    const pts = [[p.headPosition(), p.headRadius || 0.2], [p.lastHand[0], p.minimumRaycastDistance || 0.05, 0], [p.lastHand[1], p.minimumRaycastDistance || 0.05, 1]];
+    return pts.some(([pt, rad, hand]) => pt && !(hand !== undefined && p.isStretched?.(hand)) && pt.distanceTo(c) < r + rad);
   }
 
   touching(kind) {
@@ -3844,7 +3844,7 @@ export class SpeedrunMap extends Component {
   init() {
     this.inited = true;
     this.player = findComp(this.scene, 'GorillaPlayer');
-    if (this.player) this.player.mapRules = this;   // normal arms in a map (they only stretch to the ship's menus)
+    if (this.player) this.player.mapRules = this;   // no stretching while a run is timed
     const pick = pickedMap();
     this.mapId = pick?.id || null;
     this.title = pick?.title || 'Loading...';
@@ -4752,7 +4752,7 @@ export class MapMaker extends Component {
     this.player = findComp(this.scene, 'GorillaPlayer');
     if (!this.player) { console.warn('MapMaker needs a GorillaPlayer in the scene'); return; }
     const p = this.player;
-    p.mapRules = this;   // normal arms in a test run
+    p.mapRules = this;   // no stretching in a test run's timed part
     this.normalScale = p.playerScale;
     p.flyMode = true;
     getFriends(this.engine).place = 'maker';

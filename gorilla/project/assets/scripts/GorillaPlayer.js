@@ -22,15 +22,15 @@
 import * as THREE from 'three';
 import { Component } from '/gorilla/engine/Component.js';
 import { assetUrl } from '/gorilla/engine/Assets.js';
-import { TouchPanel } from '/gorilla/engine/components/TouchPanel.js';
 
 // Ice: how much a hand still holds along it. SLIP_GRIP moves the body (per frame), ICE_PUSH changes its
 // speed: speed drifts toward how your hands move over the ice (skating), and you glide a long way.
 const SLIP_GRIP = 0.05, ICE_PUSH = 0.014;
 const BOUNCY_JUMP = 3;   // jumps pushed off a bouncy surface are this many times faster
-// Reaching for a menu in VR: point your arm at it and straighten it, and the arm stretches as far as it takes.
-// How straight the arm is (part of your arm's length) when it starts to stretch, and when it gets there.
-const STRETCH_FROM = 0.6, STRETCH_TO = 0.85;
+// Stretchy arms (VR): hold an arm out straight and it stretches, for as long as you hold it. Bend it a
+// little and it stops there; bend it more and it comes back.
+const STRETCH_AT = 0.92, STRETCH_KEEP = 0.8;   // how straight the arm is (part of your full reach)
+const STRETCH_WAIT = 0.2;                      // seconds held straight first, so running and climbing swings don't do it
 const UP = new THREE.Vector3(0, 1, 0);
 const DOWN = new THREE.Vector3(0, -1, 0);
 const D2R = Math.PI / 180;
@@ -177,13 +177,13 @@ export default class GorillaPlayer extends Component {
   forward(t = new THREE.Vector3()) { return t.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw)); }
   right(t = new THREE.Vector3()) { return t.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw)); }
 
-  // Where a hand should be: where the player's real hand is, plus how far it's stretched toward a menu.
+  // Where a hand should be: where the player's real hand is, plus how far the arm is stretched.
   currentHandPosition(i) {
     const p = this.realHandPosition(i);
-    return this.menuStretch ? p.add(this.menuStretch[i]) : p;
+    return this.stretch ? p.add(this.stretch[i]) : p;
   }
 
-  // Where the player's real hand is (VR controller, or the desktop hand animation), kept within arm's reach.
+  // Where the player's real hand is (VR controller, or the desktop hand animation). During a run it's kept within arm's reach.
   realHandPosition(i) {
     const head = this.headPosition();
     let p;
@@ -214,57 +214,55 @@ export default class GorillaPlayer extends Component {
     }
     const toHand = p.clone().sub(head);
     const stretching = !this.vr && (this.uiReach?.[i] || this.uiGhostT?.[i] > 0);   // desktop: a click sent it to a menu
-    if (!stretching && toHand.length() > this.maxArmLength) p = head.add(toHand.setLength(this.maxArmLength));
+    if (!stretching && !this.canStretch && toHand.length() > this.maxArmLength) p = head.add(toHand.setLength(this.maxArmLength));
     return p;
   }
 
-  // How far away a menu can be pressed. In a map (mapRules: the map's script) arms are their normal
-  // length, so nobody gets longer arms in a run.
-  get menuReach() { return this.mapRules ? this.maxArmLength : Infinity; }
+  // Arms stretch everywhere except while a run is being timed (mapRules: the map's script), so everyone
+  // races with the same arms.
+  get canStretch() { return !this.mapRules?.clock?.running; }
+  isStretched(i) { return !!this.stretch && this.stretch[i].lengthSq() > 1e-4; }
+  // Desktop: how far away a menu can be clicked.
+  get menuReach() { return this.canStretch ? Infinity : this.maxArmLength; }
 
-  // VR: the menu an arm is pointing at (from the shoulder), as the distance to it. null = none.
-  menuAhead(from, dir) {
-    const now = performance.now();
-    if (!this._panels || now - this._panelsAt > 500) {
-      this._panelsAt = now; this._panels = [];
-      for (const e of this.scene.entities()) for (const c of e.components) if (c instanceof TouchPanel) this._panels.push(c);
-    }
-    let best = null;
-    for (const c of this._panels) {
-      if (!c.mesh?.visible || c.enabled === false || !c.entity.scene) continue;
-      // in a map: only the menu you carry with you, and not during a run
-      if (this.mapRules && (this.mapRules.menu !== c || this.mapRules.clock?.running)) continue;
-      const a = c.toLocal(from), b = c.toLocal(from.clone().add(dir)).sub(a);
-      if (a.z <= 0 || b.z > -0.25 * b.length()) continue;   // behind it, or only skimming past it
-      const t = a.z / -b.z;
-      if (Math.abs(a.x + b.x * t) > c.width / 2 + 0.15 || Math.abs(a.y + b.y * t) > c.height / 2 + 0.15) continue;
-      if (best === null || t < best) best = t;
-    }
-    return best;
-  }
-
-  // VR: stretch the arms toward the menu they point at. Straightening the arm runs the hand out to it.
-  stretchToMenus(dt) {
-    this.menuStretch ??= [new THREE.Vector3(), new THREE.Vector3()];
-    this.menuGhost = [false, false];
-    this._aimK ??= [0, 0]; this._aimAt ??= [0, 0];
+  stretchArms(dt) {
+    this.stretch ??= [new THREE.Vector3(), new THREE.Vector3()];   // what's added to each hand
+    this.uiGhostT ??= [0, 0]; this._len ??= [0, 0]; this._straightT ??= [0, 0]; this._reach ??= [0, 0];
     for (let i = 0; i < 2; i++) {
-      const off = this.menuStretch[i].set(0, 0, 0);
-      if (!this.vr || this.flyMode || !this.gripFor(i)) { this._aimK[i] = 0; continue; }
-      const arm = this.armLength, k = arm / 0.64;   // a person's shoulder: ~0.19 m to the side, 0.25 m below and 0.06 m behind the eyes
-      const from = this.headPosition().addScaledVector(this.right(), (i ? 0.19 : -0.19) * k).addScaledVector(UP, -0.25 * k).addScaledVector(this.forward(), -0.06 * k);
-      const dir = this.realHandPosition(i).sub(from), r = dir.length();
-      if (r < 0.05) { this._aimK[i] = 0; continue; }
-      dir.divideScalar(r);
-      const at = this.menuAhead(from, dir);
-      if (at !== null) this._aimAt[i] = at;
-      // eased, so the hand doesn't jump when the arm swings past the edge of a menu
-      this._aimK[i] = THREE.MathUtils.clamp(this._aimK[i] + (at !== null ? dt : -dt) * 8, 0, 1);
-      if (!this._aimK[i]) continue;
-      const t = THREE.MathUtils.clamp((r / arm - STRETCH_FROM) / (STRETCH_TO - STRETCH_FROM), 0, 1);
-      const extra = Math.max(0, this._aimAt[i] + 0.03 - r) * t * t * (3 - 2 * t) * this._aimK[i];
-      off.copy(dir).multiplyScalar(extra);
-      this.menuGhost[i] = at !== null && r / arm > 0.45 || extra > 0.02;   // nothing on the way (the dashboard) stops it or pushes you back
+      const off = this.stretch[i];
+      if (!this.vr || this.flyMode || !this.gripFor(i) || !this.canStretch) {
+        if (this.isStretched(i)) this.uiGhostT[i] = 0.12;   // it snaps back without dragging you along
+        off.set(0, 0, 0); this._len[i] = this._straightT[i] = 0;
+        continue;
+      }
+      const s = this.rigScale, k = this.armLength / 0.64;   // a person's shoulder: ~0.19 m to the side, 0.25 m below and 0.06 m behind the eyes
+      const dir = this.realHandPosition(i).sub(this.headPosition().addScaledVector(this.right(), (i ? 0.19 : -0.19) * k).addScaledVector(UP, -0.25 * k).addScaledVector(this.forward(), -0.06 * k));
+      const r = dir.length();
+      if (r > 1e-4) dir.divideScalar(r);
+      // your full reach, learned from how far you do reach (it fades slowly, so it always fits you). A hand
+      // further off than any arm is a controller that isn't tracked or held: it teaches nothing. The limits
+      // leave room for sitting down, where the measured height makes your arms look shorter than they are.
+      const arm = this.armLength / s, most = Math.max(1.15 * arm, 0.72), usual = Math.max(arm, 0.62);
+      const real = r / s, held = real < 1, was = this._reach[i], learn = Math.min(real, most);
+      this._reach[i] = Math.max(held && learn > was ? was + (learn - was) * Math.min(1, 4 * dt) : was * (1 - (was > usual ? 0.1 : 0.02) * dt), 0.85 * arm, 0.48);
+      const straight = held ? real / this._reach[i] : 0;
+      const down = dir.y < -0.6;                    // toward the ground: that's walking, not reaching
+      const back = straight < STRETCH_KEEP || down;
+      if (back && this.isStretched(i)) this.uiGhostT[i] = 0.12;   // coming back it passes through things, so it can't drag or fling you
+      const holding = this.wasTouching?.[i];             // holding on to something: don't grow
+      this._straightT[i] = straight > STRETCH_AT && !back && !holding ? this._straightT[i] + dt : 0;
+      const t = this._straightT[i] - STRETCH_WAIT;
+      if (back) this._len[i] = Math.max(0, this._len[i] - (4 * s + 8 * this._len[i]) * dt);
+      else if (t > 0) this._len[i] += Math.min(8, 1.5 + 5 * t) * s * dt;   // faster the longer you hold it
+      if (!this._len[i]) { off.set(0, 0, 0); continue; }
+      // steady the aim: a small shake of your hand is a big one at the end of a long arm
+      const aim = off.lengthSq() > 1e-8 ? off.clone().normalize().lerp(dir, 1 - Math.exp(-18 * dt)).normalize() : dir;
+      // the stretched part gives way to walls and floors, so only your real arm pushes you around
+      if (!back) {
+        const hit = this.physics.sphereCast(this.realHandPosition(i), aim, this.minimumRaycastDistance, this._len[i] + 0.002, this.filter);
+        if (hit) this._len[i] = Math.max(0, hit.distance - 0.002);
+      }
+      off.copy(aim).multiplyScalar(this._len[i]);
     }
   }
 
@@ -314,7 +312,7 @@ export default class GorillaPlayer extends Component {
     if (this.vr !== this.vrActive) this.onVRChanged(this.vr);
     this.applyRigScale();
     const headReady = this.vr ? this.readVRHead(dt) : (this.readDesktop(dt), true);
-    this.stretchToMenus(dt);
+    this.stretchArms(dt);
 
     if (this.flyMode || this.engine.loading) {   // hold still (and while a loading screen is up)
       for (let i = 0; i < 2; i++) { this.lastHand[i].copy(this.currentHandPosition(i)); this.wasTouching[i] = this.touching[i] = false; }
@@ -455,6 +453,7 @@ export default class GorillaPlayer extends Component {
     this.object.position.add(head.sub(this.headPosition()));
     this._placeVR = false;
     for (let i = 0; i < 2; i++) {
+      if (this.stretch) { this.stretch[i].set(0, 0, 0); this._len[i] = this._straightT[i] = 0; }
       this.lastHand[i].copy(this.reachableHand(this.currentHandPosition(i).addScaledVector(UP, 0.05)));
       this.wasTouching[i] = this.touching[i] = false;
     }
@@ -472,6 +471,7 @@ export default class GorillaPlayer extends Component {
     const head = this.headPosition();
     const q = new THREE.Quaternion().setFromAxisAngle(UP, angle);
     for (const h of this.lastHand) h.sub(head).applyQuaternion(q).add(head);
+    for (const v of this.stretch || []) v.applyQuaternion(q);
     if (rotateRig) {
       const before = this.object.position.clone();
       this.object.position.sub(head).applyQuaternion(q).add(head);
@@ -501,7 +501,7 @@ export default class GorillaPlayer extends Component {
         m.x += dx * this.mouseHandSpeed;
         m.z -= dy * this.mouseHandSpeed;
         m.y = -this.stanceHeight - 0.03 + (input.getKey('KeyQ') ? 0.4 : 0);
-        const flat = Math.hypot(m.x, m.z), maxFlat = Math.sqrt(Math.max(0, this.maxArmLength ** 2 - m.y * m.y)) * 0.98;
+        const flat = Math.hypot(m.x, m.z), maxFlat = this.canStretch ? Infinity : Math.sqrt(Math.max(0, this.maxArmLength ** 2 - m.y * m.y)) * 0.98;
         if (flat > maxFlat) { m.x *= maxFlat / flat; m.z *= maxFlat / flat; }
       }
     }
@@ -696,7 +696,7 @@ export default class GorillaPlayer extends Component {
     // A hand pressing a Menu Screen button passes through walls (and for a moment after),
     // so pushing a button never shoves the gorilla around.
     this.uiGhostT ??= [0, 0];
-    const ghost = [0, 1].map((i) => (this.uiGhostT[i] = this.uiReach?.[i] ? 0.4 : this.menuGhost?.[i] ? 0.12 : Math.max(0, this.uiGhostT[i] - dt)) > 0);
+    const ghost = [0, 1].map((i) => (this.uiGhostT[i] = this.uiReach?.[i] ? 0.4 : Math.max(0, this.uiGhostT[i] - dt)) > 0);
     this.rescueHands(ghost);
 
     const grip = [false, false];   // a hand holding on to a surface (that's what throws you)

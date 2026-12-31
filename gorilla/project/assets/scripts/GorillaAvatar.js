@@ -256,13 +256,12 @@ function poseWrist(arm, want, share, limit) {
 // ---------------------------------------------------------------- two-bone IK
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
 
-// A hand far out of reach (stretched to a menu): lengthen the arm so it gets there. A little out of
-// reach leaves the arm as it is, just straight.
+// A hand further away than the arm is long: lengthen the arm so it gets there.
 function stretchArm(arm, target) {
   const A = arm.upper.getWorldPosition(_a), B = arm.fore.getWorldPosition(_b), C = arm.hand.getWorldPosition(_c);
   const r = A.distanceTo(target) / Math.max(1e-4, A.distanceTo(B) + B.distanceTo(C));
-  if (r <= 1.1) return;
-  const k = 1 + (r * 1.001 - 1) * Math.min(1, (r - 1.1) / 0.25);
+  if (r <= 1) return;
+  const k = r * 1.001;
   arm.fore.position.multiplyScalar(k); arm.hand.position.multiplyScalar(k);
   arm.upper.updateMatrixWorld(true);
 }
